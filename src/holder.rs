@@ -51,64 +51,44 @@ const ALT: [&str; 6] = ["alt", "alt/lines", "alt/links", "alt/pictures", "alt/sc
 /// The two history files, each paired with the name it is put aside under.
 const HISTORIES: [(&str, &str); 2] = [("history", "history.1"), ("history.styled", "history.styled.1")];
 
+enum Hist {
+    Edit(u64, u64),
+    Replaced,
+}
+
 #[derive(Default)]
 struct HistoryOps {
-    /// State of `history.1` relative to the previous even generation.
-    old: Option<OldHist>,
-    /// State of `history` relative to the previous even generation.
-    cur: Option<CurHist>,
-}
-
-enum OldHist {
-    /// Renamed from `history` (with any edits made to it before the rename).
-    FromCur(Option<(u64, u64)>),
-    /// Newly created or rotated more than once in the same round.
-    Replaced,
-}
-
-enum CurHist {
-    /// Modified in place: bytes `[0, at)` unchanged, length now `len`.
-    Edit(u64, u64),
-    /// Newly created (first round, after a rename, or after a failed rename).
-    Replaced,
+    renamed: bool,
+    old: Option<Hist>,
+    cur: Option<Hist>,
 }
 
 impl HistoryOps {
     fn on_edit(&mut self, at: u64, len: u64) {
         self.cur = Some(match self.cur {
-            None => CurHist::Edit(at, len),
-            Some(CurHist::Edit(prev, _)) => CurHist::Edit(prev.min(at), len),
-            Some(CurHist::Replaced) => CurHist::Replaced,
+            Some(Hist::Replaced) => Hist::Replaced,
+            Some(Hist::Edit(prev, _)) => Hist::Edit(prev.min(at), len),
+            None => Hist::Edit(at, len),
         });
     }
 
     fn on_rename(&mut self) {
-        self.old = Some(match self.cur.take() {
-            None => OldHist::FromCur(None),
-            Some(CurHist::Edit(at, len)) => OldHist::FromCur(Some((at, len))),
-            Some(CurHist::Replaced) => OldHist::Replaced,
-        });
-    }
-
-    fn on_replace(&mut self) {
-        self.cur = Some(CurHist::Replaced);
+        (self.renamed, self.old) = match self.cur.take() {
+            Some(Hist::Replaced) => (false, Some(Hist::Replaced)),
+            other => (true, other),
+        };
     }
 
     fn emit(&self, cur: &str, old: &str, out: &mut Vec<Op>) {
-        match self.old {
-            Some(OldHist::FromCur(edit)) => {
-                out.push(Op::Rename { from: cur.into(), to: old.into() });
-                if let Some((at, len)) = edit {
-                    out.push(Op::Append { name: old.into(), at, len });
-                }
-            }
-            Some(OldHist::Replaced) => out.push(Op::Replace(old.into())),
-            None => {}
+        if self.renamed {
+            out.push(Op::Rename { from: cur.into(), to: old.into() });
         }
-        match self.cur {
-            Some(CurHist::Edit(at, len)) => out.push(Op::Append { name: cur.into(), at, len }),
-            Some(CurHist::Replaced) => out.push(Op::Replace(cur.into())),
-            None => {}
+        for (name, hist) in [(old, &self.old), (cur, &self.cur)] {
+            match hist {
+                Some(Hist::Edit(at, len)) => out.push(Op::Append { name: name.into(), at: *at, len: *len }),
+                Some(Hist::Replaced) => out.push(Op::Replace(name.into())),
+                None => {}
+            }
         }
     }
 }
@@ -118,55 +98,31 @@ impl HistoryOps {
 #[derive(Default)]
 struct Pending {
     history: [HistoryOps; 2],
-    folders: BTreeSet<&'static str>,
-    fifos: BTreeSet<&'static str>,
-    replaced: BTreeSet<&'static str>,
-    pics_added: BTreeSet<u32>,
-    pics_removed: BTreeSet<u32>,
-    shown: Option<&'static str>,
-    removed: BTreeSet<&'static str>,
+    ops: std::collections::BTreeMap<String, Op>,
 }
 
 impl Pending {
-    fn folder(&mut self, name: &'static str) {
-        self.removed.remove(name);
-        self.folders.insert(name);
+    fn put(&mut self, name: &str, op: Op) {
+        self.ops.insert(name.into(), op);
     }
 
-    fn fifo(&mut self, name: &'static str) {
-        self.removed.remove(name);
-        self.fifos.insert(name);
-    }
-
-    fn replace(&mut self, name: &'static str) {
-        self.removed.remove(name);
-        self.replaced.insert(name);
-    }
-
-    fn remove(&mut self, name: &'static str) {
-        if self.fifos.remove(name) {
-            return;
+    fn remove(&mut self, name: &str, existed_before: bool) {
+        if name == "alt" {
+            self.ops.retain(|k, _| !k.starts_with("alt/"));
         }
-        self.replaced.remove(name);
-        self.removed.insert(name);
-    }
-
-    fn remove_alt(&mut self, existed_before: bool) {
-        self.folders.remove("alt");
-        self.replaced.retain(|name| !name.starts_with("alt/"));
-        if existed_before {
-            self.removed.insert("alt");
+        if matches!(self.ops.get(name), Some(Op::Fifo(_))) {
+            self.ops.remove(name);
+        } else if existed_before {
+            self.ops.insert(name.into(), Op::Remove(name.into()));
+        } else {
+            self.ops.remove(name);
         }
-    }
-
-    fn pic_added(&mut self, id: u32) {
-        self.pics_removed.remove(&id);
-        self.pics_added.insert(id);
     }
 
     fn pic_removed(&mut self, id: u32) {
-        if !self.pics_added.remove(&id) {
-            self.pics_removed.insert(id);
+        let name = format!("pic-{id}.sixel");
+        if self.ops.remove(&name).is_none() {
+            self.ops.insert(name.clone(), Op::Remove(name));
         }
     }
 
@@ -175,35 +131,22 @@ impl Pending {
         for (h, (cur, old)) in self.history.iter().zip(HISTORIES) {
             h.emit(cur, old, &mut ops);
         }
-        for &name in &self.folders {
-            ops.push(Op::Folder(name.into()));
-        }
-        for &name in &self.fifos {
-            ops.push(Op::Fifo(name.into()));
-        }
-        for &name in &self.replaced {
-            ops.push(Op::Replace(name.into()));
-        }
-        for id in &self.pics_added {
-            ops.push(Op::Replace(format!("pic-{id}.sixel")));
-        }
-        if let Some(op) = log_op {
-            ops.push(op);
-        }
-        if let Some(to) = self.shown {
-            ops.push(Op::Link { name: "shown".into(), to: to.into() });
-        }
-        for &name in &self.removed {
-            ops.push(Op::Remove(name.into()));
-        }
-        for id in &self.pics_removed {
-            ops.push(Op::Remove(format!("pic-{id}.sixel")));
+        let rank = |op: &Op| match op {
+            Op::Folder(_) | Op::Fifo(_) => 0,
+            Op::Replace(_) => 1,
+            Op::Link { .. } => 2,
+            Op::Remove(_) => 3,
+            _ => 4,
+        };
+        for pass in 0..4 {
+            ops.extend(self.ops.values().filter(|op| rank(op) == pass).cloned());
+            if pass == 1
+                && let Some(op) = log_op.clone()
+            {
+                ops.push(op);
+            }
         }
         ops
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -327,8 +270,8 @@ impl Holder {
         let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs or the status: {e}"))?;
-        self.pending.fifo("in");
-        self.pending.fifo("ctl");
+        self.pending.put("in", Op::Fifo("in".into()));
+        self.pending.put("ctl", Op::Fifo("ctl".into()));
         // What it runs, as it was given: the program and each of its arguments, each ended by a zero
         // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
         // blanks, which cannot be split again: this is what starts the same anew. Written when the
@@ -363,7 +306,7 @@ impl Holder {
         for (idx, history) in ["history", "history.styled"].into_iter().enumerate() {
             File::create(history).map_err(|e| format!("cannot make {history}: {e}"))?;
             if let Some(h) = self.pending.history.get_mut(idx) {
-                h.on_replace();
+                h.cur = Some(Hist::Replaced);
             }
         }
         self.publish(None).map_err(|e| format!("cannot write the screen: {e}"))?;
@@ -632,7 +575,7 @@ impl Holder {
                 let after = file.metadata().map(|m| m.len()).unwrap_or(before);
                 if let Some(h) = h {
                     if fresh {
-                        h.on_replace();
+                        h.cur = Some(Hist::Replaced);
                     } else if after != before {
                         h.on_edit(before, after);
                     }
@@ -657,7 +600,7 @@ impl Holder {
                         if File::create(name).is_ok()
                             && let Some(h) = self.pending.history.get_mut(idx)
                         {
-                            h.on_replace();
+                            h.cur = Some(Hist::Replaced);
                         }
                         let _ = append(new, self.pending.history.get_mut(idx), false);
                         Err(e)
@@ -702,15 +645,15 @@ impl Holder {
         if ended.is_some() {
             for name in ["in", "ctl"] {
                 let _ = fs::remove_file(name);
-                self.pending.remove(name);
+                self.pending.remove(name, true);
             }
         }
         let cwd_now = file_stamp("cwd");
         if cwd_now != self.cwd_stamp {
             if cwd_now.is_some() {
-                self.pending.replace("cwd");
+                self.pending.put("cwd", Op::Replace("cwd".into()));
             } else {
-                self.pending.remove("cwd");
+                self.pending.remove("cwd", true);
             }
         }
         let log_op = if !self.published_once {
@@ -726,7 +669,7 @@ impl Holder {
         replace(changes::FILE, text.as_bytes())?;
         self.turn(false)?;
         self.changes.commit(entry);
-        self.pending.clear();
+        self.pending = Pending::default();
         self.log_published = self.logged;
         self.cwd_stamp = cwd_now;
         self.alt_published = self.written.get("alt").is_some_and(Option::is_some);
@@ -740,8 +683,9 @@ impl Holder {
             // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
             self.pictures.insert(id);
             // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
-            match replace(format!("pic-{id}.sixel"), &data) {
-                Ok(()) => self.pending.pic_added(id),
+            let pic = format!("pic-{id}.sixel");
+            match replace(&pic, &data) {
+                Ok(()) => self.pending.put(&pic, Op::Replace(pic.clone())),
                 Err(e) => {
                     self.term.keep_pictures(|kept| kept != id);
                     self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
@@ -805,12 +749,16 @@ impl Holder {
                 self.written.retain(|file, _| bytes.is_some() || !file.starts_with(name));
                 write(name, bytes.as_deref())?;
                 match (name, bytes.as_deref()) {
-                    ("main" | "alt", Some(_)) => self.pending.folder(name),
-                    ("alt", None) => self.pending.remove_alt(self.alt_published),
-                    ("shown", Some(b"alt")) => self.pending.shown = Some("alt"),
-                    ("shown", Some(_)) => self.pending.shown = Some("main"),
-                    (_, Some(_)) => self.pending.replace(name),
-                    (_, None) => self.pending.remove(name),
+                    ("main" | "alt", Some(_)) => self.pending.put(name, Op::Folder(name.into())),
+                    ("alt", None) => self.pending.remove("alt", self.alt_published),
+                    ("shown", Some(b"alt")) => {
+                        self.pending.put("shown", Op::Link { name: "shown".into(), to: "alt".into() })
+                    }
+                    ("shown", Some(_)) => {
+                        self.pending.put("shown", Op::Link { name: "shown".into(), to: "main".into() })
+                    }
+                    (_, Some(_)) => self.pending.put(name, Op::Replace(name.into())),
+                    (_, None) => self.pending.remove(name, true),
                 }
                 self.written.insert(name, bytes);
             }
@@ -820,7 +768,7 @@ impl Holder {
         // written again (what is on the terminal's clipboard may be another's by now).
         if let Some(bytes) = &out.clipboard {
             replace("clipboard", bytes)?;
-            self.pending.replace("clipboard");
+            self.pending.put("clipboard", Op::Replace("clipboard".into()));
         }
         // The directory the program says it is in: kept if it is one of this machine (no host
         // named, or this one's name or address), and forgotten if it is another machine's (a
@@ -834,14 +782,12 @@ impl Holder {
             match (here, path.starts_with('/')) {
                 (true, true) => {
                     replace("cwd", format!("{path}\n").as_bytes())?;
-                    self.pending.replace("cwd");
+                    self.pending.put("cwd", Op::Replace("cwd".into()));
                 }
                 (true, false) => {}
                 (false, _) => {
                     write("cwd", None)?;
-                    if self.cwd_stamp.is_some() {
-                        self.pending.remove("cwd");
-                    }
+                    self.pending.remove("cwd", self.cwd_stamp.is_some());
                 }
             }
         }
@@ -850,7 +796,7 @@ impl Holder {
         if let Some(text) = &out.notice {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
-            self.pending.replace("notice");
+            self.pending.put("notice", Op::Replace("notice".into()));
         }
         Ok(())
     }
