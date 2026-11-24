@@ -121,6 +121,11 @@ lines   (in a screen's folder) two lines: how many lines are before the screen's
         continues history's last line). `{ read -r top; read -r wraps; } < main/lines`
 generation   a number: odd while the holder is writing the pane's files, even when they
         agree (below)
+ops     what each of the last rounds changed, a line a thing under `round N` for the even
+        generation that round ends at: `replace NAME`, `append NAME AT LEN` (cut back to AT
+        bytes if it was longer, now LEN: what follows AT is new), `rename FROM TO`, `link
+        NAME TO`, `folder NAME`, `fifo NAME`, `remove NAME`. A tail of rounds to 64 KiB:
+        `awk '/^round /{n=$2} n>42' "$P/ops"` is what changed after round 42
 title   the window title the program set (absent until it does)
 cwd     the program's directory, if it announces it (absent else): a shell must, at each
         prompt, a % in the path as %25. For bash: PROMPT_COMMAND='printf "\033]7;file://%s\007" "${PWD//%/%25}"'
