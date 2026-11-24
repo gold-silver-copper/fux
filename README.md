@@ -118,6 +118,7 @@ name as an empty pane for one frame.
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
 | `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
 | `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 0, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
+| `ops` | what that round changed, as text (`append`, `rename`, `replace`, `link`, `folder`, `fifo`, `remove`), a tail of the last 16 rounds that ended well, oldest first: each is its even `generation` and then one fact a line. Written in the round, before `generation` becomes even, and replaced whole (32 KiB at most; a tail that does not fit drops its oldest rounds). A carrier that has the round before the tail's first applies each later round and reads no folder; any other tail, or none, is one walk. A file written by hand (`pwd > "$P/cwd"`, or any other write beside the holder) is not a line of `ops` |
 | `size` | `COLS ROWS` (`read cols rows < size`) |
 | `cursor` | `ROW COL shown\|hidden SHAPE`: the cursor of the screen shown (a terminal has one), row and column from 0, and the shape's number as a program sets it (0 to 6); then, if the program gave the cursor a colour (OSC 12), a fifth word, `#` and six hex digits |
 | `modes` | one line of words, empty when none: how input is to be sent to the program. `appcursor`, `keypad`, `paste`, `focus` (it asked to be told when its pane gains and loses the keys), `mouse9`, `mouse1000`, `mouse1002` or `mouse1003` (the mouse reports the program asked for), `mousesgr` (their newer form), `keysN` (the keyboard flags in force for it, below) |
@@ -173,9 +174,7 @@ Resolve `shown` inside the read (`cat "$P/shown/screen"`), not before it, and
 have the path name the same pane throughout (`together` keeps what it knows
 in `d`, `g` and `tries`, which its command must leave alone, as it must not
 call `together` itself; and it runs the command anew each time: a command
-that writes a file writes it anew). The number speaks for what the holder alone writes: not for `cwd`,
-which is the program's to write too,
-nor for `log`, the FIFOs or a script's own files. What is lost for good
+that writes a file writes it anew). The number speaks for what the holder writes, `ops` included: a `cwd` the program named, a line the holder added to `log`, and the two FIFOs. A file a person wrote beside the holder is not in `ops`, and a carrier that reads `ops` does not carry it. What is lost for good
 does not keep it odd: history a file could not take is a line in `log`, and
 the round ends. A round that cannot begin (the odd number cannot be written:
 `log` says why) changes no file, and the number stays the even one it was;
