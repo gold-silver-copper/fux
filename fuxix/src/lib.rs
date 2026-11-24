@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Error, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -28,6 +28,9 @@ mod os {
         target_arch = "powerpc64"
     ));
     pub const O_NOFOLLOW: c_int = if AS_ARM { 0o100000 } else { 0o400000 };
+    // (As `O_NOFOLLOW`: the generic number on arm64 and its kin, x86's on x86-64.)
+    pub const O_DIRECTORY: c_int = if AS_ARM { 0o40000 } else { 0o200000 };
+    pub const O_CLOEXEC: c_int = 0o2000000;
     pub const SIGCHLD: c_int = 17;
     pub const TIOCSCTTY: c_ulong = 0x540E;
     pub const TIOCGWINSZ: c_ulong = 0x5413;
@@ -40,6 +43,8 @@ mod os {
     use std::ffi::{c_int, c_uint, c_ulong};
     pub const O_NONBLOCK: c_int = 0x0004;
     pub const O_NOFOLLOW: c_int = 0x0100;
+    pub const O_DIRECTORY: c_int = 0x100000;
+    pub const O_CLOEXEC: c_int = 0x1000000;
     pub const SIGCHLD: c_int = 20;
     pub const TIOCSCTTY: c_ulong = 0x2000_7461;
     pub const TIOCGWINSZ: c_ulong = 0x4008_7468;
@@ -91,6 +96,7 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: os::Nfds, timeout: c_int) -> c_int;
     fn mkfifo(path: *const c_char, mode: os::Mode) -> c_int;
+    fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn tcgetattr(fd: c_int, termios: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, actions: c_int, termios: *const Termios) -> c_int;
     fn cfmakeraw(termios: *mut Termios);
@@ -228,6 +234,116 @@ pub fn fifo(path: impl AsRef<Path>) -> io::Result<File> {
     if file.metadata()?.file_type().is_fifo() { Ok(file) } else { Err(io::ErrorKind::InvalidInput.into()) }
 }
 
+/// A folder held open, to read (and, for a file already there, to write) beneath: everything
+/// opened through it is beneath the folder that was opened, whatever has its name by then,
+/// and no link is followed on the way. A name given to it is one name, or names with `/`
+/// between (for `regular` and `writable`); `.` and `..` are no name to it. It makes nothing
+/// and holds no list of the folder: making and naming what is there are still by path.
+pub struct Folder(File);
+
+const O_RDONLY: c_int = 0;
+const O_WRONLY: c_int = 1;
+
+fn one(name: &str) -> io::Result<CString> {
+    match name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        true => Err(io::ErrorKind::InvalidInput.into()),
+        false => Ok(CString::new(name)?),
+    }
+}
+
+impl Folder {
+    /// The folder a path names, held open: not what a link of that path leads to.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Folder> {
+        let file =
+            OpenOptions::new().read(true).custom_flags(os::O_DIRECTORY | os::O_NOFOLLOW | os::O_NONBLOCK).open(path)?;
+        match file.metadata()?.is_dir() {
+            true => Ok(Folder(file)),
+            false => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// Another hold on the same folder (the same open file: a lock taken on one is on both).
+    pub fn try_clone(&self) -> io::Result<Folder> {
+        Ok(Folder(self.0.try_clone()?))
+    }
+
+    /// The same folder opened anew (`.`, through this one): another open file, so a lock can
+    /// be asked of it and let go with it, as `open` of a path asks.
+    pub fn again(&self) -> io::Result<File> {
+        self.at_name(CString::new(".")?, O_RDONLY | os::O_DIRECTORY | os::O_NOFOLLOW)
+    }
+
+    /// Which folder this is: its device and its number, of the folder held, not of a path.
+    pub fn id(&self) -> io::Result<(u64, u64)> {
+        let meta = self.0.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn at_name(&self, name: CString, flags: c_int) -> io::Result<File> {
+        // SAFETY: the name is a valid NUL-terminated string for the call, the descriptor is
+        // this folder's, and a mode is passed though only a making open reads it.
+        let fd = check(unsafe { openat(self.0.as_raw_fd(), name.as_ptr(), flags | os::O_CLOEXEC, 0o600 as c_int) })?;
+        // SAFETY: openat succeeded, so the descriptor is open and nobody else owns it.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn at(&self, name: &str, flags: c_int) -> io::Result<File> {
+        self.at_name(one(name)?, flags)
+    }
+
+    /// The folder of one name beneath this one, held open as this one is.
+    pub fn child(&self, name: &str) -> io::Result<Folder> {
+        let file = self.at(name, O_RDONLY | os::O_DIRECTORY | os::O_NOFOLLOW | os::O_NONBLOCK)?;
+        match file.metadata()?.is_dir() {
+            true => Ok(Folder(file)),
+            false => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// The folder a name is in and its last part: each folder on the way is held and no link
+    /// followed, so the last part is reached only beneath this folder.
+    fn parent(&self, name: &str) -> io::Result<(Folder, String)> {
+        let mut parts = name.split('/');
+        let mut leaf = parts.next().unwrap_or_default().to_string();
+        let mut folder = self.try_clone()?;
+        for part in parts {
+            folder = folder.child(&leaf)?;
+            leaf = part.to_string();
+        }
+        Ok((folder, leaf))
+    }
+
+    /// `open_regular`, beneath this folder.
+    pub fn regular(&self, name: &str) -> io::Result<File> {
+        let (folder, leaf) = self.parent(name)?;
+        let file = folder.at(&leaf, O_RDONLY | os::O_NONBLOCK | os::O_NOFOLLOW)?;
+        match file.metadata()?.is_file() {
+            true => Ok(file),
+            false => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// A file beneath this folder, opened to write without waiting: a link of its name is not
+    /// written through (the open fails), and nothing that is no file.
+    pub fn writable(&self, name: &str) -> io::Result<File> {
+        let (folder, leaf) = self.parent(name)?;
+        let file = folder.at(&leaf, O_WRONLY | os::O_NONBLOCK | os::O_NOFOLLOW)?;
+        match file.metadata()?.is_file() {
+            true => Ok(file),
+            false => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// `open_fifo`, beneath this folder. One name only.
+    pub fn fifo(&self, name: &str) -> io::Result<File> {
+        let file = self.at(name, O_WRONLY | os::O_NONBLOCK | os::O_NOFOLLOW)?;
+        match file.metadata()?.file_type().is_fifo() {
+            true => Ok(file),
+            false => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+}
+
 /// A terminal in raw mode. Dropped, it writes the terminal what it was given to say on leaving
 /// and then puts its mode back as it was.
 pub struct Raw(File, Termios, &'static [u8]);
@@ -254,4 +370,67 @@ pub fn raw_mode(tty: File, leaving: &'static [u8]) -> io::Result<Raw> {
 fn set_mode(tty: &File, termios: &Termios) -> io::Result<()> {
     // SAFETY: tcsetattr reads one termios that tcgetattr filled. 0 is TCSANOW.
     check(unsafe { tcsetattr(tty.as_raw_fd(), 0, termios) }).map(drop)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fuxix-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read(mut file: File) -> String {
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_held_folder_is_the_folder_that_was_opened() {
+        let tmp = scratch("held");
+        let (dir, aside) = (tmp.join("pane"), tmp.join("aside"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("status"), "first").unwrap();
+        let held = Folder::open(&dir).unwrap();
+        // The folder is moved away and another takes its name: what is read beneath the
+        // held one is still the first folder's, and its number is still its own.
+        std::fs::rename(&dir, &aside).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("status"), "second").unwrap();
+        assert_eq!(read(held.regular("status").unwrap()), "first");
+        assert_ne!(held.id().unwrap(), Folder::open(&dir).unwrap().id().unwrap());
+        // And with the held folder's files gone, a read finds nothing there: it does not
+        // find the folder that has the name now.
+        std::fs::remove_file(aside.join("status")).unwrap();
+        assert!(held.regular("status").is_err());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn no_link_beneath_a_held_folder_is_followed() {
+        let tmp = scratch("links");
+        let (dir, outside) = (tmp.join("pane"), tmp.join("outside"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "outside").unwrap();
+        symlink(&outside, dir.join("main")).unwrap();
+        symlink("../outside/secret", dir.join("leaf")).unwrap();
+        let held = Folder::open(&dir).unwrap();
+        // Neither a link for a folder on the way nor one for the file itself is followed,
+        // to read or to write; and no name climbs out of the folder.
+        assert!(held.regular("main/secret").is_err());
+        assert!(held.regular("leaf").is_err());
+        assert!(held.writable("leaf").is_err());
+        assert!(held.regular("../outside/secret").is_err());
+        assert!(held.child("..").is_err());
+        assert_eq!(read(open(outside.join("secret"), false).unwrap()), "outside");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }
