@@ -153,9 +153,15 @@ impl Holder {
             let pid = pid.map_or(String::new(), |pid| format!("pid {pid}\n"));
             replace("status", format!("holder {}\n{pid}command {command}\n", std::process::id()).as_bytes())
         };
-        let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
+        // Which run this folder is, before anything else of it: sixteen bytes from the system,
+        // written once. `status` is written twice on purpose, and a person can write it; these
+        // bytes are not either, and a folder started anew has another sixteen.
+        let mut run_bytes = [0u8; crate::RUN];
+        let named = sys::open("/dev/urandom", false).and_then(|mut random| random.read_exact(&mut run_bytes));
+        let named = named.and_then(|()| replace("run", &run_bytes));
+        let fifos = named.and_then(|()| sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?))));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
-        let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs or the status: {e}"))?;
+        let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs, the run or the status: {e}"))?;
         // What it runs, as it was given: the program and each of its arguments, each ended by a zero
         // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
         // blanks, which cannot be split again: this is what starts the same anew. Written when the

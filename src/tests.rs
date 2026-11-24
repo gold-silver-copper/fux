@@ -469,3 +469,19 @@ fn arrange_puts_a_tabs_panes_in_a_row_a_column_a_grid_or_one_beside_the_rest() {
         assert_eq!(arranged("* a focus=a\n", way), "* a focus=a\n");
     }
 }
+
+#[test]
+fn a_run_is_sixteen_bytes_of_a_file_and_not_a_link_or_a_longer_file() {
+    let dir = std::env::temp_dir().join(format!("fux-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(crate::run(&dir).is_none());
+    std::fs::write(dir.join("run"), [1u8; crate::RUN]).unwrap();
+    assert_eq!(crate::run(&dir), Some([1u8; crate::RUN]));
+    std::fs::write(dir.join("run"), [1u8; crate::RUN + 1]).unwrap();
+    assert!(crate::run(&dir).is_none());
+    std::fs::remove_file(dir.join("run")).unwrap();
+    std::os::unix::fs::symlink("somewhere", dir.join("run")).unwrap();
+    assert!(crate::run(&dir).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

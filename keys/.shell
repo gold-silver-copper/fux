@@ -13,13 +13,22 @@ code=$?
 # (A program that could not be run at all has said why: that stays to be read.
 # One that is there to run has run, and 126 or 127 is its own: a shell's last command's, say.)
 case $code in 126 | 127) [ -x "$(command -v "${1:-${SHELL:-sh}}" 2> /dev/null)" ] || { echo "it could not be run: Enter closes this pane"; read -r _; } ;; esac
-here=$("$(dirname "$0")/.here" "$s" 2>/dev/null) && id=$(ls -di "$here" 2>/dev/null) || exit $code
+here=$("$(dirname "$0")/.here" "$s" 2>/dev/null) || exit $code
+# Which folder is this pane's. A holder's `run` is sixteen bytes, and may hold any byte, so it
+# is compared as hex and not as a shell word. A folder with none is known by its inode, as before.
 # Only its own folder: if it is moved now and another pane has its name by
 # the next look, that one is not this script's to remove.
+run=$(od -An -tx1 "$here/run" 2>/dev/null | tr -d ' \n')
+if [ -n "$run" ]; then
+  same() { [ "$(od -An -tx1 "$here/run" 2>/dev/null | tr -d ' \n')" = "$run" ]; }
+else
+  run=$(ls -di "$here" 2>/dev/null) || exit $code
+  same() { [ "$(ls -di "$here" 2>/dev/null)" = "$run" ]; }
+fi
 # (The holder may write a file into it in the moment it is emptied, and `rm`
 # then finds it "not empty": so once more, a few times, without a word.)
 n=0
-while [ "$(ls -di "$here" 2>/dev/null)" = "$id" ] && [ $n -lt 20 ]; do
+while same && [ $n -lt 20 ]; do
   rm -rf "$here" 2>/dev/null || sleep 0.05
   n=$((n + 1))
 done

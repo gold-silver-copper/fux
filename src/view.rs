@@ -107,7 +107,7 @@ struct Pane {
     /// The pane's folder, while it is a tile: with another folder under its name it is another pane.
     folder: Option<Rc<Folder>>,
     /// Which folder what is known here was read of: kept while the pane is no tile.
-    of: Option<(u64, u64)>,
+    of: Option<Id>,
     state: String,
     /// The addresses of the links on the screen: a cell's `link` less one is its place here.
     addresses: Vec<String>,
@@ -121,11 +121,18 @@ struct Pane {
     cursor_colour: Option<[u8; 3]>,
 }
 
-/// Which folder a pane is: its device and its number. The folder is held open where that can be
-/// done, as the number alone is the next folder's once this one is removed: one handle for a
-/// pane, its tile's and its held keys' alike.
+/// Which folder a pane is. A holder's `run`, when the folder has one: sixteen bytes written
+/// once, which a rename keeps and the next folder under the name does not. A folder with none
+/// is its device and inode, and is held open while it is a tile so that number is not the next
+/// folder's until the tile lets it go. One for a pane, its tile's and its held keys' alike.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Id {
+    Run([u8; crate::RUN]),
+    Inode((u64, u64)),
+}
+
 struct Folder {
-    id: (u64, u64),
+    id: Id,
     _held: Option<File>,
 }
 
@@ -138,6 +145,9 @@ impl Folder {
     /// fewer than `SPARE` files to open (it is then known by its number alone, as it is when it
     /// cannot be opened at all for that reason).
     fn of(path: &Path) -> Option<Rc<Folder>> {
+        if let Some(run) = crate::run(path) {
+            return Some(Rc::new(Folder { id: Id::Run(run), _held: None }));
+        }
         let id = |folder: fs::Metadata| (folder.dev(), folder.ino());
         let held = sys::open(path, false).ok().and_then(|held| Some((id(held.metadata().ok()?), held)));
         let spare = || (0..SPARE).map(|_| sys::open("/", false)).collect::<io::Result<Vec<_>>>().is_ok();
@@ -145,12 +155,15 @@ impl Folder {
             Some((id, held)) => (id, spare().then_some(held)),
             None => (id(fs::metadata(path).ok()?), None),
         };
-        Some(Rc::new(Folder { id, _held: held }))
+        Some(Rc::new(Folder { id: Id::Inode(id), _held: held }))
     }
 
     /// Whether the folder a name has now is this one.
     fn is(&self, path: &Path) -> bool {
-        fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == self.id)
+        match self.id {
+            Id::Run(run) => crate::run(path) == Some(run),
+            Id::Inode(id) => fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == id),
+        }
     }
 }
 
@@ -1616,4 +1629,52 @@ fn menu_entries(directory: &Path) -> Vec<Entry> {
     entries.sort_by(|a, b| (&a.2, &a.0).cmp(&(&b.2, &b.0)));
     entries.extend(names.next().map(|_| ("…".to_string(), "more keys than a menu lists".to_string(), String::new())));
     entries
+}
+
+#[cfg(test)]
+mod folder_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fux-folder-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_holders_pane_is_its_run_file_and_not_the_next_folder_in_its_place() {
+        let tmp = scratch("run");
+        let (was, now) = (tmp.join("was"), tmp.join("now"));
+        fs::create_dir(&was).unwrap();
+        fs::write(was.join("run"), [7u8; crate::RUN]).unwrap();
+        let folder = Folder::of(&was).unwrap();
+        // Renamed, it is the same pane: the bytes went with the folder. No descriptor is held for that.
+        fs::rename(&was, &now).unwrap();
+        assert!(folder.is(&now) && folder._held.is_none());
+        // A new folder under the old name is not it, whatever number the disk gave that folder.
+        fs::create_dir(&was).unwrap();
+        fs::write(was.join("status"), b"holder 7\n").unwrap();
+        assert!(!folder.is(&was));
+        // The bytes are the identity. Copying them is the user's own doing.
+        fs::write(was.join("run"), [7u8; crate::RUN]).unwrap();
+        assert!(folder.is(&was));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_folder_with_no_run_is_its_inode_while_the_tile_holds_it() {
+        let tmp = scratch("inode");
+        let (was, now) = (tmp.join("was"), tmp.join("now"));
+        fs::create_dir(&was).unwrap();
+        let folder = Folder::of(&was).unwrap();
+        assert!(folder._held.is_some() && folder.is(&was));
+        fs::rename(&was, &now).unwrap();
+        assert!(folder.is(&now));
+        fs::create_dir(&was).unwrap();
+        assert!(!folder.is(&was));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -1076,6 +1076,23 @@ fn a_pane_is_one_run_and_a_name_that_is_there_is_refused_whatever_is_there() {
 }
 
 #[test]
+fn a_panes_run_is_sixteen_bytes_written_once() {
+    use std::os::unix::fs::MetadataExt;
+    let session = Session::new("runfile");
+    let pane = session.start("p", &["sh", "-c", "echo hi; sleep 600"]);
+    let bytes = fs::read(pane.join("run")).unwrap();
+    assert_eq!(bytes.len(), fux::RUN);
+    assert_eq!(fux::run(&pane), Some(bytes.as_slice().try_into().unwrap()));
+    let inode = fs::metadata(pane.join("run")).unwrap().ino();
+    let generation = fact(&pane, "generation");
+    send(&pane.join("ctl"), "resize 40 12\n");
+    until("a later round was written", || fact(&pane, "generation") != generation);
+    // A round replaces the files it writes. `run` is not one of them.
+    assert_eq!(fs::metadata(pane.join("run")).unwrap().ino(), inode);
+    assert_eq!(fs::read(pane.join("run")).unwrap(), bytes);
+}
+
+#[test]
 fn a_pane_and_a_workspace_are_named_by_a_path_as_by_a_name() {
     // An argument that begins with `/` or `.` is a directory's path, and any other a name in the
     // default session. A pane named by a path is the last part of it, in the workspace that the

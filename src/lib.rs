@@ -11,6 +11,8 @@ pub const TERM_PROGRAM: &str = "fux";
 /// would misread one this fux writes (a file's meaning or shape changed, a file a reader needs gone), and not
 /// when a file is added.
 pub const FORMAT: u32 = 1;
+/// How many bytes name one run of a pane: the whole of its `run` file.
+pub const RUN: usize = 16;
 
 /// What a round did to a name, as a line of `changes` says it (after the round's number).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +168,20 @@ pub fn plain(text: &str) -> String {
 pub type Stamp = Option<(u64, i64, i64, u64)>;
 pub fn stamp(file: fs::Metadata) -> (u64, i64, i64, u64) {
     (file.ino(), file.mtime(), file.mtime_nsec(), file.len())
+}
+
+/// The bytes in `dir`'s `run`, when that file is a file of exactly `RUN` bytes and not a link.
+/// The holder writes it once, before the program starts, and never again: it is which run the
+/// folder is, including once the folder's own number on the disk has been given to another.
+pub fn run(dir: &Path) -> Option<[u8; RUN]> {
+    let mut file = sys::open_regular(dir.join("run")).ok()?;
+    let mut bytes = [0u8; RUN];
+    file.read_exact(&mut bytes).ok()?;
+    let mut extra = [0u8; 1];
+    match file.read(&mut extra) {
+        Ok(0) => Some(bytes),
+        _ => None,
+    }
 }
 
 /// Replaces a file in one step, so a reader sees the old one or the new one. The new one is put
@@ -324,7 +340,7 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     say(format!("{pid}\nstate {}", String::from_utf8_lossy(&state).trim_end()).as_bytes())
 }
 
-fn run(args: &[OsString]) -> Result<(), String> {
+fn words(args: &[OsString]) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().and_then(|a| a.to_str()) {
         Some("dir") => say(session()?.as_os_str().as_bytes()),
@@ -375,7 +391,7 @@ pub fn main() -> ExitCode {
 pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     sys::own_children();
     let args: Vec<OsString> = args.into_iter().collect();
-    match run(&args) {
+    match words(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             // What is quoted may be anything: no control codes, and not without end.
