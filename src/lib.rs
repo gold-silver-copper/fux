@@ -12,6 +12,7 @@ pub const TERM_PROGRAM: &str = "fux";
 /// when a file is added.
 pub const FORMAT: u32 = 1;
 
+pub mod changes;
 mod holder;
 mod keys;
 mod layout;

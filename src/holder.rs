@@ -4,6 +4,7 @@
 //! FIFOs. It handles no signals: killed, it is gone, and the kernel hangs up
 //! its program.
 
+use crate::changes::{self, Op};
 use crate::sys::{self, Winsize};
 use crate::term::{Out, Picture, SIZE_MAX, TERM, Term, files};
 use crate::{plain, replace};
@@ -47,6 +48,170 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 const MAIN: [&str; 6] = ["main", "main/lines", "main/links", "main/pictures", "main/screen", "main/screen.styled"];
 const ALT: [&str; 6] = ["alt", "alt/lines", "alt/links", "alt/pictures", "alt/screen", "alt/screen.styled"];
 
+/// The two history files, each paired with the name it is put aside under.
+const HISTORIES: [(&str, &str); 2] = [("history", "history.1"), ("history.styled", "history.styled.1")];
+
+#[derive(Default)]
+struct HistoryOps {
+    /// State of `history.1` relative to the previous even generation.
+    old: Option<OldHist>,
+    /// State of `history` relative to the previous even generation.
+    cur: Option<CurHist>,
+}
+
+enum OldHist {
+    /// Renamed from `history` (with any edits made to it before the rename).
+    FromCur(Option<(u64, u64)>),
+    /// Newly created or rotated more than once in the same round.
+    Replaced,
+}
+
+enum CurHist {
+    /// Modified in place: bytes `[0, at)` unchanged, length now `len`.
+    Edit(u64, u64),
+    /// Newly created (first round, after a rename, or after a failed rename).
+    Replaced,
+}
+
+impl HistoryOps {
+    fn on_edit(&mut self, at: u64, len: u64) {
+        self.cur = Some(match self.cur {
+            None => CurHist::Edit(at, len),
+            Some(CurHist::Edit(prev, _)) => CurHist::Edit(prev.min(at), len),
+            Some(CurHist::Replaced) => CurHist::Replaced,
+        });
+    }
+
+    fn on_rename(&mut self) {
+        self.old = Some(match self.cur.take() {
+            None => OldHist::FromCur(None),
+            Some(CurHist::Edit(at, len)) => OldHist::FromCur(Some((at, len))),
+            Some(CurHist::Replaced) => OldHist::Replaced,
+        });
+    }
+
+    fn on_replace(&mut self) {
+        self.cur = Some(CurHist::Replaced);
+    }
+
+    fn emit(&self, cur: &str, old: &str, out: &mut Vec<Op>) {
+        match self.old {
+            Some(OldHist::FromCur(edit)) => {
+                out.push(Op::Rename { from: cur.into(), to: old.into() });
+                if let Some((at, len)) = edit {
+                    out.push(Op::Append { name: old.into(), at, len });
+                }
+            }
+            Some(OldHist::Replaced) => out.push(Op::Replace(old.into())),
+            None => {}
+        }
+        match self.cur {
+            Some(CurHist::Edit(at, len)) => out.push(Op::Append { name: cur.into(), at, len }),
+            Some(CurHist::Replaced) => out.push(Op::Replace(cur.into())),
+            None => {}
+        }
+    }
+}
+
+/// Everything the holder changed since the last even `generation`: kept across failed publishes
+/// until `generation` turns even again, then emitted as one round in `changes`.
+#[derive(Default)]
+struct Pending {
+    history: [HistoryOps; 2],
+    folders: BTreeSet<&'static str>,
+    fifos: BTreeSet<&'static str>,
+    replaced: BTreeSet<&'static str>,
+    pics_added: BTreeSet<u32>,
+    pics_removed: BTreeSet<u32>,
+    shown: Option<&'static str>,
+    removed: BTreeSet<&'static str>,
+}
+
+impl Pending {
+    fn folder(&mut self, name: &'static str) {
+        self.removed.remove(name);
+        self.folders.insert(name);
+    }
+
+    fn fifo(&mut self, name: &'static str) {
+        self.removed.remove(name);
+        self.fifos.insert(name);
+    }
+
+    fn replace(&mut self, name: &'static str) {
+        self.removed.remove(name);
+        self.replaced.insert(name);
+    }
+
+    fn remove(&mut self, name: &'static str) {
+        if self.fifos.remove(name) {
+            return;
+        }
+        self.replaced.remove(name);
+        self.removed.insert(name);
+    }
+
+    fn remove_alt(&mut self, existed_before: bool) {
+        self.folders.remove("alt");
+        self.replaced.retain(|name| !name.starts_with("alt/"));
+        if existed_before {
+            self.removed.insert("alt");
+        }
+    }
+
+    fn pic_added(&mut self, id: u32) {
+        self.pics_removed.remove(&id);
+        self.pics_added.insert(id);
+    }
+
+    fn pic_removed(&mut self, id: u32) {
+        if !self.pics_added.remove(&id) {
+            self.pics_removed.insert(id);
+        }
+    }
+
+    fn to_ops(&self, log_op: Option<Op>) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for (h, (cur, old)) in self.history.iter().zip(HISTORIES) {
+            h.emit(cur, old, &mut ops);
+        }
+        for &name in &self.folders {
+            ops.push(Op::Folder(name.into()));
+        }
+        for &name in &self.fifos {
+            ops.push(Op::Fifo(name.into()));
+        }
+        for &name in &self.replaced {
+            ops.push(Op::Replace(name.into()));
+        }
+        for id in &self.pics_added {
+            ops.push(Op::Replace(format!("pic-{id}.sixel")));
+        }
+        if let Some(op) = log_op {
+            ops.push(op);
+        }
+        if let Some(to) = self.shown {
+            ops.push(Op::Link { name: "shown".into(), to: to.into() });
+        }
+        for &name in &self.removed {
+            ops.push(Op::Remove(name.into()));
+        }
+        for id in &self.pics_removed {
+            ops.push(Op::Remove(format!("pic-{id}.sixel")));
+        }
+        ops
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The stamp of a regular file (links not followed), for noticing a shell's own `cwd`.
+fn file_stamp(name: &str) -> crate::Stamp {
+    fs::symlink_metadata(name).ok().filter(|m| m.is_file()).map(crate::stamp)
+}
+
 struct Holder {
     term: Term,
     /// The pty, and with it what waits to be written to the program: hung up, both are gone, and
@@ -64,6 +229,18 @@ struct Holder {
     /// Which `colours` and `keyboard` of the session were read last.
     told: (crate::Stamp, crate::Stamp),
     logged: usize,
+    log_full: bool,
+    log_published: usize,
+    /// The stamp of `cwd` as of the last published round (so a shell's `pwd > cwd` is carried too).
+    cwd_stamp: crate::Stamp,
+    /// Whether `alt` existed at the last published round.
+    alt_published: bool,
+    /// Whether the first even round has been published.
+    published_once: bool,
+    /// Changes made since the last even `generation`.
+    pending: Pending,
+    /// Bounded tail of rounds written to `changes`.
+    changes: changes::Tail,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
@@ -118,6 +295,13 @@ pub fn hold(args: &[OsString]) -> Result<(), String> {
         pictures: BTreeSet::new(),
         told: (None, None),
         logged: 0,
+        log_full: false,
+        log_published: 0,
+        cwd_stamp: None,
+        alt_published: false,
+        published_once: false,
+        pending: Pending::default(),
+        changes: changes::Tail::default(),
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
     // The FIFOs are there for as long as the pane is kept, and not after: not after a program
@@ -143,6 +327,8 @@ impl Holder {
         let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs or the status: {e}"))?;
+        self.pending.fifo("in");
+        self.pending.fifo("ctl");
         // What it runs, as it was given: the program and each of its arguments, each ended by a zero
         // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
         // blanks, which cannot be split again: this is what starts the same anew. Written when the
@@ -174,8 +360,11 @@ impl Holder {
     }
 
     fn run(&mut self, input: &File, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
-        for history in ["history", "history.styled"] {
+        for (idx, history) in ["history", "history.styled"].into_iter().enumerate() {
             File::create(history).map_err(|e| format!("cannot make {history}: {e}"))?;
+            if let Some(h) = self.pending.history.get_mut(idx) {
+                h.on_replace();
+            }
         }
         self.publish(None).map_err(|e| format!("cannot write the screen: {e}"))?;
         // (The pane is up: `fux start` waits for this line.)
@@ -224,6 +413,10 @@ impl Holder {
                 looked = now;
                 if fs::symlink_metadata("in").is_err() {
                     return Ok(());
+                }
+                // A shell may write `cwd` itself (`pwd > cwd`): publish a round so carriers see it.
+                if file_stamp("cwd") != self.cwd_stamp {
+                    dirty.get_or_insert(now);
                 }
             }
             let waiting = self.pty.as_ref().map_or(0, |(_, waiting)| waiting.len());
@@ -283,12 +476,13 @@ impl Holder {
         const FULL: &str = "the log is full: nothing more is written here";
         let line = plain(line);
         // Only what was written counts, so a write that fails does not close the log.
-        if self.logged + line.len() + 1 + FULL.len() < LOG_MAX {
+        if !self.log_full && self.logged + line.len() + 1 + FULL.len() < LOG_MAX {
             if writeln!(io::stderr(), "{line}").is_ok() {
                 self.logged += line.len() + 1;
             }
-        } else if self.logged < LOG_MAX && writeln!(io::stderr(), "{FULL}").is_ok() {
-            self.logged = LOG_MAX;
+        } else if !self.log_full && writeln!(io::stderr(), "{FULL}").is_ok() {
+            self.logged += FULL.len() + 1;
+            self.log_full = true;
         }
     }
 
@@ -400,11 +594,22 @@ impl Holder {
     /// so: it is not kept to try again, and what a resize sent there is no longer taken back.
     /// Before them, the bytes a resize took back from each file's end go from it (the third of each).
     fn history(&mut self, files: [(&str, &str, usize); 2]) {
-        for (name, _, back) in &files {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(*back as u64));
-            let cut = if *back > 0 { OpenOptions::new().write(true).open(name).and_then(cut) } else { Ok(()) };
-            let kept = cut.err().map(|e| format!("{name} keeps bytes that are on the screen again: {e}"));
-            kept.into_iter().for_each(|kept| self.log(&kept));
+        for (idx, (name, _, back)) in files.iter().enumerate() {
+            if *back > 0 {
+                let cut = OpenOptions::new().write(true).open(name).and_then(|file| {
+                    let len = file.metadata()?.len().saturating_sub(*back as u64);
+                    file.set_len(len)?;
+                    Ok(len)
+                });
+                match cut {
+                    Ok(len) => {
+                        if let Some(h) = self.pending.history.get_mut(idx) {
+                            h.on_edit(len, len);
+                        }
+                    }
+                    Err(e) => self.log(&format!("{name} keeps bytes that are on the screen again: {e}")),
+                }
+            }
         }
         // Once either file is past its size both are put aside, where the last of these lines ends: no line is in
         // two files, and the two have the same lines. Neither while their last rows are a resize's to take back, which
@@ -417,16 +622,49 @@ impl Holder {
         let endless = aside && size > 2 * HISTORY_MAX && !files.iter().any(|(_, text, _)| text.contains('\n'));
         let ended = endless && self.term.end_line();
         ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
-        for (name, text, _) in &files {
+        for (idx, (name, text, _)) in files.iter().enumerate() {
             let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
             let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
-            let append =
-                |text: &str| OpenOptions::new().append(true).create(true).open(name)?.write_all(text.as_bytes());
-            let turn = || {
-                let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename(name, format!("{name}.1")));
-                aside.or_else(|e| File::create(name).and(Err(e))).and(append(new))
+            let append = |text: &str, h: Option<&mut HistoryOps>, fresh: bool| -> io::Result<()> {
+                let mut file = OpenOptions::new().append(true).create(true).open(name)?;
+                let before = file.metadata()?.len();
+                let wrote = if text.is_empty() { Ok(()) } else { file.write_all(text.as_bytes()) };
+                let after = file.metadata().map(|m| m.len()).unwrap_or(before);
+                if let Some(h) = h {
+                    if fresh {
+                        h.on_replace();
+                    } else if after != before {
+                        h.on_edit(before, after);
+                    }
+                }
+                wrote
             };
-            if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
+            let step = append(old, self.pending.history.get_mut(idx), false).and_then(|()| {
+                if !(aside && end.is_some()) {
+                    return Ok(());
+                }
+                if ended {
+                    append("\n", self.pending.history.get_mut(idx), false)?;
+                }
+                match fs::rename(name, format!("{name}.1")) {
+                    Ok(()) => {
+                        if let Some(h) = self.pending.history.get_mut(idx) {
+                            h.on_rename();
+                        }
+                        append(new, self.pending.history.get_mut(idx), true)
+                    }
+                    Err(e) => {
+                        if File::create(name).is_ok()
+                            && let Some(h) = self.pending.history.get_mut(idx)
+                        {
+                            h.on_replace();
+                        }
+                        let _ = append(new, self.pending.history.get_mut(idx), false);
+                        Err(e)
+                    }
+                }
+            });
+            if let Err(e) = step {
                 self.log(&format!("{name} was lost (some or all of {} bytes): {e}", text.len()));
                 self.term.keep_lent();
             }
@@ -455,10 +693,45 @@ impl Holder {
             let kept = self.term.has_picture(*id);
             if !kept {
                 let _ = fs::remove_file(format!("pic-{id}.sixel"));
+                self.pending.pic_removed(*id);
             }
             kept
         });
-        written.and_then(|()| self.turn(false))
+        written?;
+        // Remove FIFOs inside the final round so `changes` records them under the final even generation.
+        if ended.is_some() {
+            for name in ["in", "ctl"] {
+                let _ = fs::remove_file(name);
+                self.pending.remove(name);
+            }
+        }
+        let cwd_now = file_stamp("cwd");
+        if cwd_now != self.cwd_stamp {
+            if cwd_now.is_some() {
+                self.pending.replace("cwd");
+            } else {
+                self.pending.remove("cwd");
+            }
+        }
+        let log_op = if !self.published_once {
+            Some(Op::Replace("log".into()))
+        } else if self.logged > self.log_published {
+            Some(Op::Append { name: "log".into(), at: self.log_published as u64, len: self.logged as u64 })
+        } else {
+            None
+        };
+        let next_gen = self.generation.wrapping_add(1);
+        let entry = changes::format_round(next_gen, &self.pending.to_ops(log_op));
+        let text = self.changes.preview(&entry);
+        replace(changes::FILE, text.as_bytes())?;
+        self.turn(false)?;
+        self.changes.commit(entry);
+        self.pending.clear();
+        self.log_published = self.logged;
+        self.cwd_stamp = cwd_now;
+        self.alt_published = self.written.get("alt").is_some_and(Option::is_some);
+        self.published_once = true;
+        Ok(())
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
@@ -467,9 +740,12 @@ impl Holder {
             // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
             self.pictures.insert(id);
             // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
-            if let Err(e) = replace(format!("pic-{id}.sixel"), &data) {
-                self.term.keep_pictures(|kept| kept != id);
-                self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
+            match replace(format!("pic-{id}.sixel"), &data) {
+                Ok(()) => self.pending.pic_added(id),
+                Err(e) => {
+                    self.term.keep_pictures(|kept| kept != id);
+                    self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
+                }
             }
         }
         // Every file is written when it changes. (A picture's rows that went off the top are counted
@@ -528,6 +804,14 @@ impl Holder {
                 // (What was in a folder that goes is forgotten first: removing it may fail with its files gone.)
                 self.written.retain(|file, _| bytes.is_some() || !file.starts_with(name));
                 write(name, bytes.as_deref())?;
+                match (name, bytes.as_deref()) {
+                    ("main" | "alt", Some(_)) => self.pending.folder(name),
+                    ("alt", None) => self.pending.remove_alt(self.alt_published),
+                    ("shown", Some(b"alt")) => self.pending.shown = Some("alt"),
+                    ("shown", Some(_)) => self.pending.shown = Some("main"),
+                    (_, Some(_)) => self.pending.replace(name),
+                    (_, None) => self.pending.remove(name),
+                }
                 self.written.insert(name, bytes);
             }
         }
@@ -536,6 +820,7 @@ impl Holder {
         // written again (what is on the terminal's clipboard may be another's by now).
         if let Some(bytes) = &out.clipboard {
             replace("clipboard", bytes)?;
+            self.pending.replace("clipboard");
         }
         // The directory the program says it is in: kept if it is one of this machine (no host
         // named, or this one's name or address), and forgotten if it is another machine's (a
@@ -547,9 +832,17 @@ impl Holder {
                 || ["localhost", "127.0.0.1", "[::1]"].into_iter().any(same)
                 || sys::host().is_some_and(|name| same(&name));
             match (here, path.starts_with('/')) {
-                (true, true) => replace("cwd", format!("{path}\n").as_bytes())?,
+                (true, true) => {
+                    replace("cwd", format!("{path}\n").as_bytes())?;
+                    self.pending.replace("cwd");
+                }
                 (true, false) => {}
-                (false, _) => write("cwd", None)?,
+                (false, _) => {
+                    write("cwd", None)?;
+                    if self.cwd_stamp.is_some() {
+                        self.pending.remove("cwd");
+                    }
+                }
             }
         }
         // What the program wanted noticed last: a number that grows with each round that writes
@@ -557,6 +850,7 @@ impl Holder {
         if let Some(text) = &out.notice {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
+            self.pending.replace("notice");
         }
         Ok(())
     }
