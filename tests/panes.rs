@@ -3061,8 +3061,8 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
 #[test]
 fn a_viewer_that_may_open_few_files_still_types_into_its_panes() {
     // Thirty panes side by side, and a viewer that may have 32 files open at a time (`ulimit -n`).
-    // It holds a pane's folder open to know it again, where it can: not where that would leave it
-    // none to open a pane's `in` with. What is typed reaches the pane, and a key's release too.
+    // It knows a pane again by its `run` and holds no folder open: what is typed reaches the pane,
+    // and a key's release too.
     let (outer, inner) = (Session::new("fewouter"), Session::new("fewinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();

@@ -153,6 +153,11 @@ impl Holder {
             let pid = pid.map_or(String::new(), |pid| format!("pid {pid}\n"));
             replace("status", format!("holder {}\n{pid}command {command}\n", std::process::id()).as_bytes())
         };
+        // Which run this is, before anything else: a folder that has it is held, or was.
+        let mut run = [0; 16];
+        let random = sys::open("/dev/urandom", false).and_then(|mut random| random.read_exact(&mut run));
+        let run = random.and_then(|()| replace("run", format!("{:032x}\n", u128::from_ne_bytes(run)).as_bytes()));
+        run.map_err(|e| format!("cannot write the run: {e}"))?;
         let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs or the status: {e}"))?;
