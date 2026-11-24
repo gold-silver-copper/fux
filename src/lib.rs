@@ -309,17 +309,16 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     let [dir] = args else {
         return Err("wait takes one pane directory".into());
     };
-    // The holder locks its directory for as long as it lives. The directory is entered first:
+    // The holder locks its directory for as long as it lives. The directory is opened once:
     // the lock and what is read are of that same directory, even if it is renamed meanwhile.
-    let entered = std::env::set_current_dir(dir).and_then(|()| sys::open(".", false));
-    let lock = entered.and_then(|lock| lock.lock_shared().map(|()| lock));
-    let lock = lock.map_err(|e| format!("{}: {e}", Path::new(dir).display()))?;
+    let opened = sys::Dir::open(dir).and_then(|open| open.lock_shared().map(|()| open));
+    let opened = opened.map_err(|e| format!("{}: {e}", Path::new(dir).display()))?;
     // What became of the program is in `state`, and its number in `status`: the holder wrote
     // both, and the last screen after them, before its lock went.
-    let (state, read) = read(sys::open("state", false), 64);
-    read.map_err(|e| format!("{}/state: {e}", Path::new(dir).display()))?;
-    let status = text(Path::new("status"), 64 << 10);
-    drop(lock);
+    let (state, read_state) = read(opened.open_regular("state", false), 64);
+    read_state.map_err(|e| format!("{}/state: {e}", Path::new(dir).display()))?;
+    let status = String::from_utf8_lossy(&read(opened.open_regular("status", false), 64 << 10).0).into_owned();
+    drop(opened);
     let pid = status.lines().find(|line| line.starts_with("pid ")).unwrap_or("pid 0");
     say(format!("{pid}\nstate {}", String::from_utf8_lossy(&state).trim_end()).as_bytes())
 }

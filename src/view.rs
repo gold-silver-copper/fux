@@ -121,12 +121,12 @@ struct Pane {
     cursor_colour: Option<[u8; 3]>,
 }
 
-/// Which folder a pane is: its device and its number. The folder is held open where that can be
-/// done, as the number alone is the next folder's once this one is removed: one handle for a
-/// pane, its tile's and its held keys' alike.
+/// Which folder a pane is: its device and its number, and an open handle to it where that can be
+/// kept. The handle pins the folder so its number cannot be reused and reads/writes go straight to
+/// this folder even after a rename.
 struct Folder {
     id: (u64, u64),
-    _held: Option<File>,
+    dir: Option<sys::Dir>,
 }
 
 /// How many more files the viewer must be able to open once it holds a folder: what a frame, a
@@ -139,19 +139,49 @@ impl Folder {
     /// cannot be opened at all for that reason).
     fn of(path: &Path) -> Option<Rc<Folder>> {
         let id = |folder: fs::Metadata| (folder.dev(), folder.ino());
-        let held = sys::open(path, false).ok().and_then(|held| Some((id(held.metadata().ok()?), held)));
+        let held = sys::Dir::open(path).ok().and_then(|dir| Some((dir.id().ok()?, dir)));
         let spare = || (0..SPARE).map(|_| sys::open("/", false)).collect::<io::Result<Vec<_>>>().is_ok();
-        let (id, held) = match held {
-            Some((id, held)) => (id, spare().then_some(held)),
+        let (id, dir) = match held {
+            Some((id, dir)) => (id, spare().then_some(dir)),
             None => (id(fs::metadata(path).ok()?), None),
         };
-        Some(Rc::new(Folder { id, _held: held }))
+        Some(Rc::new(Folder { id, dir }))
     }
 
     /// Whether the folder a name has now is this one.
     fn is(&self, path: &Path) -> bool {
         fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == self.id)
     }
+
+    fn open_fifo(&self, path: &Path, name: &str) -> io::Result<File> {
+        match &self.dir {
+            Some(dir) => dir.open_fifo(name),
+            None => sys::open_fifo(path.join(name)),
+        }
+    }
+
+    fn read_text(&self, path: &Path, name: &str, most: u64) -> String {
+        match &self.dir {
+            Some(dir) => read_text(dir.open_regular(name, false), most),
+            None => text(&path.join(name), most),
+        }
+    }
+
+    fn generation(&self, path: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
+        let Some(dir) = &self.dir else { return generation(path, known) };
+        let Ok(file) = dir.open_regular("generation", false) else { return (None, false) };
+        let gen_stamp = file.metadata().ok().map(stamp);
+        let odd = if gen_stamp == known.0 {
+            known.1
+        } else {
+            read_text(Ok(file), 32).trim().parse::<u64>().is_ok_and(|number| number % 2 == 1)
+        };
+        (gen_stamp, odd)
+    }
+}
+
+fn read_text(file: io::Result<File>, most: u64) -> String {
+    String::from_utf8_lossy(&crate::read(file, most).0).into_owned()
 }
 
 /// A folder of the viewer's, which goes with all that is in it when it is let go, however that
@@ -749,12 +779,19 @@ impl View {
 
     /// A key's repeat or release goes to the pane that got its press, after what was typed before
     /// it: to the folder that got it (a pane is one run: its folder is its program), if it still
-    /// asks to be told of keys let go. Under the name the key went to, or, where that name has not
-    /// this folder any more, under the name it has now among the panes of its workspace (it was
-    /// renamed since the viewer last looked: the name is out of date, the key is not). Both are
-    /// looked at when it matters. (Between that look and the write, a pane moved away and another
-    /// put under its name would get it: as with every write by a name.)
+    /// asks to be told of keys let go. With an open handle, `modes` and `in` are opened straight
+    /// through it even if the pane was renamed; without one (near the descriptor limit), the
+    /// workspace is searched by device and inode.
     fn pass(&mut self, directory: &Path, folder: &Folder, raw: &[u8]) {
+        if let Some(dir) = &folder.dir {
+            let mut screen = Screen::default();
+            files::parse_modes(&mut screen, &read_text(dir.open_regular("modes", false), 256));
+            if screen.keys() & 2 != 0 {
+                self.send();
+                let _ = dir.open_fifo("in").and_then(|mut fifo| fifo.write(raw));
+            }
+            return;
+        }
         let panes = || fs::read_dir(directory.parent()?).ok();
         let named = |entry: fs::DirEntry| entry.file_name().to_str().is_some_and(is_name).then(|| entry.path());
         let renamed = || panes()?.flatten().filter_map(named).find(|pane| folder.is(pane));
@@ -976,21 +1013,23 @@ impl View {
         let panes: Vec<(Stamp, bool)> = tiles
             .iter()
             .map(|(name, _)| {
-                // (Whether its holder lives is whether anything reads its `in`. While it is in the
-                // middle of writing, a pane is as it was last read.)
-                let held = sys::open_fifo(directory.join(name).join("in")).is_ok();
+                let pane_dir = directory.join(name);
                 let pane = self.panes.entry(name.clone()).or_insert_with(unread);
                 // (Another folder under the name, or one that was no tile a moment ago: it is known from
                 // here on, has been asked nothing, and is drawn whatever its files say. Another folder
                 // than the one that was read is another pane: nothing that was read is its.)
-                if !pane.folder.as_ref().is_some_and(|folder| folder.is(&directory.join(name))) {
-                    let folder = Folder::of(&directory.join(name));
+                if !pane.folder.as_ref().is_some_and(|folder| folder.is(&pane_dir)) {
+                    let folder = Folder::of(&pane_dir);
                     let of = folder.as_ref().map(|folder| folder.id);
                     *pane = Pane { folder, of, ..if of == pane.of { std::mem::take(pane) } else { unread() } };
                     pane.asked = None;
                     self.from = self.from.take().filter(|_| pane.folder.is_none());
                 }
-                pane.looked = generation(&directory.join(name), pane.looked);
+                // (Whether its holder lives is whether anything reads its `in`. While it is in the
+                // middle of writing, a pane is as it was last read.)
+                let held = pane.folder.as_ref().is_some_and(|folder| folder.open_fifo(&pane_dir, "in").is_ok());
+                pane.looked =
+                    pane.folder.as_ref().map_or((None, false), |folder| folder.generation(&pane_dir, pane.looked));
                 (pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0), held)
             })
             .collect();
@@ -1041,7 +1080,12 @@ impl View {
                     if cell_size.0 > 0 { format!(" {} {}", cell_size.0, cell_size.1.max(1)) } else { String::new() };
                 if pane.size != (body.w, body.h) || !cell.is_empty() {
                     let resize = format!("resize {} {}{cell}\n", body.w, body.h);
-                    if matches!(send_to(&pane_directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
+                    let sent = pane
+                        .folder
+                        .as_ref()
+                        .and_then(|folder| folder.open_fifo(&pane_directory, "ctl").ok())
+                        .and_then(|mut fifo| fifo.write(resize.as_bytes()).ok());
+                    if sent == Some(resize.len()) {
                         pane.asked = asked;
                     } else if held {
                         resize_pending = true;
@@ -1507,7 +1551,14 @@ impl Pane {
         let (of, asked) = (self.of, self.asked);
         let new = Pane { seen: Some(seen), looked: self.looked, folder, of, asked, ..Pane::default() };
         let last = std::mem::replace(self, new);
-        let fact = |name: &str, most: u64| text(&directory.join(name), most);
+        let shown = self.folder.as_ref().and_then(|folder| folder.dir.as_ref()?.child_or_link("shown").ok());
+        let fact = |name: &str, most: u64| match (&self.folder, name.strip_prefix("shown/")) {
+            (Some(folder), Some(inside)) if folder.dir.is_some() => {
+                shown.as_ref().map_or_else(String::new, |dir| read_text(dir.open_regular(inside, false), most))
+            }
+            (Some(folder), None) => folder.read_text(directory, name, most),
+            _ => text(&directory.join(name), most),
+        };
         let numbers = |text: &str| {
             text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()
         };
@@ -1588,7 +1639,10 @@ impl Pane {
         let title = fact("title", 1024);
         self.title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)
-        let now = generation(directory, last.looked);
+        let now = self
+            .folder
+            .as_ref()
+            .map_or_else(|| generation(directory, last.looked), |folder| folder.generation(directory, last.looked));
         if now.0 != seen || now.1 && held {
             *self = Pane { folder: self.folder.take(), ..last };
         }
