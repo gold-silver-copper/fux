@@ -718,6 +718,13 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
     let (styled_aside, styled) = (read(&pane.join("history.styled.1")), read(&pane.join("history.styled")));
     assert!(styled_aside.starts_with("\x1b[0;3") && styled.lines().all(|line| line.starts_with("\x1b[0;3")));
     assert!(bare(&styled_aside) == aside && bare(&styled) == history);
+    // `changes` says each time both were put aside, and of what was added and replaced between
+    // only the last of each name: a few lines, however many rounds there were.
+    let (since, changes) = fux::changes(&read(&pane.join("changes"))).unwrap();
+    let moves = changes.iter().filter(|(_, change)| matches!(change, fux::Change::Move(..))).count();
+    let added = |name: &str| changes.iter().filter(|(_, c)| *c == fux::Change::Add(name.into())).count();
+    // (One before each move, and one after the last.)
+    assert!(since == 0 && moves >= 4 && added("history") == moves / 2 + 1 && changes.len() < 40, "{changes:?}");
 }
 
 #[test]

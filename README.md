@@ -137,6 +137,7 @@ name as an empty pane for one frame.
 | `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`keys/.here` says which that is): `pwd > "$P/cwd"` |
 | `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
 | `log` | what this holder refused or lost and why (a command it does not know, a picture that is too large, history it could not write); stops at 64 KiB |
+| `changes` | what the rounds did, for a carrier that copies the folder elsewhere and sends only what changed (koh): the first line is a round's number N, and every round after N is told; then a line for each thing a round did, in order, with that round's number first: `NUMBER put NAME` (a file replaced or made: all of it is new), `NUMBER add NAME` (bytes added at its end), `NUMBER cut NAME LENGTH` (cut back to so many bytes, those kept as they were), `NUMBER move FROM TO`, `NUMBER folder NAME`, `NUMBER link NAME TO`, `NUMBER gone NAME` (a folder with all in it). Of a name only what a reader that saw an earlier round still needs is kept (a file replaced again is one `put`, at the later number), and at most 1,024 lines: past them the oldest go, and N is the number of the last that went. Replaced in each round, last before `generation`: so what changed since a round you saw is the lines with a greater number, if that round is N or later; else read the folder whole. A line in `log` is in the next round (one is written for it), a `cwd` the program wrote itself within 2 seconds, and the FIFOs go in the program's last round. What anyone else writes into the folder is not in it |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
 else about a pane is a small file of its own. The files are flat, but for a
@@ -174,9 +175,9 @@ Resolve `shown` inside the read (`cat "$P/shown/screen"`), not before it, and
 have the path name the same pane throughout (`together` keeps what it knows
 in `d`, `g` and `tries`, which its command must leave alone, as it must not
 call `together` itself; and it runs the command anew each time: a command
-that writes a file writes it anew). The number speaks for what the holder alone writes: not for `cwd`,
-which is the program's to write too,
-nor for `log`, the FIFOs or a script's own files. What is lost for good
+that writes a file writes it anew). The number speaks for what the holder alone writes, and for `log` (a line is followed by a
+round): not for `cwd`, which is the program's to write too (`changes` has that within 2
+seconds), nor for a script's own files. What is lost for good
 does not keep it odd: history a file could not take is a line in `log`, and
 the round ends. A round that cannot begin (the odd number cannot be written:
 `log` says why) changes no file, and the number stays the even one it was;

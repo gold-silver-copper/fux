@@ -12,6 +12,74 @@ pub const TERM_PROGRAM: &str = "fux";
 /// when a file is added.
 pub const FORMAT: u32 = 1;
 
+/// What a round did to a name, as a line of `changes` says it (after the round's number).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A file, replaced or made: its bytes are all new.
+    Put(String),
+    /// Bytes added at a file's end: those before are as they were.
+    Add(String),
+    /// A file cut back to so many bytes, those kept as they were (what follows is an `add`).
+    Cut(String, u64),
+    /// A file given another name (what had that name is gone).
+    Move(String, String),
+    Folder(String),
+    /// A link, made or turned, and where it leads.
+    Link(String, String),
+    /// Gone: a folder with all that was in it.
+    Gone(String),
+}
+
+impl Change {
+    /// The name it is about; of a move, the name it took.
+    pub fn name(&self) -> &str {
+        match self {
+            Change::Put(name) | Change::Add(name) | Change::Cut(name, _) | Change::Folder(name) => name,
+            Change::Link(name, _) | Change::Gone(name) | Change::Move(_, name) => name,
+        }
+    }
+
+    /// One line of `changes` as the holder wrote it: `NUMBER put NAME`, `NUMBER cut NAME LENGTH`,
+    /// `NUMBER move FROM TO` and so on.
+    pub fn parse(line: &str) -> Option<(u64, Change)> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let name = |n: usize| words.get(n).map(|word| word.to_string());
+        let change = match (words.get(1).copied()?, words.len()) {
+            ("put", 3) => Change::Put(name(2)?),
+            ("add", 3) => Change::Add(name(2)?),
+            ("cut", 4) => Change::Cut(name(2)?, words.get(3)?.parse().ok()?),
+            ("move", 4) => Change::Move(name(2)?, name(3)?),
+            ("folder", 3) => Change::Folder(name(2)?),
+            ("link", 4) => Change::Link(name(2)?, name(3)?),
+            ("gone", 3) => Change::Gone(name(2)?),
+            _ => return None,
+        };
+        Some((words.first()?.parse().ok()?, change))
+    }
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Change::Put(name) => write!(f, "put {name}"),
+            Change::Add(name) => write!(f, "add {name}"),
+            Change::Cut(name, len) => write!(f, "cut {name} {len}"),
+            Change::Move(from, to) => write!(f, "move {from} {to}"),
+            Change::Folder(name) => write!(f, "folder {name}"),
+            Change::Link(name, to) => write!(f, "link {name} {to}"),
+            Change::Gone(name) => write!(f, "gone {name}"),
+        }
+    }
+}
+
+/// What a pane's `changes` says: since which round's number it has every round, and what each
+/// round after that did, in order. None if there is no such file, or it is not one.
+pub fn changes(text: &str) -> Option<(u64, Vec<(u64, Change)>)> {
+    let mut lines = text.lines();
+    let since = lines.next()?.parse().ok()?;
+    Some((since, lines.map(Change::parse).collect::<Option<_>>()?))
+}
+
 mod holder;
 mod keys;
 mod layout;

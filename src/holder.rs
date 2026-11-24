@@ -6,7 +6,7 @@
 
 use crate::sys::{self, Winsize};
 use crate::term::{Out, Picture, SIZE_MAX, TERM, Term, files};
-use crate::{plain, replace};
+use crate::{Change, plain, replace};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -43,6 +43,8 @@ const DRAWING_MAX: Duration = Duration::from_millis(500);
 
 /// A holder looks this often whether its directory is still there.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// The most lines `changes` has: past it the oldest go.
+const CHANGES: usize = 1024;
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
 const MAIN: [&str; 6] = ["main", "main/lines", "main/links", "main/pictures", "main/screen", "main/screen.styled"];
 const ALT: [&str; 6] = ["alt", "alt/lines", "alt/links", "alt/pictures", "alt/screen", "alt/screen.styled"];
@@ -64,6 +66,13 @@ struct Holder {
     /// Which `colours` and `keyboard` of the session were read last.
     told: (crate::Stamp, crate::Stamp),
     logged: usize,
+    /// What was changed and is not yet in `changes`; and what that says: since which round's
+    /// number it has every round, and what each did.
+    changed: Vec<Change>,
+    changes: (u64, Vec<(u64, Change)>),
+    /// A line was written to `log` outside a round, which is to have one; and `cwd` as it was last seen.
+    noted: bool,
+    cwd: crate::Stamp,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
@@ -118,6 +127,10 @@ pub fn hold(args: &[OsString]) -> Result<(), String> {
         pictures: BTreeSet::new(),
         told: (None, None),
         logged: 0,
+        changed: Vec::new(),
+        changes: (0, Vec::new()),
+        noted: false,
+        cwd: None,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
     // The FIFOs are there for as long as the pane is kept, and not after: not after a program
@@ -225,6 +238,17 @@ impl Holder {
                 if fs::symlink_metadata("in").is_err() {
                     return Ok(());
                 }
+                // (A `cwd` the program wrote itself is said in a round as well.)
+                let cwd = fs::symlink_metadata("cwd").ok().map(crate::stamp);
+                if cwd != self.cwd {
+                    self.cwd = cwd;
+                    self.changed.push(if cwd.is_some() {
+                        Change::Put("cwd".into())
+                    } else {
+                        Change::Gone("cwd".into())
+                    });
+                    dirty.get_or_insert(now);
+                }
             }
             let waiting = self.pty.as_ref().map_or(0, |(_, waiting)| waiting.len());
             let read = if budget > 0 { sys::POLLIN } else { 0 };
@@ -261,6 +285,9 @@ impl Holder {
                 let n = master.write(waiting).unwrap_or(0);
                 waiting.drain(..n.min(waiting.len()));
             }
+            if std::mem::take(&mut self.noted) {
+                dirty.get_or_insert(Instant::now());
+            }
             if ended_now != 0 {
                 let mut state = String::new();
                 let _ = ended.read_to_string(&mut state);
@@ -289,7 +316,12 @@ impl Holder {
             }
         } else if self.logged < LOG_MAX && writeln!(io::stderr(), "{FULL}").is_ok() {
             self.logged = LOG_MAX;
+        } else {
+            return;
         }
+        // (A line outside a round has one written for it.)
+        self.changed.push(Change::Add("log".into()));
+        self.noted = self.generation.is_multiple_of(2);
     }
 
     /// Reads what the terminal outside is like, if it has changed. It is in two files of the
@@ -401,7 +433,11 @@ impl Holder {
     /// Before them, the bytes a resize took back from each file's end go from it (the third of each).
     fn history(&mut self, files: [(&str, &str, usize); 2]) {
         for (name, _, back) in &files {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(*back as u64));
+            let cut = |file: File| {
+                let len = file.metadata()?.len().saturating_sub(*back as u64);
+                self.changed.push(Change::Cut(name.to_string(), len));
+                file.set_len(len)
+            };
             let cut = if *back > 0 { OpenOptions::new().write(true).open(name).and_then(cut) } else { Ok(()) };
             let kept = cut.err().map(|e| format!("{name} keeps bytes that are on the screen again: {e}"));
             kept.into_iter().for_each(|kept| self.log(&kept));
@@ -422,11 +458,20 @@ impl Holder {
             let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
             let append =
                 |text: &str| OpenOptions::new().append(true).create(true).open(name)?.write_all(text.as_bytes());
-            let turn = || {
+            // (What was done is said whether it went well or not: a file that failed is no file to add to.)
+            let moved = Change::Move(name.to_string(), format!("{name}.1"));
+            let (put, add) = (Change::Put(name.to_string()), Change::Add(name.to_string()));
+            let turn = |changed: &mut Vec<Change>| {
                 let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename(name, format!("{name}.1")));
+                changed.extend(aside.is_ok().then_some(moved));
+                changed.push(put.clone());
                 aside.or_else(|e| File::create(name).and(Err(e))).and(append(new))
             };
-            if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
+            self.changed.push(add);
+            let appended = append(old);
+            let appended =
+                appended.and_then(|()| if aside && end.is_some() { turn(&mut self.changed) } else { Ok(()) });
+            if let Err(e) = appended.inspect_err(|_| self.changed.push(put)) {
                 self.log(&format!("{name} was lost (some or all of {} bytes): {e}", text.len()));
                 self.term.keep_lent();
             }
@@ -448,17 +493,70 @@ impl Holder {
     /// it has ended: the `state` file, which until then says `running`, or `hungup` once the pty is closed.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
         // (Nothing is changed while `generation` says the files agree, no picture's file either.)
-        self.turn(true)?;
+        if let Err(e) = self.turn(true) {
+            self.fold();
+            return Err(e);
+        }
         let written = self.write(ended);
         // A picture neither screen has any more has no reader left, after a round that failed too.
+        let (term, changed) = (&self.term, &mut self.changed);
         self.pictures.retain(|id| {
-            let kept = self.term.has_picture(*id);
+            let kept = term.has_picture(*id);
             if !kept {
+                changed.push(Change::Gone(format!("pic-{id}.sixel")));
                 let _ = fs::remove_file(format!("pic-{id}.sixel"));
             }
             kept
         });
-        written.and_then(|()| self.turn(false))
+        self.fold();
+        let (since, list) = &self.changes;
+        let lines: String = list.iter().map(|(number, change)| format!("{number} {change}\n")).collect();
+        written
+            .and_then(|()| replace("changes", format!("{since}\n{lines}").as_bytes()))
+            .and_then(|()| self.turn(false))
+    }
+
+    /// Puts what was changed after what the rounds before did, under the number of the round that
+    /// ends next; `changes` is written of it, last before that round ends. Of what was before, only
+    /// what a reader that saw one of those rounds still needs is kept: what a later change of a
+    /// name makes of no account goes (a file replaced again, a link turned again, bytes added
+    /// again, all of a folder that goes), never past a move of that name. At most `CHANGES` lines:
+    /// the oldest go, and the number the file begins with is the last of theirs.
+    fn fold(&mut self) {
+        let number = (self.generation | 1).wrapping_add(1);
+        let (since, list) = &mut self.changes;
+        for change in self.changed.drain(..) {
+            let name = change.name().to_string();
+            let inside =
+                |other: &str| other.strip_prefix(name.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+            let mut cut = match &change {
+                Change::Cut(_, len) => Some(*len),
+                _ => None,
+            };
+            for at in (0..list.len()).rev() {
+                let Some((_, before)) = list.get(at) else { break };
+                let goes = match (&change, before) {
+                    (_, Change::Move(from, to)) if inside(from) || inside(to) => break,
+                    (_, Change::Move(..)) => false,
+                    (Change::Gone(_), before) => inside(before.name()),
+                    (Change::Cut(..), Change::Cut(_, len)) if before.name() == name => {
+                        cut = cut.map(|cut| cut.min(*len));
+                        true
+                    }
+                    (Change::Put(_), Change::Put(_) | Change::Add(_) | Change::Cut(..))
+                    | (Change::Add(_) | Change::Cut(..), Change::Add(_))
+                    | (Change::Link(..), Change::Link(..)) => before.name() == name,
+                    _ => false,
+                };
+                if goes {
+                    list.remove(at);
+                }
+            }
+            list.push((number, cut.map_or(change, |cut| Change::Cut(name, cut))));
+        }
+        if let Some(over) = list.len().checked_sub(CHANGES).filter(|over| *over > 0) {
+            *since = list.drain(..over).next_back().map_or(*since, |(number, _)| number);
+        }
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
@@ -466,6 +564,7 @@ impl Holder {
         for (id, data) in self.term.new_pictures() {
             // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
             self.pictures.insert(id);
+            self.changed.push(Change::Put(format!("pic-{id}.sixel")));
             // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
             if let Err(e) = replace(format!("pic-{id}.sixel"), &data) {
                 self.term.keep_pictures(|kept| kept != id);
@@ -508,8 +607,10 @@ impl Holder {
         // turned there, and goes (with all that is in it) after it is turned back.
         let turn = [("shown", Some(if alt.is_some() { "alt" } else { "main" }.to_string()))];
         let gone = alt.is_none().then_some(("alt", None));
+        // The program's end takes the FIFOs with it, in its last round.
+        let ends = ended.map(|_| [("in", None), ("ctl", None)]).into_iter().flatten();
         let files = pane.into_iter().chain(main.into_iter().flatten()).chain(alt.into_iter().flatten());
-        let files = files.chain(turn).chain(gone).map(|(name, text)| (name, text.map(String::into_bytes)));
+        let files = files.chain(turn).chain(gone).chain(ends).map(|(name, text)| (name, text.map(String::into_bytes)));
         let absent = |made: io::Result<()>, kind| made.or_else(|e| if e.kind() == kind { Ok(()) } else { Err(e) });
         let write = |name: &str, bytes: Option<&[u8]>| match (name, bytes) {
             ("main" | "alt", Some(_)) => absent(fs::create_dir(name), ErrorKind::AlreadyExists),
@@ -528,6 +629,12 @@ impl Holder {
             if self.written.get(name) != Some(&bytes) {
                 // (What was in a folder that goes is forgotten first: removing it may fail with its files gone.)
                 self.written.retain(|file, _| bytes.is_some() || !file.starts_with(name));
+                self.changed.push(match (name, &bytes) {
+                    ("main" | "alt", Some(_)) => Change::Folder(name.into()),
+                    ("shown", Some(to)) => Change::Link(name.into(), String::from_utf8_lossy(to).into_owned()),
+                    (_, Some(_)) => Change::Put(name.into()),
+                    (_, None) => Change::Gone(name.into()),
+                });
                 write(name, bytes.as_deref())?;
                 self.written.insert(name, bytes);
             }
@@ -536,6 +643,7 @@ impl Holder {
         // fails did not write of it is lost, and the log has the failure. A clipboard set again is
         // written again (what is on the terminal's clipboard may be another's by now).
         if let Some(bytes) = &out.clipboard {
+            self.changed.push(Change::Put("clipboard".into()));
             replace("clipboard", bytes)?;
         }
         // The directory the program says it is in: kept if it is one of this machine (no host
@@ -547,16 +655,25 @@ impl Holder {
             let here = host.is_empty()
                 || ["localhost", "127.0.0.1", "[::1]"].into_iter().any(same)
                 || sys::host().is_some_and(|name| same(&name));
-            match (here, path.starts_with('/')) {
-                (true, true) => replace("cwd", format!("{path}\n").as_bytes())?,
-                (true, false) => {}
-                (false, _) => write("cwd", None)?,
+            let written = match (here, path.starts_with('/')) {
+                (true, true) => Some(Change::Put("cwd".into())),
+                (true, false) => None,
+                (false, _) => Some(Change::Gone("cwd".into())),
+            };
+            if let Some(change) = written {
+                self.changed.push(change.clone());
+                match change {
+                    Change::Put(_) => replace("cwd", format!("{path}\n").as_bytes())?,
+                    _ => write("cwd", None)?,
+                }
+                self.cwd = fs::symlink_metadata("cwd").ok().map(crate::stamp);
             }
         }
         // What the program wanted noticed last: a number that grows with each round that writes
         // one (so that the same words twice are two), then the words; the number alone is the bell.
         if let Some(text) = &out.notice {
             self.noticed = self.noticed.wrapping_add(1);
+            self.changed.push(Change::Put("notice".into()));
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
         }
         Ok(())
