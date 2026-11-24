@@ -118,6 +118,7 @@ name as an empty pane for one frame.
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
 | `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
 | `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 0, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
+| `ops` | the last round's changes, at most 8 KiB; the first line is its even `generation` |
 | `size` | `COLS ROWS` (`read cols rows < size`) |
 | `cursor` | `ROW COL shown\|hidden SHAPE`: the cursor of the screen shown (a terminal has one), row and column from 0, and the shape's number as a program sets it (0 to 6); then, if the program gave the cursor a colour (OSC 12), a fifth word, `#` and six hex digits |
 | `modes` | one line of words, empty when none: how input is to be sent to the program. `appcursor`, `keypad`, `paste`, `focus` (it asked to be told when its pane gains and loses the keys), `mouse9`, `mouse1000`, `mouse1002` or `mouse1003` (the mouse reports the program asked for), `mousesgr` (their newer form), `keysN` (the keyboard flags in force for it, below) |
@@ -173,9 +174,8 @@ Resolve `shown` inside the read (`cat "$P/shown/screen"`), not before it, and
 have the path name the same pane throughout (`together` keeps what it knows
 in `d`, `g` and `tries`, which its command must leave alone, as it must not
 call `together` itself; and it runs the command anew each time: a command
-that writes a file writes it anew). The number speaks for what the holder alone writes: not for `cwd`,
-which is the program's to write too,
-nor for `log`, the FIFOs or a script's own files. What is lost for good
+that writes a file writes it anew). The number speaks for what the holder writes, including
+its changes to `cwd`, `log` and the FIFOs, not for changes scripts make to the folder. What is lost for good
 does not keep it odd: history a file could not take is a line in `log`, and
 the round ends. A round that cannot begin (the odd number cannot be written:
 `log` says why) changes no file, and the number stays the even one it was;
@@ -190,7 +190,18 @@ keeps what it read only if it is still that file afterwards, and does not
 read while the number is odd and the holder lives; so a folder you made by
 hand is drawn at once, and drawn anew when you write a `generation` into it.
 
-**Bounds.** Each round replaces `generation` twice (as it begins and as it ends) and, between the two, the files that changed: the shown screen's `screen` and `screen.styled` as a rule, `lines` when its numbers did (as when a line scrolls off), and, when lines wait for it, an append to `history`.
+`ops` is replaced just before the even `generation`. The first line must match that
+number. From the preceding even generation, apply its lines in order: `put NAME`
+(read the whole file), `tail NAME OFFSET` (keep only the first OFFSET bytes, then copy
+from there to the end of NAME), `move OLD NEW`, `folder NAME`, `link NAME TARGET`,
+and `remove NAME` (including a folder's contents). For example, `tail history 4096`
+works even if a resize cut the file there and new output took it past its old length.
+The offset in a tail after a move refers to the bytes now under the new name. If the
+only line after the number is `snapshot`, or if the preceding generation was missed,
+read the whole folder instead. Creation (including both FIFOs) starts with a snapshot;
+normal program exit records removal of the FIFOs. Check `generation` again after reading.
+
+**Bounds.** Each round replaces `generation` twice (as it begins and as it ends) and, between the two, `ops` and the files that changed: the shown screen's `screen` and `screen.styled` as a rule, `lines` when its numbers did (as when a line scrolls off), and, when lines wait for it, an append to `history`.
 While a program keeps writing (never a millisecond without output) that is at most
 40 rounds a second: a flood (`yes`) costs 80 replacements of `generation` and 80 of screens a second. What a program
 wrote before it wrote nothing for a millisecond is shown at once, though never within 8 ms of

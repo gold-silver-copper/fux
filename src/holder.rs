@@ -7,7 +7,7 @@
 use crate::sys::{self, Winsize};
 use crate::term::{Out, Picture, SIZE_MAX, TERM, Term, files};
 use crate::{plain, replace};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
@@ -63,7 +63,13 @@ struct Holder {
     pictures: BTreeSet<u32>,
     /// Which `colours` and `keyboard` of the session were read last.
     told: (crate::Stamp, crate::Stamp),
+    log: String,
     logged: usize,
+    log_full: bool,
+    ops: Vec<String>,
+    tails: BTreeMap<&'static str, u64>,
+    rotated: bool,
+    snapshot: bool,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
@@ -117,7 +123,13 @@ pub fn hold(args: &[OsString]) -> Result<(), String> {
         ctl_line: Vec::new(),
         pictures: BTreeSet::new(),
         told: (None, None),
+        log: String::new(),
         logged: 0,
+        log_full: false,
+        ops: Vec::new(),
+        tails: BTreeMap::new(),
+        rotated: false,
+        snapshot: true,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
     // The FIFOs are there for as long as the pane is kept, and not after: not after a program
@@ -140,8 +152,9 @@ impl Holder {
             let pid = pid.map_or(String::new(), |pid| format!("pid {pid}\n"));
             replace("status", format!("holder {}\n{pid}command {command}\n", std::process::id()).as_bytes())
         };
+        self.turn(true).map_err(|e| e.to_string())?;
         let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
-        let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
+        let made = fifos.and_then(|fifos| status(None).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs or the status: {e}"))?;
         // What it runs, as it was given: the program and each of its arguments, each ended by a zero
         // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
@@ -197,11 +210,14 @@ impl Holder {
             // sooner once it has gone quiet: nothing more from it for a millisecond (whatever else
             // the holder was woken for meanwhile), and not because it is not being read.
             let drawing = self.term.shown().sync && self.pty.is_some();
-            let round = dirty.map(|first: Instant| match budget {
-                _ if drawing => left(first, DRAWING_MAX),
-                0 => left(published, PUBLISH_EVERY),
-                _ => left(published, PUBLISH_EVERY).min(left(published, PUBLISH_QUIET).max(left(heard, QUIET))),
-            });
+            let round =
+                dirty.or_else(|| (self.log.len() != self.logged).then_some(published)).map(
+                    |first: Instant| match budget {
+                        _ if drawing => left(first, DRAWING_MAX),
+                        0 => left(published, PUBLISH_EVERY),
+                        _ => left(published, PUBLISH_EVERY).min(left(published, PUBLISH_QUIET).max(left(heard, QUIET))),
+                    },
+                );
             // The budget is for what is read between two screens; while a program in the middle
             // of drawing is not shown, for what is read in the time of one.
             let refill = (budget == 0).then(|| left(filled, PUBLISH_EVERY));
@@ -270,6 +286,9 @@ impl Holder {
                 // (What cannot be written of the last screen is said in the log.)
                 if let Err(e) = self.publish(Some(&state)) {
                     self.log(&format!("cannot write the last screen (the program {state}): {e}"));
+                    if !self.generation.is_multiple_of(2) {
+                        let _ = self.flush_log();
+                    }
                 }
                 return Ok(());
             }
@@ -282,14 +301,16 @@ impl Holder {
     fn log(&mut self, line: &str) {
         const FULL: &str = "the log is full: nothing more is written here";
         let line = plain(line);
-        // Only what was written counts, so a write that fails does not close the log.
-        if self.logged + line.len() + 1 + FULL.len() < LOG_MAX {
-            if writeln!(io::stderr(), "{line}").is_ok() {
-                self.logged += line.len() + 1;
-            }
-        } else if self.logged < LOG_MAX && writeln!(io::stderr(), "{FULL}").is_ok() {
-            self.logged = LOG_MAX;
+        if self.log_full {
+            return;
         }
+        if self.log.len() + line.len() + FULL.len() + 2 <= LOG_MAX {
+            self.log.push_str(&line);
+        } else {
+            self.log.push_str(FULL);
+            self.log_full = true;
+        }
+        self.log.push('\n');
     }
 
     /// Reads what the terminal outside is like, if it has changed. It is in two files of the
@@ -399,24 +420,39 @@ impl Holder {
     /// `history.styled`. What cannot be written to a file is lost to that file, and the log says
     /// so: it is not kept to try again, and what a resize sent there is no longer taken back.
     /// Before them, the bytes a resize took back from each file's end go from it (the third of each).
-    fn history(&mut self, files: [(&str, &str, usize); 2]) {
-        for (name, _, back) in &files {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(*back as u64));
-            let cut = if *back > 0 { OpenOptions::new().write(true).open(name).and_then(cut) } else { Ok(()) };
-            let kept = cut.err().map(|e| format!("{name} keeps bytes that are on the screen again: {e}"));
-            kept.into_iter().for_each(|kept| self.log(&kept));
+    fn history(&mut self, files: [(&'static str, &str, usize); 2]) {
+        let mut size = 0;
+        for (name, text, back) in &files {
+            let mut at = fs::metadata(name).map_or(0, |m| m.len());
+            if *back > 0 {
+                let cut = at.saturating_sub(*back as u64);
+                match OpenOptions::new().write(true).open(name).and_then(|file| file.set_len(cut)) {
+                    Ok(()) => at = cut,
+                    Err(e) => {
+                        self.snapshot = true;
+                        self.log(&format!("{name} keeps bytes that are on the screen again: {e}"));
+                    }
+                }
+            }
+            if *back > 0 || !text.is_empty() {
+                self.tail(name, at);
+            }
+            size = size.max(at);
         }
         // Once either file is past its size both are put aside, where the last of these lines ends: no line is in
         // two files, and the two have the same lines. Neither while their last rows are a resize's to take back, which
         // it takes from these files. One that cannot be put aside begins anew, its lines lost: still past its size, it
         // would have the other put aside every round.
-        let size = files.iter().filter_map(|(name, ..)| fs::metadata(name).ok()).map(|m| m.len()).max().unwrap_or(0);
         let aside = size > HISTORY_MAX && !self.term.lent();
         // A line that never ends is ended when a file is twice its size: after these rows the text has a line's end
         // the program did not print, in both files, and goes on as the next line (the marks count from there).
         let endless = aside && size > 2 * HISTORY_MAX && !files.iter().any(|(_, text, _)| text.contains('\n'));
         let ended = endless && self.term.end_line();
         ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
+        if aside && (ended || files.iter().any(|(_, text, _)| text.contains('\n'))) {
+            self.snapshot |= self.rotated;
+            self.rotated = true;
+        }
         for (name, text, _) in &files {
             let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
             let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
@@ -426,10 +462,32 @@ impl Holder {
                 let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename(name, format!("{name}.1")));
                 aside.or_else(|e| File::create(name).and(Err(e))).and(append(new))
             };
-            if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
+            let rotate = aside && end.is_some();
+            if rotate {
+                let archived = if *name == "history" { "history.1" } else { "history.styled.1" };
+                let at = self.tails.remove(name).unwrap_or_else(|| fs::metadata(name).map_or(0, |m| m.len()));
+                self.op(format!("move {name} {archived}"));
+                self.tail(archived, at);
+                self.op(format!("put {name}"));
+            }
+            if let Err(e) = append(old).and_then(|()| if rotate { turn() } else { Ok(()) }) {
+                self.snapshot = true;
                 self.log(&format!("{name} was lost (some or all of {} bytes): {e}", text.len()));
                 self.term.keep_lent();
             }
+        }
+    }
+
+    // The earliest cut or append is the end of the prefix from the previous round.
+    fn tail(&mut self, name: &'static str, at: u64) {
+        self.tails.entry(name).and_modify(|first| *first = (*first).min(at)).or_insert(at);
+    }
+
+    fn op(&mut self, op: String) {
+        if self.ops.len() < 128 {
+            self.ops.push(op);
+        } else {
+            self.snapshot = true;
         }
     }
 
@@ -451,14 +509,65 @@ impl Holder {
         self.turn(true)?;
         let written = self.write(ended);
         // A picture neither screen has any more has no reader left, after a round that failed too.
+        let mut gone = Vec::new();
         self.pictures.retain(|id| {
             let kept = self.term.has_picture(*id);
             if !kept {
-                let _ = fs::remove_file(format!("pic-{id}.sixel"));
+                let name = format!("pic-{id}.sixel");
+                if let Err(e) = fs::remove_file(&name)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    self.snapshot = true;
+                }
+                gone.push(name);
             }
             kept
         });
-        written.and_then(|()| self.turn(false))
+        for name in gone {
+            self.ops.retain(|op| op.strip_prefix("put ") != Some(&name));
+            self.op(format!("remove {name}"));
+        }
+        let result = written.and_then(|()| self.finish(ended.is_some()));
+        self.snapshot = result.is_err();
+        self.ops.clear();
+        self.tails.clear();
+        self.rotated = false;
+        result
+    }
+
+    fn flush_log(&mut self) -> io::Result<()> {
+        if self.logged != self.log.len() {
+            replace("log", self.log.as_bytes())?;
+            self.logged = self.log.len();
+            self.op("put log".into());
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, ended: bool) -> io::Result<()> {
+        self.flush_log()?;
+        if ended {
+            for name in ["in", "ctl"] {
+                fs::remove_file(name)?;
+                self.op(format!("remove {name}"));
+            }
+        }
+        let mut text = format!("{}\n", self.generation.wrapping_add(1));
+        if self.snapshot {
+            text.push_str("snapshot\n");
+        } else {
+            for op in &self.ops {
+                text.push_str(op);
+                text.push('\n');
+            }
+            for (name, at) in &self.tails {
+                if !self.ops.iter().any(|op| op.strip_prefix("put ") == Some(name)) {
+                    text.push_str(&format!("tail {name} {at}\n"));
+                }
+            }
+        }
+        replace("ops", text.as_bytes())?;
+        self.turn(false)
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
@@ -467,9 +576,12 @@ impl Holder {
             // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
             self.pictures.insert(id);
             // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
-            if let Err(e) = replace(format!("pic-{id}.sixel"), &data) {
+            let name = format!("pic-{id}.sixel");
+            if let Err(e) = replace(&name, &data) {
                 self.term.keep_pictures(|kept| kept != id);
                 self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
+            } else {
+                self.op(format!("put {name}"));
             }
         }
         // Every file is written when it changes. (A picture's rows that went off the top are counted
@@ -528,6 +640,13 @@ impl Holder {
                 // (What was in a folder that goes is forgotten first: removing it may fail with its files gone.)
                 self.written.retain(|file, _| bytes.is_some() || !file.starts_with(name));
                 write(name, bytes.as_deref())?;
+                let op = match (name, bytes.as_deref()) {
+                    (_, None) => format!("remove {name}"),
+                    ("main" | "alt", _) => format!("folder {name}"),
+                    ("shown", Some(to)) => format!("link shown {}", String::from_utf8_lossy(to)),
+                    _ => format!("put {name}"),
+                };
+                self.op(op);
                 self.written.insert(name, bytes);
             }
         }
@@ -536,6 +655,7 @@ impl Holder {
         // written again (what is on the terminal's clipboard may be another's by now).
         if let Some(bytes) = &out.clipboard {
             replace("clipboard", bytes)?;
+            self.op("put clipboard".into());
         }
         // The directory the program says it is in: kept if it is one of this machine (no host
         // named, or this one's name or address), and forgotten if it is another machine's (a
@@ -547,9 +667,15 @@ impl Holder {
                 || ["localhost", "127.0.0.1", "[::1]"].into_iter().any(same)
                 || sys::host().is_some_and(|name| same(&name));
             match (here, path.starts_with('/')) {
-                (true, true) => replace("cwd", format!("{path}\n").as_bytes())?,
+                (true, true) => {
+                    replace("cwd", format!("{path}\n").as_bytes())?;
+                    self.op("put cwd".into());
+                }
                 (true, false) => {}
-                (false, _) => write("cwd", None)?,
+                (false, _) => {
+                    write("cwd", None)?;
+                    self.op("remove cwd".into());
+                }
             }
         }
         // What the program wanted noticed last: a number that grows with each round that writes
@@ -557,6 +683,7 @@ impl Holder {
         if let Some(text) = &out.notice {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
+            self.op("put notice".into());
         }
         Ok(())
     }
