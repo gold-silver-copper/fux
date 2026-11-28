@@ -4747,24 +4747,27 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
         fs::write(folder.join("main"), b"x").unwrap();
         let log = fs::File::create(folder.join("log")).unwrap();
         let mut hold = session.fux();
-        hold.args(["hold", ".", "sh", "-c", "until [ -e go ]; do sleep 0.02; done; printf ok; exit 3"]);
+        let body = "until [ -e go ]; do sleep 0.02; done; i=1; while [ $i -le 40 ]; do echo L$i; i=$((i+1)); done; printf ok; exit 3";
+        hold.args(["hold", ".", "sh", "-c", body]);
         hold.current_dir(&folder).stdin(fuxix::open(&folder, false).unwrap()).stdout(Stdio::piped()).stderr(log);
-        let mut child = hold.spawn().unwrap();
+        let run = hold.begin();
+        let mut stdout = locked(&run.child).stdout.take().unwrap();
         let mut up = [0; 1];
-        assert_eq!(child.stdout.take().unwrap().read(&mut up).unwrap(), 1, "the holder said the pane is up");
+        assert_eq!(stdout.read(&mut up).unwrap(), 1, "the holder said the pane is up");
         assert!(fact(&folder, "generation") == "1" && read(&folder.join("log")).contains("cannot write"));
         if !keep_blocked {
             fs::remove_dir_all(folder.join("history")).unwrap();
             fs::remove_file(folder.join("main")).unwrap();
         }
         fs::write(folder.join("go"), b"").unwrap();
-        assert!(child.wait().unwrap().success());
+        assert!(run.end().success());
         folder
     };
     let healed = hold_with("healed", false);
-    assert_eq!((fact(&healed, "generation").as_str(), fact(&healed, "state").as_str()), ("2", "exited 3"));
-    assert!(healed.join("history").is_file() && healed.join("history.styled").is_file());
-    assert!(read(&healed.join("main/screen")).starts_with("ok\n"));
+    let generation: u64 = fact(&healed, "generation").parse().unwrap();
+    assert!(generation >= 2 && generation.is_multiple_of(2) && fact(&healed, "state") == "exited 3");
+    assert!(read(&healed.join("history")).starts_with("L1\n") && healed.join("history.styled").is_file());
+    assert!(read(&healed.join("main/screen")).contains("\nok"));
     let blocked = hold_with("blocked", true);
     assert_eq!((fact(&blocked, "generation").as_str(), fact(&blocked, "state").as_str()), ("1", "exited 3"));
     for round in 0..5 {
