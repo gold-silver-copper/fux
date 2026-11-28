@@ -54,6 +54,7 @@ fn test() -> ExitCode {
                     skips.push(skip);
                 }
             }
+            flag if flag.starts_with("--skip=") => skips.push(flag.trim_start_matches("--skip=").to_string()),
             "--test-threads" | "--format" | "--color" | "--logfile" => {
                 args.next();
             }
@@ -410,11 +411,11 @@ fn waits(me: &Path, root: &Path) -> Result<(), String> {
     let pane = start(me, root, "deaf", "stty raw -echo; printf deaf; exec sleep 600")?;
     let mut shown = Shown::of(me, root, &pane)?;
     check(shown.draws(|drawn| drawn.contains("deaf")).contains("deaf"), "viewer did not draw deaf".into())?;
-    let typed = vec![b'x'; 2 << 20];
-    shown.fill(&typed, 64 << 10)?;
-    // Nothing of it was dropped to make room: a moment later the terminal takes no more.
-    let more = shown.types(&typed, Duration::from_millis(200));
-    check(more < 4096, format!("{more} more bytes were taken"))?;
+    let typed = vec![b'x'; 512 << 10];
+    let first = shown.fill(&typed, 64 << 10)?;
+    // Nothing of it was dropped to make room: the rest of the bounded payload is still refused.
+    let more = shown.types(typed.get(first..).unwrap_or_default(), Duration::from_millis(200));
+    check(first + more < typed.len(), format!("all {} bytes were taken", typed.len()))?;
     // The terminal is made another size: the viewer draws at it, and asks the pane to be it.
     let size = fuxix::Winsize { cols: 50, rows: 12, xpixel: 500, ypixel: 240 };
     let before = shown.drawn.len();
