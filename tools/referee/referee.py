@@ -316,12 +316,6 @@ def main():
     known, new, stale, agree = departures(), [], [], {name: 0 for name in witnesses}
     # A row for a case or a witness that does not exist excuses nothing, and is somebody's slip.
     new += [f"the README's table has a row for {case} and {witness}: no such case or witness" for case, witness in known if case not in every_case or witness not in every]
-    def play_twice_if_needed(play, case, binary):
-        try:
-            return play(case, binary)
-        except Unplayed:
-            return play(case, binary)  # A terminal or X server may fail once.
-
     try:
         for name in cases:
             case = parse(*every_case[name])
@@ -333,7 +327,10 @@ def main():
             differing = []
             for witness, (play, binary) in witnesses.items():
                 try:
-                    theirs = play_twice_if_needed(play, case, binary)
+                    try:
+                        theirs = play(case, binary)
+                    except Unplayed:
+                        theirs = play(case, binary)  # Once more: an X server or a terminal may fail to start once.
                 except Unplayed as error:
                     new.append(f"{name} could not be played to {witness}: {error}")
                     continue

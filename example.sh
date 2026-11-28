@@ -6,9 +6,10 @@ unset COLUMNS LINES
 fux=${1:-target/release/fux}
 run="" timer=""
 # (A session of its own: the default one of a runtime directory made for it.)
-XDG_RUNTIME_DIR=$(mktemp -d) && export XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$(mktemp -d)
+export XDG_RUNTIME_DIR
 stop_tree() {
-  [ -z "$1" ] || ps -e -o pid= -o ppid= | awk -v r="$1" '{p[$1]=$2} function t(x,i){print x; for(i in p) if(p[i]==x&&i!=x) t(i)} END{t(r)}' | xargs kill -KILL 2>/dev/null || :
+  [ -z "$1" ] || ps -e -o pid= -o ppid= | awk -v r="$1" '{p[$1]=$2} function t(x,i){for(i in p) if(p[i]==x&&i!=x) t(i); print x} END{t(r)}' | xargs kill -KILL 2>/dev/null || :
 }
 cleanup() {
   stop_tree "$run"; stop_tree "$timer"
@@ -34,11 +35,13 @@ until_ok() { n=0; until "$@" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 200 ] ||
   [ "$(ls "$D/main")" = build ]
   grep -qx running "$D/main/build/state"           # every fact about a pane is a small file
   echo kill > "$D/main/build/ctl"                 # hangs up the program
-  "$fux" wait "$D/main/build" | grep -E '^state (killed 1$|exited [0-9][0-9]*$)'
+  ended=$("$fux" wait "$D/main/build")
+  printf '%s\n' "$ended" | grep -E '^state (killed 1$|exited [0-9][0-9]*$)'
 ) & run=$!
 (n=0; while kill -0 "$run" 2>/dev/null && [ "$n" -lt 15 ]; do sleep 1; n=$((n + 1)); done
   ! kill -0 "$run" 2>/dev/null || { : > "$XDG_RUNTIME_DIR/timed_out"; echo "example: timed out" >&2; stop_tree "$run"; }) & timer=$!
 rc=0; wait "$run" || rc=$?; stop_tree "$timer"; wait "$timer" 2>/dev/null || :
+run="" timer=""
 [ ! -e "$XDG_RUNTIME_DIR/timed_out" ] || exit 1
 [ "$rc" -eq 0 ] || exit "$rc"
 echo "example: ok"

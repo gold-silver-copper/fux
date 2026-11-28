@@ -10,15 +10,13 @@ fux=$(cd "$(dirname "${1:-target/release/fux}")" && pwd)/$(basename "${1:-target
 page="" timer=""
 work=$(mktemp -d)
 stop_tree() {
-  [ -z "$1" ] || ps -e -o pid= -o ppid= | awk -v r="$1" '{p[$1]=$2} function t(x,i){print x; for(i in p) if(p[i]==x&&i!=x) t(i)} END{t(r)}' | xargs kill -KILL 2>/dev/null || :
+  [ -z "$1" ] || ps -e -o pid= -o ppid= | awk -v r="$1" '{p[$1]=$2} function t(x,i){for(i in p) if(p[i]==x&&i!=x) t(i); print x} END{t(r)}' | xargs kill -KILL 2>/dev/null || :
 }
 cleanup() {
   stop_tree "$page"; stop_tree "$timer"
   for status in "$work"/fux/*/*/status; do
     [ -f "$status" ] || continue
-    case $(cat "${status%/status}/state" 2>/dev/null || :) in
-      running|hungup|'') p=$(sed -n 's/^pid //p' "$status"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || : ;;
-    esac
+    p=$(sed -n 's/^pid //p' "$status"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || :
   done
   rm -rf "$work"
 }
@@ -43,6 +41,7 @@ page=$!
   ! kill -0 "$page" 2>/dev/null || { : > "$work/timed_out"; stop_tree "$page"; }
 ) & timer=$!
 result=0; wait "$page" || result=$?; stop_tree "$timer"; wait "$timer" 2>/dev/null || :
+page="" timer=""
 if [ -e "$work/timed_out" ] || [ "$result" -ne 0 ]; then
   cat "$work/out" >&2; tail -n 10 "$work/trace" >&2
   if [ -e "$work/timed_out" ]; then echo "help-agents: page timed out" >&2; else echo "help-agents: a command of the page failed" >&2; fi
