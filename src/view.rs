@@ -160,9 +160,10 @@ enum Went {
 struct View {
     session: PathBuf,
     workspace: String,
-    /// The one pane shown, where no workspace's `layout` is (`view_pane`); and whether its holder is
-    /// gone, so that the frame drawn of it then is the last.
-    only: Option<String>,
+    /// The one pane shown, where no workspace's `layout` is (`view_pane`), and which folder it was
+    /// started for; and whether its holder or that folder is gone, so that the frame drawn of it
+    /// then is the last.
+    only: Option<(String, Option<Folder>)>,
     over: bool,
     keys: PathBuf,
     tty: File,
@@ -239,7 +240,9 @@ struct View {
     scripts: Vec<(Child, Own, Option<Instant>)>,
     ran: usize,
     /// The viewer's folder in the session, `.view.PID`: its FIFO (`ctl`), where it was started (`cwd`).
-    own: Own,
+    own: Option<Own>,
+    /// Where there is no local terminal to ask (`view_pane_on`), the size last told on `ctl`.
+    told_size: Option<Winsize>,
     ctl_line: Vec<u8>,
 }
 
@@ -254,6 +257,12 @@ pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input
 
 pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), String> {
     show(session, workspace, keys, None)
+}
+
+fn pane_folder(pane: &Path, who: &str) -> Result<(PathBuf, String, String), String> {
+    let name = |folder: &Path| folder.file_name()?.to_str().filter(|name| is_name(name)).map(String::from);
+    let named = || Some((pane.parent()?.parent()?.to_path_buf(), name(pane.parent()?)?, name(pane)?));
+    named().ok_or_else(|| format!("{who} takes a pane's folder, SESSION/WORKSPACE/PANE"))
 }
 
 /// The viewer for a terminal that is somewhere else (koh's, at the far end of a link), of one pane
@@ -276,10 +285,25 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
 /// It ends when the pane's holder has, once the last screen is drawn, and writes nothing when it
 /// leaves: whoever has the terminal puts it back (`LEAVING`), and must be able to without it.
 pub fn view_pane(pane: PathBuf, keyboard: u8) -> Result<(), String> {
-    let name = |folder: &Path| folder.file_name()?.to_str().filter(|name| is_name(name)).map(String::from);
-    let named = || Some((pane.parent()?.parent()?.to_path_buf(), name(pane.parent()?)?, name(&pane)?));
-    let (session, workspace, only) = named().ok_or("view_pane takes a pane's folder, SESSION/WORKSPACE/PANE")?;
+    let (session, workspace, only) = pane_folder(&pane, "view_pane")?;
     show(session, workspace, PathBuf::new(), Some((only, keyboard)))
+}
+
+/// The same viewer of one pane, over descriptors of its caller's instead of a terminal: `input`
+/// carries what was typed (closing it ends the viewer once what was read has gone to the pane),
+/// `ctl` takes `quit` and `size COLS ROWS [XPIXEL YPIXEL]`, and what is drawn is written to
+/// `output`, one frame at a time as `output` takes it. No `.view.PID` folder is made.
+pub fn view_pane_on(
+    pane: PathBuf,
+    size: Winsize,
+    keyboard: u8,
+    input: File,
+    ctl: File,
+    output: Box<dyn Write + Send>,
+) -> Result<(), String> {
+    let (session, workspace, only) = pane_folder(&pane, "view_pane_on")?;
+    sys::nonblocking(&input).and_then(|()| sys::nonblocking(&ctl)).map_err(|e| e.to_string())?;
+    show_with(session, workspace, PathBuf::new(), Some((only, keyboard)), input, ctl, output, None, size, false, None)
 }
 
 fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String, u8)>) -> Result<(), String> {
@@ -311,24 +335,41 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
     let (keys, leaving) = if only.is_some() { (own.0.join("keys"), &[][..]) } else { (keys, LEAVING) };
     let restore = sys::raw_mode(tty.try_clone().map_err(|e| e.to_string())?, leaving);
     let restore = restore.map_err(|e| format!("cannot set the terminal: {e}"))?;
+    let output = Box::new(tty.try_clone().map_err(|e| e.to_string())?);
+    show_with(session, workspace, keys, only, tty, ctl, output, Some(own), size, true, Some(restore))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_with(
+    session: PathBuf,
+    workspace: String,
+    keys: PathBuf,
+    only: Option<(String, u8)>,
+    tty: File,
+    ctl: File,
+    mut output: Box<dyn Write + Send>,
+    own: Option<Own>,
+    size: Winsize,
+    tty_size: bool,
+    restore: Option<sys::Raw>,
+) -> Result<(), String> {
+    let told_size = (!tty_size).then_some(size);
     let (out, queue) = mpsc::channel::<String>();
     // (The writer says so on a pipe when it has written, or cannot: the loop waits on that as on
     // the keys, and looks no more often for a terminal that reads slowly.)
     let (wrote, mut done) = io::pipe().map_err(|e| format!("cannot make a pipe: {e}"))?;
-    let writer = {
-        let mut tty = tty.try_clone().map_err(|e| e.to_string())?;
-        std::thread::Builder::new().spawn(move || {
-            queue.into_iter().try_for_each(|text| {
-                tty.write_all(text.as_bytes())?;
-                done.write_all(b"w")
-            })
+    let writer = std::thread::Builder::new().spawn(move || {
+        queue.into_iter().try_for_each(|text| {
+            output.write_all(text.as_bytes())?;
+            done.write_all(b"w")
         })
-    };
+    });
     let writer = writer.map_err(|e| format!("cannot start a thread: {e}"))?;
+    let only_pane = only.as_ref().map(|(name, _)| (name.clone(), Folder::of(&session.join(&workspace).join(name))));
     let mut view = View {
         session,
         workspace,
-        only: only.as_ref().map(|(name, _)| name.clone()),
+        only: only_pane,
         over: false,
         keys,
         tty,
@@ -369,6 +410,7 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         scripts: Vec::new(),
         ran: 0,
         own,
+        told_size,
         ctl_line: Vec::new(),
     };
     // The alternate screen, pastes marked, and "what are you" (for sixel). On the way the
@@ -416,7 +458,7 @@ impl View {
     fn run(&mut self, ctl: &File, wrote: &io::PipeReader) -> io::Result<()> {
         let mut buffer = vec![0u8; 16 << 10];
         // When something last happened, and when the terminal last sent anything.
-        let (mut active, mut heard) = (Instant::now(), Instant::now());
+        let (mut active, mut heard, mut eof) = (Instant::now(), Instant::now(), false);
         loop {
             // A key's script runs before the keys typed after it, as a command
             // in a shell does: they wait until it ends (and what it printed is
@@ -434,7 +476,19 @@ impl View {
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
                 match line.as_deref().map(str::trim) {
                     Some("quit") => return Ok(()),
-                    // (One pane's viewer takes that word and no other: nothing changes what it shows.)
+                    Some(line) if self.told_size.is_some() => {
+                        if let Some(rest) = line.strip_prefix("size ") {
+                            let ns: Vec<u16> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+                            if let &[cols, rows, ref rest @ ..] = ns.as_slice() {
+                                let (xpixel, ypixel) = match rest {
+                                    &[x, y] => (x, y),
+                                    _ => (0, 0),
+                                };
+                                self.told_size = Some(Winsize { cols, rows, xpixel, ypixel });
+                            }
+                        }
+                    }
+                    // (One pane's viewer takes `quit` and no other: nothing changes what it shows.)
                     _ if self.only.is_some() => {}
                     None => self.message = format!("a line over {LINE_MAX} bytes from a key script was dropped"),
                     Some(line) => self.command(line),
@@ -443,6 +497,12 @@ impl View {
             self.resend();
             if self.frame()? || n > 0 {
                 active = Instant::now();
+            }
+            if !self.waiting() && self.unsent.is_empty() && !self.carry.is_empty() && self.looked.is_some() && eof {
+                self.keys(true);
+            }
+            if eof && self.unsent.is_empty() && self.carry.is_empty() {
+                return Ok(());
             }
             // A viewer of one pane ends with it, once the pane's last screen is written.
             if self.over && self.unwritten == 0 {
@@ -463,18 +523,21 @@ impl View {
             // Typed bytes are not read while 64 KiB of them wait for a script; nor, by one pane's
             // viewer, while that pane has not taken what was typed: its FIFO is waited for with the rest.
             let taking = (!self.unsent.is_empty()).then(|| sys::open_fifo(self.pane_in())).and_then(Result::ok);
-            let reads = self.carry.len() < TYPED_MAX && self.unsent.is_empty();
+            let reads = !eof && self.carry.len() < TYPED_MAX && self.unsent.is_empty();
             let typing = if reads { sys::POLLIN } else { 0 };
             let wanted = [(Some(self.tty.as_fd()), typing), (Some(ctl.as_fd()), sys::POLLIN)];
             let more = [(Some(wrote.as_fd()), sys::POLLIN), (taking.as_ref().map(|fifo| fifo.as_fd()), sys::POLLOUT)];
             let [typed, _, written, _] = sys::wait([wanted[0], wanted[1], more[0], more[1]], timeout)?;
             if typed != 0 {
-                let n = (&self.tty).read(&mut buffer)?;
-                if n == 0 {
-                    return Ok(());
+                match (&self.tty).read(&mut buffer) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        self.carry.extend_from_slice(buffer.get(..n).unwrap_or(&[]));
+                        (active, heard) = (Instant::now(), Instant::now());
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(e) => return Err(e),
                 }
-                self.carry.extend_from_slice(buffer.get(..n).unwrap_or(&[]));
-                (active, heard) = (Instant::now(), Instant::now());
             }
             // (What the writer said is taken: the frame that waited for it is next.)
             if written != 0 {
@@ -491,7 +554,7 @@ impl View {
             // (Keys wait for the first look at a workspace: one with no pane gets its shell there, and they are its.)
             if !self.waiting() && self.unsent.is_empty() && !self.carry.is_empty() && self.looked.is_some() {
                 // When the terminal sent nothing more for a moment, a lone ESC is the Escape key.
-                self.keys(heard.elapsed() >= ESCAPE_WAIT);
+                self.keys(eof || heard.elapsed() >= ESCAPE_WAIT);
             }
         }
     }
@@ -503,7 +566,7 @@ impl View {
 
     /// The layout that is shown: the workspace's, as its file and its folders say; or one pane alone.
     fn layout(&self, directory: &Path) -> (String, Layout, Option<String>) {
-        let Some(only) = &self.only else { return Layout::load(directory) };
+        let Some((only, _)) = &self.only else { return Layout::load(directory) };
         let mut layout = Layout::default();
         layout.settle(vec![only.clone()]);
         (layout.print(), layout, None)
@@ -912,8 +975,9 @@ impl View {
             std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.as_os_str().to_owned())).unwrap_or_default();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
+        let Some(own) = &self.own else { return };
         // A writer of the script's own, which waits when the FIFO is full (ours never waits).
-        let ctl = self.own.0.join("ctl");
+        let ctl = own.0.join("ctl");
         let output = || OpenOptions::new().write(true).open(&ctl).map(Stdio::from);
         let (Ok(out), Ok(err)) = (output(), output()) else { return };
         let mut script = Command::new(file);
@@ -948,7 +1012,7 @@ impl View {
         // file each. All of it is there before the script starts and none of it is written again:
         // a script that still runs at the next key keeps what it was told at its own.
         self.ran += 1;
-        let folder = Own(self.own.0.join(self.ran.to_string()));
+        let folder = Own(own.0.join(self.ran.to_string()));
         let links = [("pane", pane.as_ref()), ("workspace", Some(&workspace)), ("session", Some(&self.session))];
         let links = links.into_iter().chain([("keys", Some(&self.keys)), ("ctl", Some(&ctl))]);
         let told = fs::DirBuilder::new().mode(0o700).create(&folder.0).and_then(|()| {
@@ -968,10 +1032,11 @@ impl View {
         let typed = std::mem::take(&mut self.typed);
         let Some(name) = self.focus.as_ref().filter(|_| !typed.is_empty()) else { return };
         // Resolve the name again: a live pane can have moved since the last frame.
-        let path = self.session.join(&self.workspace).join(name).join("in");
+        let pane_dir = self.session.join(&self.workspace).join(name);
+        let path = pane_dir.join("in");
         // (One pane's viewer keeps what the FIFO does not take, and drops nothing.)
         if self.only.is_some() {
-            self.unsent.extend(typed);
+            self.queue_for(&pane_dir, &typed);
             return self.resend();
         }
         match send_to(&path, &typed) {
@@ -979,7 +1044,7 @@ impl View {
             Ok(n) => self.message = format!("{name}: only {n} of {} typed bytes were queued", typed.len()),
             // A FIFO nobody reads, or none at all: the pane has ended, or has no terminal.
             Err(e) if sys::no_reader(&e) || e.kind() == io::ErrorKind::NotFound => {
-                let why = if path.with_file_name("out").exists() { "has no terminal" } else { "has ended" };
+                let why = if has_no_terminal(&pane_dir) { "has no terminal" } else { "has ended" };
                 self.message = format!("{name} {why}: nothing reads what you type");
             }
             // (Something else than a FIFO has the name: `open_fifo` wrote nothing into it.)
@@ -990,28 +1055,47 @@ impl View {
         }
     }
 
-    /// Types bytes of the viewer's own into a pane, a key's release or a focus report: without
+    ///Types bytes of the viewer's own into a pane, a key's release or a focus report: without
     /// waiting; or, by one pane's viewer, after all that was typed before them.
     fn put(&mut self, pane: &Path, bytes: &[u8]) {
         if self.only.is_some() {
-            self.unsent.extend_from_slice(bytes);
+            self.queue_for(pane, bytes);
             return self.resend();
         }
         let _ = send_to(&pane.join("in"), bytes);
     }
 
+    fn queue_for(&mut self, pane: &Path, bytes: &[u8]) {
+        if self.only.as_ref().and_then(|(_, folder)| *folder).is_some_and(|folder| folder.is(pane)) {
+            self.unsent.extend_from_slice(bytes);
+        } else {
+            self.unsent.clear();
+        }
+    }
+
     /// The one pane's `in`, where there is one pane.
     fn pane_in(&self) -> PathBuf {
-        self.session.join(&self.workspace).join(self.only.as_deref().unwrap_or_default()).join("in")
+        let name = self.only.as_ref().map_or("", |(name, _)| name.as_str());
+        self.session.join(&self.workspace).join(name).join("in")
     }
 
     /// Writes what the one pane's `in` has not taken yet, as far as it takes it now. (A FIFO
-    /// that nothing reads is an ended pane's: what waited for it is nobody's.)
+    /// that nothing reads is an ended pane's, and another folder under the name is not the one
+    /// it was typed for: what waited is nobody's.)
     fn resend(&mut self) {
         if self.unsent.is_empty() {
             return;
         }
-        match send_to(&self.pane_in(), &self.unsent).map_err(|e| e.kind()) {
+        let Some((name, Some(folder))) = &self.only else {
+            self.unsent.clear();
+            return;
+        };
+        let pane = self.session.join(&self.workspace).join(name);
+        if !folder.is(&pane) {
+            self.unsent.clear();
+            return;
+        }
+        match send_to(&pane.join("in"), &self.unsent).map_err(|e| e.kind()) {
             Ok(taken) => drop(self.unsent.drain(..taken)),
             // (Not taken now: full, or the write was interrupted by a signal of its carrier's.)
             Err(io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
@@ -1028,7 +1112,10 @@ impl View {
         if self.unwritten > 0 {
             return Ok(false);
         }
-        let mut size = sys::winsize(&self.tty)?;
+        let mut size = match self.told_size {
+            Some(size) => size,
+            None => sys::winsize(&self.tty)?,
+        };
         // (A cell is 100 pixels at most, here as in a holder: its pictures are laid out in such cells.)
         let cell_size = ((size.xpixel / size.cols.max(1)).min(100), (size.ypixel / size.rows.max(1)).min(100));
         // A terminal larger than the largest pane is drawn in its top left corner.
@@ -1074,7 +1161,7 @@ impl View {
             .map(|(name, _)| {
                 // (Whether its holder lives is whether anything reads its `in`, or the `ctl` of one with
                 // no terminal. While it is in the middle of writing, a pane is as it was last read.)
-                let fifo = if directory.join(name).join("out").exists() { "ctl" } else { "in" };
+                let fifo = if has_no_terminal(&directory.join(name)) { "ctl" } else { "in" };
                 let held = sys::open_fifo(directory.join(name).join(fifo)).is_ok();
                 let pane = self.panes.entry(name.clone()).or_insert_with(unread);
                 // (Another folder under the name, or one that was no tile a moment ago: it is known from
@@ -1091,7 +1178,14 @@ impl View {
                 (pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0), held)
             })
             .collect();
-        // (One pane alone, whose holder is gone: what is drawn of it now is its last screen.)
+        // (One pane alone, whose holder is gone or whose folder was replaced: what is drawn of it is its last.)
+        if let Some((name, expected)) = &self.only {
+            let same = expected.is_some_and(|folder| folder.is(&directory.join(name)));
+            if !same {
+                self.over = true;
+                return Ok(false);
+            }
+        }
         self.over = self.only.is_some() && panes.iter().all(|(_, held)| !held);
         let clipboard = self.focus.as_ref().and_then(|name| fs::metadata(directory.join(name).join("clipboard")).ok());
         let clipboard = clipboard.map(stamp);
@@ -1136,7 +1230,7 @@ impl View {
             // Each pane is asked once to take the tile's size, and told the size of a cell in pixels.
             let asked = Some((body.w, body.h, cell_size));
             // (One with no terminal has no size to take.)
-            if pane.asked != asked && !pane_directory.join("out").exists() {
+            if pane.asked != asked && !has_no_terminal(&pane_directory) {
                 let cell =
                     if cell_size.0 > 0 { format!(" {} {}", cell_size.0, cell_size.1.max(1)) } else { String::new() };
                 if pane.size != (body.w, body.h) || !cell.is_empty() {
@@ -1595,6 +1689,10 @@ fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
     (stamp, if stamp == known.0 { known.1 } else { odd() })
 }
 
+fn has_no_terminal(pane: &Path) -> bool {
+    !pane.join("main").is_dir() && pane.join("out").is_file()
+}
+
 impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
@@ -1607,11 +1705,25 @@ impl Pane {
         let (of, asked) = (self.of, self.asked);
         let new = Pane { seen: Some(seen), looked: self.looked, folder, of, asked, ..Pane::default() };
         let last = std::mem::replace(self, new);
-        let fact = |name: &str, most: u64| text(&directory.join(name), most);
+        let fact = |name: &str, most: u64| {
+            String::from_utf8_lossy(&crate::read(sys::open_regular(directory.join(name)), most).0).into_owned()
+        };
+        let shown = match fs::read_link(directory.join("shown"))
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .as_deref()
+        {
+            Some("alt") => Some("alt"),
+            Some("main") => Some("main"),
+            _ if fs::symlink_metadata(directory.join("shown")).is_ok_and(|d| d.is_dir()) => Some("shown"),
+            _ => None,
+        };
+        let shown_fact =
+            |name: &str, most: u64| shown.map_or_else(String::new, |dir| fact(&format!("{dir}/{name}"), most));
         let numbers = |text: &str| {
             text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()
         };
-        let styled = fact("shown/screen.styled", STYLED_MAX);
+        let styled = shown_fact("screen.styled", STYLED_MAX);
         self.size = match numbers(&fact("size", 64)).as_slice() {
             [cols @ 1..=SIZE_MAX, rows @ 1..=SIZE_MAX] => (*cols, *rows),
             _ => (0, 0),
@@ -1633,7 +1745,7 @@ impl Pane {
         // A picture is kept only if it lies on a screen of the largest size there is. A first row
         // below 0 says how many of its rows are above the screen, each as high as the line's last
         // number says (the cells it was laid out in, not this terminal's: a line that does not say is none).
-        for line in fact("shown/pictures", 4096).lines() {
+        for line in shown_fact("pictures", 4096).lines() {
             let mut words = line.split_whitespace();
             let Some(name) = words.next().filter(|name| is_name(name)) else { continue };
             let mut cell = || words.next()?.parse::<i16>().ok().filter(|n| usize::from(n.unsigned_abs()) <= SIZE_MAX);
@@ -1647,7 +1759,7 @@ impl Pane {
         // `lines` says which line each row is of (the first row's, then the rows that go on); a
         // row starts as many cells into its line as the rows of that line above it hold. An
         // address is plain printable text.
-        let lines = fact("shown/lines", 4096);
+        let lines = shown_fact("lines", 4096);
         let mut lines = lines.lines().map(&numbers);
         let (top, rows) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
         let (mut line, mut base, mut starts) = (top.first().copied().unwrap_or(0), 0, Vec::new());
@@ -1658,7 +1770,7 @@ impl Pane {
         }
         // (Whole records only: a list cut by the bound ends before its last line's end. A thousand
         // addresses, as a holder keeps, and no more cells than the screen has.)
-        let list = fact("shown/links", LINKS_LIST_MAX as u64);
+        let list = shown_fact("links", LINKS_LIST_MAX as u64);
         let whole = list.rfind('\n').and_then(|end| list.get(..end)).unwrap_or_default();
         let (mut known, mut cells): (HashMap<&str, u16>, usize) = (HashMap::new(), self.screen.rows * cols);
         for run in whole.lines() {

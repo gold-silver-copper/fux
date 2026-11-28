@@ -514,7 +514,9 @@ it goes to history: its program draws it again. A size that is refused
 changes nothing and leaves a line in `log`.
 
 A program that carries fux and shows a pane on a terminal that is somewhere else (koh, at the far end of a
-link) has a viewer for that, `fux::view_pane(pane, keyboard)`: of one pane by its folder, which fills the
+link) has a viewer for that, `fux::view_pane(pane, keyboard)` on a terminal or
+`fux::view_pane_on(pane, size, keyboard, input, ctl, output)` in-process over pipes and a writer (making no
+`.view.PID` folder): of one pane by its folder, which fills the
 terminal, with no `layout` read or written. It is not `fux view` with fewer panes:
 
 - **It asks the terminal nothing**, so that no answer comes late (to the next viewer, or as typed text):
@@ -523,7 +525,7 @@ terminal, with no `layout` read or written. It is not `fux view` with fewer pane
   write. What a terminal sends that looks like an answer was typed there, as on any terminal: it goes to the
   pane as it came, and the viewer believes none of it.
 - **It has no keys**: every key is the pane's, there is no menu and no script, and its `ctl` takes `quit`
-  and nothing else. (Its carrier has its own keys, on the terminal where they are typed: `fux::key` names
+  (and, in `view_pane_on`, `size COLS ROWS [XPIXEL YPIXEL]`) and nothing else. (Its carrier has its own keys, on the terminal where they are typed: `fux::key` names
   the key at the start of what a terminal sent, as the viewer would.)
 - **It writes nothing of its own on the screen**: every row is the pane's. A bell and a notice are passed on
   to the terminal (as `fux view` passes them on) and are not said in the corner.

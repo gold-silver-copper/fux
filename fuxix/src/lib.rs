@@ -15,6 +15,7 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 mod os {
     use std::ffi::{c_int, c_ulong};
+    pub const O_NOCTTY: c_int = 0o400;
     pub const O_NONBLOCK: c_int = 0o4000;
     // (Of the numbers here the one that differs between x86-64 and arm64, the two of Linux's
     // processors these numbers are for. It is given for the others too, as it is what keeps a link
@@ -40,6 +41,7 @@ mod os {
     use std::ffi::{c_int, c_uint, c_ulong};
     pub const O_NONBLOCK: c_int = 0x0004;
     pub const O_NOFOLLOW: c_int = 0x0100;
+    pub const O_NOCTTY: c_int = 0x20000;
     pub const SIGCHLD: c_int = 20;
     pub const TIOCSCTTY: c_ulong = 0x2000_7461;
     pub const TIOCGWINSZ: c_ulong = 0x4008_7468;
@@ -112,12 +114,18 @@ pub fn pty(mut size: Winsize) -> io::Result<(File, File)> {
     check(unsafe { openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) })?;
     // SAFETY: openpty succeeded, so both are open descriptors nobody else owns.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    // SAFETY: fcntl on a descriptor we own; F_GETFL takes no third argument.
-    let flags = check(unsafe { fcntl(master.as_raw_fd(), F_GETFL) })?;
-    // SAFETY: fcntl on a descriptor we own, with an integer argument.
-    check(unsafe { fcntl(master.as_raw_fd(), F_SETFL, flags | os::O_NONBLOCK) })?;
     // (A copy std makes is closed in a program started later; the two openpty gave close here.)
-    Ok((File::from(master.try_clone()?), File::from(slave.try_clone()?)))
+    let (master, slave) = (File::from(master.try_clone()?), File::from(slave.try_clone()?));
+    nonblocking(&master)?;
+    Ok((master, slave))
+}
+
+/// Sets a descriptor not to wait on reads or writes.
+pub fn nonblocking(file: &File) -> io::Result<()> {
+    // SAFETY: fcntl on a descriptor we borrow; F_GETFL takes no third argument.
+    let flags = check(unsafe { fcntl(file.as_raw_fd(), F_GETFL) })?;
+    // SAFETY: fcntl on a descriptor we borrow, with an integer argument.
+    check(unsafe { fcntl(file.as_raw_fd(), F_SETFL, flags | os::O_NONBLOCK) }).map(drop)
 }
 
 /// Makes the command lead a new session when it starts. With `tty`, its
@@ -218,7 +226,8 @@ pub fn open(path: impl AsRef<Path>, write: bool) -> io::Result<File> {
 /// fails, whatever the link leads to), and nothing that is no file. A FIFO, a device or a folder
 /// there holds no caller: it is opened without waiting, and then found to be none.
 pub fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).custom_flags(os::O_NONBLOCK | os::O_NOFOLLOW).open(path)?;
+    let flags = os::O_NONBLOCK | os::O_NOFOLLOW | os::O_NOCTTY;
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
     if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::InvalidInput.into()) }
 }
 

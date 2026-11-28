@@ -19,7 +19,7 @@ mod layout;
 mod tests;
 mod view;
 
-pub use view::{LEAVING, view, view_pane};
+pub use view::{LEAVING, view, view_pane, view_pane_on};
 
 // The emulator and the system calls are crates of their own, under the names this one calls them by.
 use fux_vt::{self as term, sixel, width};
@@ -96,7 +96,7 @@ fn made(workspace: &Path) -> Result<PathBuf, String> {
 const TAKEN: [&str; 4] = ["-", "colours", "keyboard", "layout"];
 
 /// A name fux will make: letters, digits, `.`, `_` and `-`, not starting with a dot, and none of `TAKEN`.
-fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     !name.is_empty()
         && !TAKEN.contains(&name)
         && !name.starts_with('.')

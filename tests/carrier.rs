@@ -39,8 +39,14 @@ fn test() -> ExitCode {
     let tmp = std::env::temp_dir();
     let root = tmp.canonicalize().unwrap_or(tmp).join(format!("fux-carrier-{}", std::process::id()));
     type Test = fn(&Path, &Path) -> Result<(), String>;
-    let tests: [(&str, Test); 5] =
-        [("carries", carries), ("shows", shows), ("types", types), ("waits", waits), ("rings", rings)];
+    let tests: [(&str, Test); 6] = [
+        ("carries", carries),
+        ("shows", shows),
+        ("shows_on", shows_on),
+        ("types", types),
+        ("waits", waits),
+        ("rings", rings),
+    ];
     static CURRENT: AtomicUsize = AtomicUsize::new(0);
     static RUNNING: Mutex<bool> = Mutex::new(true);
     let mut args = std::env::args().skip(1);
@@ -476,4 +482,92 @@ fn carries(me: &Path, root: &Path) -> Result<(), String> {
     let out = carried(&["nothing"])?;
     let usage = String::from_utf8_lossy(&out.stderr).into_owned();
     check(!out.status.success() && usage.starts_with("fux: usage:\nfux dir "), format!("usage: {}", said(&out)))
+}
+
+/// `view_pane_on` runs in-process over pipes with no viewer pty and no `.view.*` folder: it resizes
+/// on `ctl`, flushes a trailing lone ESC when `input` closes, and drops buffered `unsent` bytes if a
+/// pane's folder is replaced under its name.
+fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+
+    std::fs::write(root.join("keyboard"), "5\n").map_err(|e| e.to_string())?;
+    let pane = start(me, root, "pipe", "stty raw -echo; printf '\\033[>1uREADY\\n'; exec cat -vt")?;
+    let (in_r, mut in_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (ctl_r, mut ctl_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let drawn = Arc::new(Mutex::new(Vec::<u8>::new()));
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let out = Arc::clone(&drawn);
+    let shown = pane.clone();
+    let size = fuxix::Winsize { cols: 80, rows: 24, xpixel: 800, ypixel: 480 };
+    let viewer = std::thread::spawn(move || {
+        fux::view_pane_on(
+            shown,
+            size,
+            5,
+            File::from(OwnedFd::from(in_r)),
+            File::from(OwnedFd::from(ctl_r)),
+            Box::new(Sink(out)),
+        )
+    });
+    until("the pane is drawn with no .view folder", || {
+        String::from_utf8_lossy(&drawn.lock().unwrap()).contains("READY")
+    })?;
+    let dot_views = std::fs::read_dir(root)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(".view."));
+    check(!dot_views, "view_pane_on made a .view folder".into())?;
+
+    ctl_w.write_all(b"size 44 14 440 280\n").map_err(|e| e.to_string())?;
+    until("the pane resized from ctl", || read(&pane.join("size")).trim() == "44 14")?;
+
+    // Type text ending in a lone ESC and close `input`: the viewer delivers all of it, then leaves.
+    in_w.write_all(b"hi\x1b").map_err(|e| e.to_string())?;
+    drop(in_w);
+    viewer.join().map_err(|_| "viewer panicked".to_string())??;
+    until("the trailing ESC reached the pane", || read(&pane.join("shown/screen")).contains("hi^["))?;
+
+    // Buffered `unsent` bytes for a deaf pane are never flushed into a replacement run under the same name,
+    // and the one-pane viewer leaves when its pane's folder is replaced.
+    let deaf = start(me, root, "swap", "stty raw -echo; printf DEAF; exec sleep 600")?;
+    let (in_r, mut in_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (ctl_r, _ctl_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&out);
+    let shown = deaf.clone();
+    let viewer = std::thread::spawn(move || {
+        fux::view_pane_on(
+            shown,
+            size,
+            0,
+            File::from(OwnedFd::from(in_r)),
+            File::from(OwnedFd::from(ctl_r)),
+            Box::new(Sink(sink)),
+        )
+    });
+    until("deaf pane drawn", || String::from_utf8_lossy(&out.lock().unwrap()).contains("DEAF"))?;
+    let _ = in_w.write(&vec![b'Z'; 128 << 10]);
+    std::thread::sleep(Duration::from_millis(50));
+    let aside = root.join("work/.old-swap");
+    std::fs::rename(&deaf, &aside).map_err(|e| e.to_string())?;
+    let fresh = start(me, root, "swap", "stty raw -echo; printf FRESH; exec cat")?;
+    viewer.join().map_err(|_| "viewer panicked".to_string())??;
+    std::thread::sleep(Duration::from_millis(50));
+    check(!read(&fresh.join("shown/screen")).contains('Z'), "unsent bytes leaked into replacement run".into())?;
+    check(!String::from_utf8_lossy(&out.lock().unwrap()).contains("FRESH"), "drew replacement run".into())?;
+    for dir in [&pane, &aside, &fresh] {
+        let _ = fuxix::open(dir.join("ctl"), true).and_then(|mut c| c.write_all(b"kill\n"));
+    }
+    Ok(())
 }
