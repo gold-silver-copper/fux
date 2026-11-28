@@ -619,9 +619,11 @@ fn a_test_that_shuts_the_tests_itself() {
     if std::env::var_os("TEST_HELD").is_none() {
         return;
     }
-    let before = Command::new("sleep").arg("600").begin();
+    let (before, sessions) =
+        (Command::new("sleep").arg("600").begin(), [Session::new("shutone"), Session::new("shuttwo")]);
     assert_eq!(shut(), [""; 0]);
     assert!(before.over().is_some(), "what the tests had started was not stopped");
+    assert!(sessions.iter().all(|session| !session.root().exists()), "a session was not ended");
     let said = |failed: std::thread::Result<()>| *failed.unwrap_err().downcast::<String>().unwrap();
     let after = said(std::panic::catch_unwind(|| drop(Command::new("sleep").arg("600").begin())));
     assert!(after.contains("\"sleep\" \"600\"") && after.contains("as the tests are stopping"), "{after}");
@@ -660,15 +662,16 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
     let pane = session.started(&mut start);
     let mut turns = Vec::new();
     until("the program has ended", || {
-        // (Each `history.1` is looked at as it appears: its last line is whole.)
-        // (Told apart by the number its first line begins with: two may be of one size.)
+        // (Each `history.1` is looked at as it appears, after the program's end: its last line is whole,
+        // and the last is seen. Told apart by the number its first line begins with: two may be of one size.)
+        let over = fact(&pane, "state") == "exited 0";
         let aside = fs::read(pane.join("history.1")).unwrap_or_default();
         let first = aside.get(..6).map(<[u8]>::to_vec);
         if aside.len() > 252 && turns.last().map(|(_, _, first)| first) != Some(&first) {
             turns.push((aside.len(), aside.ends_with(b"\n") && aside.len().is_multiple_of(252), first));
             fs::write(pane.join("go"), "").unwrap();
         }
-        fact(&pane, "state") == "exited 0"
+        over
     });
     assert!(turns.len() >= 2 && turns.iter().all(|(size, whole, _)| *whole && *size < 5 << 20), "{turns:?}");
     let (aside, history) = (read(&pane.join("history.1")), read(&pane.join("history")));
@@ -1386,15 +1389,15 @@ fn a_pane_made_narrow_and_wide_again_is_as_it_was_and_loses_no_text_on_the_way()
 #[test]
 fn a_flood_is_published_a_bounded_number_of_times_and_loses_no_line() {
     let session = Session::new("flood");
-    // (1.5 MB: more than twice what is read between two rounds, 512 KiB.)
+    // (~2.25 MB, `y\r\n` with ONLCR: more than four times what is read between two rounds, 512 KiB.)
     let floods = "until [ -e \"$PANE/go\" ]; do sleep 0.05; done; yes | head -n 750000; echo done; sleep 600";
     let pane = session.start("yes", &["sh", "-c", floods]);
     // Each round of writing ends with the next even number in `generation`: how many there were is
     // read from the numbers, however often the file was looked at.
     let rounds = || fact(&pane, "generation").parse::<f64>().map_or(0.0, |n| (n / 2.0).floor());
-    let (start, first) = (Instant::now(), rounds());
+    let (start, first, screen) = (Instant::now(), rounds(), || read(&pane.join("shown/screen")));
     fs::write(pane.join("go"), "").unwrap();
-    until("the flood has ended", || read(&pane.join("shown/screen")).contains("\ndone\n"));
+    until("the flood has ended", || of_one_round(&pane, || screen().contains("\ndone\n")) == Some(true));
     let (publishes, seconds) = (rounds() - first, start.elapsed().as_secs_f64() + 0.1);
     // A round waits 8 ms after the one before, however the program and the holder are scheduled.
     assert!(publishes >= 3.0, "{publishes} publishes: the flood was watched");
@@ -1850,6 +1853,7 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
         },
     );
     send(&view.join("in"), "\x03");
+    until("the program is interrupted", || read(&inner.0.join("main/two/shown/screen")).matches("^C").count() >= 3);
     lay(&inner.0, "* one focus=one\n  two focus=two\n");
     until("an edit of the file by hand is followed", || width("one") == Some("80x24".into()));
     // A folder with a screen of someone's own making: what it says reaches the terminal as text only.
@@ -1862,8 +1866,9 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
     std::os::unix::fs::symlink("main", inner.0.join("main/odd/shown")).unwrap();
     // The viewer gives the new folder a tab; a hand's edit comes after that, not across it.
     until("the viewer has placed the folder", || read(&inner.0.join("main/layout")).contains("odd"));
-    lay(&inner.0, "* row(one odd) focus=odd\n");
-    until("its title is drawn with the codes as marks", || screen().contains(" x?]0;T??[2Jy\n"));
+    lay(&inner.0, "* row(one odd) focus=odd\n  two focus=two\n");
+    let shown = || format!("\n{}{}", read(&inner.0.join("main/layout")), screen());
+    until_or("its title is drawn with the codes as marks", shown, || screen().contains(" x?]0;T??[2Jy\n"));
     // (No program lives there: the terminal's cursor is not given the colour its file names.)
     assert_eq!(fact(&view, "cursor").split(' ').count(), 4);
     // Its row is text and colours and nothing more, cut where it says the pane ends (5 columns).
@@ -1991,9 +1996,9 @@ fn a_pane_says_where_its_program_is_and_what_it_wants_noticed_and_the_viewer_pas
     send(&p2.join("ctl"), "notify the build is done\n");
     until("the notice is written", || read(&p2.join("notice")) == "1 the build is done\n");
     until("the viewer passed it on", || read(&view.join("notice")).ends_with(" p2: the build is done\n"));
-    assert_eq!(read(&view.join("notice")), "1 p2: the build is done\n");
     send(&view.join("in"), "\x02");
     until("the tab is marked", || read(&view.join("shown/screen")).contains(" p2! "));
+    assert_eq!(read(&view.join("notice")), "1 p2: the build is done\n", "passed on again in a later scan");
     // The terminal's window loses and gains the keys with the menu open: the menu stays, and
     // the pane that asked is told.
     send(&view.join("in"), "\x1b[O\x1b[I");
@@ -2040,15 +2045,17 @@ fn a_pane_says_where_its_program_is_and_what_it_wants_noticed_and_the_viewer_pas
     // A program in the middle of drawing (mode 2026) is not shown until it is done: half a
     // frame is never seen. One that never says it is done is shown after half a second, however
     // often it says that it draws.
-    let draws = "w() { until [ -e \"$PANE/$1\" ]; do sleep 0.05; done; }; w go; printf '\\033[?2026hhalf'; sleep 0.1; \
-        printf ' whole\\033[?2026l'; w stuck; printf '\\033[?2026h stuck'; while sleep 0.1; do printf '\\033[?2026h'; done";
+    // (Its half is read once the holder answers what follows it, `5n`; a round is due 25 ms on.)
+    let draws = "w() { until [ -e \"$PANE/$1\" ]; do sleep 0.05; done; }; stty raw -echo; w go; printf '\\033[?2026hhalf\\033[5n'; \
+        dd bs=1 count=4 >/dev/null 2>&1; : > \"$PANE/asked\"; w whole; printf ' whole\\033[?2026l'; \
+        w stuck; printf '\\033[?2026h stuck'; while sleep 0.1; do printf '\\033[?2026h'; done";
     let draws = inner.start("draws", &["sh", "-c", draws]);
     fs::write(draws.join("go"), "").unwrap();
-    until("the frame is shown when it is done", || {
-        let screen = read(&draws.join("shown/screen"));
-        assert!(!screen.starts_with("half\n"), "half a frame was shown");
-        screen.starts_with("half whole\n")
-    });
+    until("half the frame is read", || draws.join("asked").exists());
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!read(&draws.join("shown/screen")).contains("half"), "half a frame was shown");
+    fs::write(draws.join("whole"), "").unwrap();
+    until("the frame is shown when it is done", || read(&draws.join("shown/screen")).starts_with("half whole\n"));
     fs::write(draws.join("stuck"), "").unwrap();
     until("a frame that is never done is shown all the same", || read(&draws.join("shown/screen")).contains("stuck"));
     // The find key lists the panes in a pane of its own (numbered, with no finder): the pane chosen
@@ -3332,7 +3339,7 @@ fn finderless(dir: &Path) -> String {
     let bin = dir.join(".bin");
     fs::create_dir_all(&bin).unwrap();
     let tools = "sh cat rm awk sed grep head tail tr wc ls ps perl sleep mktemp dirname basename readlink env mv";
-    let links = format!("for tool in {tools}; do ln -s \"$(command -v $tool)\" \"$0/$tool\" || exit; done");
+    let links = format!("for tool in {tools}; do ln -sf \"$(command -v $tool)\" \"$0/$tool\" || exit; done");
     assert!(Command::new("sh").arg("-c").arg(links).arg(&bin).ended().success());
     format!("{}:{}", Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display(), bin.display())
 }
@@ -3497,9 +3504,9 @@ fn a_line_of_ctl_that_has_not_ended_writes_no_screen() {
 }
 
 #[test]
-fn a_key_script_is_told_the_terminals_size_before_the_first_frame_and_none_where_there_is_none() {
-    // A key typed before the viewer has drawn anything: it is waiting on the terminal when the viewer
-    // starts (`dd` took the byte before it). Its script is told the terminal's size, not 0.
+fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_where_there_is_none() {
+    // A key typed before the viewer starts: it is waiting on the terminal when the viewer starts (`dd`
+    // took the byte before it). Its script is told the terminal's size, not 0.
     let (outer, inner) = (Session::new("souter"), Session::new("sinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
@@ -3694,8 +3701,9 @@ fn a_paste_larger_than_a_pane_takes_at_once_is_cut_and_said_and_holds_no_key() {
     fs::create_dir_all(&keys).unwrap();
     fs::write(keys.join("C-t"), "#!/bin/sh\necho ran > session/ran\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-t")).ended();
-    let reads = "stty raw -echo; until [ -e \"$PANE/go\" ]; do sleep 0.05; done; exec cat > \"$PANE/got\"";
+    let reads = "stty raw -echo && : > \"$PANE/ready\"; until [ -e \"$PANE/go\" ]; do sleep 0.05; done; exec cat > \"$PANE/got\"";
     let pane = inner.start("a", &["sh", "-c", reads]);
+    until("the program is raw", || pane.join("ready").exists());
     let view = outer.start("view", &viewer(&inner, &keys));
     until("the terminal has said what it is like", || inner.0.join("keyboard").exists());
     let pasted: String = (0..1 << 17).map(|n| format!("{n:07}\n")).collect();
@@ -3703,12 +3711,26 @@ fn a_paste_larger_than_a_pane_takes_at_once_is_cut_and_said_and_holds_no_key() {
     until("the corner says what was not typed", || read(&view.join("shown/screen")).contains("typed"));
     send(&view.join("in"), "\x14");
     until("the key's script ran", || inner.0.join("ran").exists());
-    // What the program then reads is the start of what was pasted, and not all of it.
+    // What the program reads, up to a line typed after it (dropped too until there is room), is the start
+    // of what was pasted (8 KiB fit any FIFO), not all of it, and in order: writes of 4 KiB at most are
+    // dropped whole, so a line with no neighbour one apart is where a gap was.
     fs::write(pane.join("go"), "").unwrap();
     let got = || fs::read(pane.join("got")).unwrap_or_default();
-    until("the program has read what was typed", || got().len() >= 64 << 10);
+    until("the program has read what was typed", || {
+        send(&view.join("in"), "\nEND\n");
+        got().ends_with(b"END\n")
+    });
     let got = got();
-    assert!(got.len() < pasted.len() && pasted.as_bytes().starts_with(&got[..64 << 10]), "{} bytes", got.len());
+    let body = &got[..got.windows(5).position(|end| end == b"\nEND\n").unwrap_or(0)];
+    let n: Vec<u32> = body.split(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()?.parse().ok()).collect();
+    let whole = (0..n.len()).filter(|&i| n[i.max(1) - 1] + 1 == n[i] || n.get(i + 1) == Some(&(n[i] + 1)));
+    let (whole, head): (Vec<u32>, _) = (whole.map(|i| n[i]).collect(), &body[..(8 << 10).min(body.len())]);
+    assert!(
+        body.len() < pasted.len() && head.len() == 8 << 10 && pasted.as_bytes().starts_with(head),
+        "{}",
+        body.len()
+    );
+    assert!(whole.is_sorted_by(|a, b| a < b) && whole.last() < Some(&(1 << 17)) && 2 * whole.len() > n.len());
 }
 
 #[test]
@@ -3763,10 +3785,11 @@ fn what_is_typed_after_a_key_that_shows_a_workspace_with_no_pane_goes_to_its_she
     let (outer, inner) = (Session::new("wtouter"), Session::new("wtinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(keys.join("C-b/w")).unwrap();
-    // (Each waits for the other to have begun, `.empty` for the key's script to have ended.)
-    let key = "#!/bin/sh\necho workspace other\nuntil [ -e session/.empty ]; do sleep 0.02; done; : > session/.key\n";
+    // (Each waits for the other to have begun, `.empty` for the folder of the key's script to be gone.)
+    let key = "#!/bin/sh\necho workspace other\nuntil [ -e session/.empty ]; do sleep 0.02; done; pwd -P > .k; mv .k session/.key\n";
     fs::write(keys.join("C-b/w/l"), key).unwrap();
-    let empty = "#!/bin/sh\n: > session/.empty; until [ -e session/.key ]; do sleep 0.02; done; sleep 0.2\n\
+    let empty = "#!/bin/sh\n: > session/.empty; until [ -e session/.key ]; do sleep 0.02; done\n\
+        while [ -e \"$(cat session/.key)\" ]; do sleep 0.02; done\n\
         p=$(fux start ./workspace/1 -- cat) && fux layout ./workspace pane 1\n";
     fs::write(keys.join(".empty"), empty).unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-b/w/l")).arg(keys.join(".empty")).ended();
@@ -3789,17 +3812,17 @@ fn what_is_typed_after_a_key_that_shows_a_workspace_with_no_pane_goes_to_its_she
 
 #[test]
 fn what_is_typed_after_a_key_whose_script_makes_the_pane_waits_for_it_though_empty_has_ended() {
-    // The key's script names a workspace with no pane and starts its pane a second later; `.empty`,
-    // started for that workspace meanwhile, ends at once: the letter typed after the key waits for
-    // every script started before it, the key's own among them, and not only for the last.
+    // The key's script names a workspace with no pane and starts its pane once `.empty`, started for
+    // that workspace meanwhile, has ended at once and been let go: the letter typed after the key waits
+    // for every script started before it, the key's own among them, and not only for the last.
     let (outer, inner) = (Session::new("wkouter"), Session::new("wkinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(keys.join("C-b/w")).unwrap();
-    // (The key's script waits for `.empty` to have ended.)
-    let key = "#!/bin/sh\necho workspace other\nuntil [ -e session/.empty ]; do sleep 0.02; done; sleep 0.2\n\
-        exec fux start \"$(readlink session)/other/1\" -- cat >/dev/null\n";
+    // (The key's script waits for the folder `.empty` names, which goes as it is let go.)
+    let key = "#!/bin/sh\necho workspace other\nuntil [ -e session/.empty ]; do sleep 0.02; done\n\
+        while [ -e \"$(cat session/.empty)\" ]; do sleep 0.02; done; exec fux start \"$(readlink session)/other/1\" -- cat >/dev/null\n";
     fs::write(keys.join("C-b/w/l"), key).unwrap();
-    fs::write(keys.join(".empty"), "#!/bin/sh\n: > session/.empty\n").unwrap();
+    fs::write(keys.join(".empty"), "#!/bin/sh\npwd -P > .e; mv .e session/.empty\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-b/w/l")).arg(keys.join(".empty")).ended();
     inner.start("one", &["sh", "-c", "echo READY; exec cat"]);
     fs::create_dir_all(inner.0.join("other")).unwrap();
@@ -3808,11 +3831,8 @@ fn what_is_typed_after_a_key_whose_script_makes_the_pane_waits_for_it_though_emp
     send(&view.join("in"), "\x02wlZ");
     let shell = inner.0.join("other/1");
     until("the workspace has its pane", || fact(&shell, "state") == "running");
-    until_or(
-        "the letter is typed to it",
-        || read(&shell.join("shown/screen")),
-        || read(&shell.join("shown/screen")).contains('Z'),
-    );
+    let seen = || format!("{}, the viewer {}", read(&shell.join("shown/screen")), read(&view.join("shown/screen")));
+    until_or("the letter is typed to it", seen, || read(&shell.join("shown/screen")).contains('Z'));
 }
 
 #[test]
@@ -3913,7 +3933,8 @@ fn a_notice_that_cannot_be_opened_is_old_when_it_can_be() {
     let (outer, inner) = (Session::new("shutout"), Session::new("shutin"));
     let keys = concat!(env!("CARGO_MANIFEST_DIR"), "/keys");
     let (p1, p2) = (inner.start("p1", &["sh", "-c", "echo SHOWN; sleep 600"]), inner.start("p2", &["sleep", "600"]));
-    lay(&inner.0, "* p1 focus=p1\n  p2 focus=p2\n");
+    // (`p2` first: a look at the panes that rang it again would do so before `p1`'s.)
+    lay(&inner.0, "  p2 focus=p2\n* p1 focus=p1\n");
     send(&p2.join("ctl"), "notify old\n");
     until("the notice is written", || read(&p2.join("notice")) == "1 old\n");
     let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(p2.join("notice")).ended().success());
@@ -4473,13 +4494,18 @@ PY
     let view = outer.started(&mut start);
     let screen = || read(&view.join("shown/screen"));
     until_or("viewer shows PANE_ONE", screen, || screen().contains("PANE_ONE"));
-    // Press C-b f p, and Enter once the finder has started and before it calls TCSAFLUSH.
+    // Press C-b f p, and Enter once the finder's pane has the keys and the key's script still runs (its
+    // folder is there), before the finder calls TCSAFLUSH.
     send(&view.join("in"), "\x02fp");
-    until("the finder has started", || started.exists());
+    let layout = || read(&inner.0.join("main/layout"));
+    until_or("the finder has started in its pane", layout, || started.exists() && layout().contains("* 1 "));
     send(&view.join("in"), "\r");
+    std::thread::sleep(Duration::from_millis(100));
+    let own = fs::read_dir(view_fifo(&inner.0).parent().unwrap()).unwrap().flatten();
+    assert!(own.into_iter().any(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok()), "no script waits");
     fs::write(&flush, "").unwrap();
     // Picker pane must receive that first Enter, select `one`, and close cleanly!
-    until_or("picker closed on first Enter", screen, || read(&picked) == "ok\n" && screen().contains("PANE_ONE"));
+    until_or("picker closed on first Enter", layout, || read(&picked) == "ok\n" && !layout().contains("* 1 "));
     // (The list's pane was started from where the viewer was started, not from the folder of the key's
     // script, which was gone before the finder had drawn.)
     let here = std::env::current_dir().unwrap().canonicalize().unwrap();
