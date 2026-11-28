@@ -510,9 +510,11 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
     let out = Arc::clone(&drawn);
     let shown = pane.clone();
     let size = fuxix::Winsize { cols: 80, rows: 24, xpixel: 800, ypixel: 480 };
+    let run = fux::run_of(&shown).ok_or("pane has no run")?;
     let viewer = std::thread::spawn(move || {
         fux::view_pane_on(
             shown,
+            run,
             size,
             5,
             File::from(OwnedFd::from(in_r)),
@@ -532,23 +534,28 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
     ctl_w.write_all(b"size 44 14 440 280\n").map_err(|e| e.to_string())?;
     until("the pane resized from ctl", || read(&pane.join("size")).trim() == "44 14")?;
 
-    // Type text ending in a lone ESC and close `input`: the viewer delivers all of it, then leaves.
-    in_w.write_all(b"hi\x1b").map_err(|e| e.to_string())?;
+    // Type text ending in half an escape sequence and close `input`: the viewer delivers all of
+    // it as it came, then leaves.
+    in_w.write_all(b"hi\x1b[1").map_err(|e| e.to_string())?;
     drop(in_w);
     viewer.join().map_err(|_| "viewer panicked".to_string())??;
-    until("the trailing ESC reached the pane", || read(&pane.join("shown/screen")).contains("hi^["))?;
+    until("the trailing bytes reached the pane", || read(&pane.join("shown/screen")).contains("hi^[[1"))?;
 
     // Buffered `unsent` bytes for a deaf pane are never flushed into a replacement run under the same name,
     // and the one-pane viewer leaves when its pane's folder is replaced.
     let deaf = start(me, root, "swap", "stty raw -echo; printf DEAF; exec sleep 600")?;
-    let (in_r, mut in_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (in_r, in_w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let mut in_w = File::from(OwnedFd::from(in_w));
+    fuxix::nonblocking(&in_w).map_err(|e| e.to_string())?;
     let (ctl_r, _ctl_w) = std::io::pipe().map_err(|e| e.to_string())?;
     let out = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink = Arc::clone(&out);
     let shown = deaf.clone();
+    let run = fux::run_of(&shown).ok_or("pane has no run")?;
     let viewer = std::thread::spawn(move || {
         fux::view_pane_on(
             shown,
+            run,
             size,
             0,
             File::from(OwnedFd::from(in_r)),
@@ -557,8 +564,12 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
         )
     });
     until("deaf pane drawn", || String::from_utf8_lossy(&out.lock().unwrap()).contains("DEAF"))?;
-    let _ = in_w.write(&vec![b'Z'; 128 << 10]);
-    std::thread::sleep(Duration::from_millis(50));
+    // (Typed until nothing more is taken for a while: then the viewer holds bytes the pane has not.)
+    let mut refused = 0;
+    while refused < 10 {
+        refused = if in_w.write(&[b'Z'; 4096]).is_ok() { 0 } else { refused + 1 };
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let aside = root.join("work/.old-swap");
     std::fs::rename(&deaf, &aside).map_err(|e| e.to_string())?;
     let fresh = start(me, root, "swap", "stty raw -echo; printf FRESH; exec cat")?;

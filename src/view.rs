@@ -289,12 +289,15 @@ pub fn view_pane(pane: PathBuf, keyboard: u8) -> Result<(), String> {
     show(session, workspace, PathBuf::new(), Some((only, keyboard)))
 }
 
-/// The same viewer of one pane, over descriptors of its caller's instead of a terminal: `input`
-/// carries what was typed (closing it ends the viewer once what was read has gone to the pane),
-/// `ctl` takes `quit` and `size COLS ROWS [XPIXEL YPIXEL]`, and what is drawn is written to
-/// `output`, one frame at a time as `output` takes it. No `.view.PID` folder is made.
+/// The same viewer of one pane, over descriptors of its caller's instead of a terminal: of the run
+/// `run` (another run under the name is refused), `input` carries what was typed (closing it ends
+/// the viewer once what was read has gone to the pane), `ctl` takes `quit` and `size COLS ROWS
+/// [XPIXEL YPIXEL]` (closing it ends the viewer), and what is drawn is written to `output`, one
+/// frame at a time as `output` takes it. No `.view.PID` folder is made.
+#[allow(clippy::too_many_arguments)]
 pub fn view_pane_on(
     pane: PathBuf,
+    run: u128,
     size: Winsize,
     keyboard: u8,
     input: File,
@@ -302,6 +305,9 @@ pub fn view_pane_on(
     output: Box<dyn Write + Send>,
 ) -> Result<(), String> {
     let (session, workspace, only) = pane_folder(&pane, "view_pane_on")?;
+    if crate::run_of(&pane) != Some(run) {
+        return Err(format!("{}: another run has the pane's name", pane.display()));
+    }
     sys::nonblocking(&input).and_then(|()| sys::nonblocking(&ctl)).map_err(|e| e.to_string())?;
     show_with(session, workspace, PathBuf::new(), Some((only, keyboard)), input, ctl, output, None, size, false, None)
 }
@@ -472,20 +478,24 @@ impl View {
                 self.message = "a key script is still running: keys no longer wait for it".into();
                 *since = None;
             }
-            let n = (&*ctl).read(&mut buffer).unwrap_or(0);
+            let n = match (&*ctl).read(&mut buffer) {
+                // (A carrier's `ctl` that is closed is its `quit`.)
+                Ok(0) if self.told_size.is_some() => return Ok(()),
+                read => read.unwrap_or(0),
+            };
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
                 match line.as_deref().map(str::trim) {
                     Some("quit") => return Ok(()),
                     Some(line) if self.told_size.is_some() => {
-                        if let Some(rest) = line.strip_prefix("size ") {
-                            let ns: Vec<u16> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
-                            if let &[cols, rows, ref rest @ ..] = ns.as_slice() {
-                                let (xpixel, ypixel) = match rest {
-                                    &[x, y] => (x, y),
-                                    _ => (0, 0),
-                                };
-                                self.told_size = Some(Winsize { cols, rows, xpixel, ypixel });
-                            }
+                        let ns = line.strip_prefix("size ").map(|rest| rest.split_whitespace().map(str::parse::<u16>));
+                        let ns = ns.and_then(|ns| ns.collect::<Result<Vec<_>, _>>().ok()).unwrap_or_default();
+                        let size = match *ns.as_slice() {
+                            [cols, rows] => Some((cols, rows, 0, 0)),
+                            [cols, rows, xpixel, ypixel] => Some((cols, rows, xpixel, ypixel)),
+                            _ => None,
+                        };
+                        if let Some((cols @ 1.., rows @ 1.., xpixel, ypixel)) = size {
+                            self.told_size = Some(Winsize { cols, rows, xpixel, ypixel });
                         }
                     }
                     // (One pane's viewer takes `quit` and no other: nothing changes what it shows.)
@@ -500,6 +510,12 @@ impl View {
             }
             if !self.waiting() && self.unsent.is_empty() && !self.carry.is_empty() && self.looked.is_some() && eof {
                 self.keys(true);
+                // (What is left is half a key that will never be whole: it goes as it came.)
+                let tail = std::mem::take(&mut self.carry);
+                match self.only.as_ref().map(|(name, _)| self.session.join(&self.workspace).join(name)) {
+                    Some(pane) if !tail.is_empty() => self.put(&pane, &tail),
+                    _ => {}
+                }
             }
             if eof && self.unsent.is_empty() && self.carry.is_empty() {
                 return Ok(());
@@ -524,8 +540,8 @@ impl View {
             // viewer, while that pane has not taken what was typed: its FIFO is waited for with the rest.
             let taking = (!self.unsent.is_empty()).then(|| sys::open_fifo(self.pane_in())).and_then(Result::ok);
             let reads = !eof && self.carry.len() < TYPED_MAX && self.unsent.is_empty();
-            let typing = if reads { sys::POLLIN } else { 0 };
-            let wanted = [(Some(self.tty.as_fd()), typing), (Some(ctl.as_fd()), sys::POLLIN)];
+            // (A terminal not read is not waited on: one that has ended would wake every wait.)
+            let wanted = [(reads.then_some(self.tty.as_fd()), sys::POLLIN), (Some(ctl.as_fd()), sys::POLLIN)];
             let more = [(Some(wrote.as_fd()), sys::POLLIN), (taking.as_ref().map(|fifo| fifo.as_fd()), sys::POLLOUT)];
             let [typed, _, written, _] = sys::wait([wanted[0], wanted[1], more[0], more[1]], timeout)?;
             if typed != 0 {
@@ -1055,7 +1071,7 @@ impl View {
         }
     }
 
-    ///Types bytes of the viewer's own into a pane, a key's release or a focus report: without
+    /// Types bytes of the viewer's own into a pane, a key's release or a focus report: without
     /// waiting; or, by one pane's viewer, after all that was typed before them.
     fn put(&mut self, pane: &Path, bytes: &[u8]) {
         if self.only.is_some() {
@@ -1705,25 +1721,11 @@ impl Pane {
         let (of, asked) = (self.of, self.asked);
         let new = Pane { seen: Some(seen), looked: self.looked, folder, of, asked, ..Pane::default() };
         let last = std::mem::replace(self, new);
-        let fact = |name: &str, most: u64| {
-            String::from_utf8_lossy(&crate::read(sys::open_regular(directory.join(name)), most).0).into_owned()
-        };
-        let shown = match fs::read_link(directory.join("shown"))
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-            .as_deref()
-        {
-            Some("alt") => Some("alt"),
-            Some("main") => Some("main"),
-            _ if fs::symlink_metadata(directory.join("shown")).is_ok_and(|d| d.is_dir()) => Some("shown"),
-            _ => None,
-        };
-        let shown_fact =
-            |name: &str, most: u64| shown.map_or_else(String::new, |dir| fact(&format!("{dir}/{name}"), most));
+        let fact = |name: &str, most: u64| text(&directory.join(name), most);
         let numbers = |text: &str| {
             text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()
         };
-        let styled = shown_fact("screen.styled", STYLED_MAX);
+        let styled = fact("shown/screen.styled", STYLED_MAX);
         self.size = match numbers(&fact("size", 64)).as_slice() {
             [cols @ 1..=SIZE_MAX, rows @ 1..=SIZE_MAX] => (*cols, *rows),
             _ => (0, 0),
@@ -1745,7 +1747,7 @@ impl Pane {
         // A picture is kept only if it lies on a screen of the largest size there is. A first row
         // below 0 says how many of its rows are above the screen, each as high as the line's last
         // number says (the cells it was laid out in, not this terminal's: a line that does not say is none).
-        for line in shown_fact("pictures", 4096).lines() {
+        for line in fact("shown/pictures", 4096).lines() {
             let mut words = line.split_whitespace();
             let Some(name) = words.next().filter(|name| is_name(name)) else { continue };
             let mut cell = || words.next()?.parse::<i16>().ok().filter(|n| usize::from(n.unsigned_abs()) <= SIZE_MAX);
@@ -1759,7 +1761,7 @@ impl Pane {
         // `lines` says which line each row is of (the first row's, then the rows that go on); a
         // row starts as many cells into its line as the rows of that line above it hold. An
         // address is plain printable text.
-        let lines = shown_fact("lines", 4096);
+        let lines = fact("shown/lines", 4096);
         let mut lines = lines.lines().map(&numbers);
         let (top, rows) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
         let (mut line, mut base, mut starts) = (top.first().copied().unwrap_or(0), 0, Vec::new());
@@ -1770,7 +1772,7 @@ impl Pane {
         }
         // (Whole records only: a list cut by the bound ends before its last line's end. A thousand
         // addresses, as a holder keeps, and no more cells than the screen has.)
-        let list = shown_fact("links", LINKS_LIST_MAX as u64);
+        let list = fact("shown/links", LINKS_LIST_MAX as u64);
         let whole = list.rfind('\n').and_then(|end| list.get(..end)).unwrap_or_default();
         let (mut known, mut cells): (HashMap<&str, u16>, usize) = (HashMap::new(), self.screen.rows * cols);
         for run in whole.lines() {

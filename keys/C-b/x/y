@@ -7,9 +7,10 @@
 [ -L pane ] || exit 0
 gone=$(mktemp -d "$(readlink session)/.closed.XXXXXX") || exit
 mv "$(readlink pane)" "$gone/pane" || { rmdir "$gone"; exit 1; }
+rm -f "$gone/pane/in"
+wake=
 if [ -p "$gone/pane/ctl" ]; then
-  { rm -f "$gone/pane/in" "$gone/pane/ctl"; printf '\n'; } 1<>"$gone/pane/ctl" 2>/dev/null
-else
-  rm -f "$gone/pane/in" "$gone/pane/ctl"
+  (exec 3>"$gone/pane/ctl" && rm -f "$gone/pane/ctl" && printf '\n' >&3) 2>/dev/null &
+  wake=$!
 fi
-(fux wait "$gone/pane" >/dev/null; rm -rf "$gone") >/dev/null 2>&1 &
+(fux wait "$gone/pane" >/dev/null; [ -z "$wake" ] || kill "$wake" 2>/dev/null; rm -f "$gone/pane/ctl"; rm -rf "$gone") >/dev/null 2>&1 &

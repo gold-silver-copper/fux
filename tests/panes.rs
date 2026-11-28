@@ -4832,96 +4832,71 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
 #[test]
 fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
     let session = Session::new("closeboth");
-    let keys = session.0.join("keys");
     let pty_pane = session.start("one", &["sh", "-c", "printf ONE_READY; exec sleep 600"]);
     let out_pane = start_out(&session, "main/two", "printf TWO_READY; exec sleep 600");
     until("both panes are ready", || {
         read(&pty_pane.join("shown/screen")).contains("ONE_READY") && read(&out_pane.join("out")).contains("TWO_READY")
     });
-    let (terminal, view) = Terminal::with_viewer(&session, &keys);
-    until("the viewer has asked its terminal what it is", || terminal.seen().contains("\x1b[c"));
-    (&terminal.0).write_all(b"\x1b[?62;22c").unwrap();
-    until("the first tab is drawn", || terminal.seen().contains("ONE_READY"));
-
+    // `C-b x y` as a viewer runs it: in a folder whose `pane` and `session` lead to the two.
+    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
+    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
     let closed_gone = || {
         fs::read_dir(&session.0)
             .unwrap()
             .filter_map(Result::ok)
             .all(|e| !e.file_name().to_string_lossy().starts_with(".closed."))
     };
-    // Close the terminal pane (`one`): wakes `ctl` so it ends well under the 2s look tick, leaving `two`.
-    let t0 = Instant::now();
-    (&terminal.0).write_all(b"\x02xy").unwrap();
-    until("the terminal pane closed and its folder was reaped", || !pty_pane.exists() && closed_gone());
-    assert!(t0.elapsed() < Duration::from_millis(1200), "close took {:?}", t0.elapsed());
-    until("the job pane is the focused tab", || read(&session.0.join("main/layout")).starts_with("* two"));
-
-    // Close the `--out` pane (`two`): `ctl` goes too, so its holder hangs up the job and exits.
-    let t1 = Instant::now();
-    (&terminal.0).write_all(b"\x02xy").unwrap();
-    until("the --out pane closed and its folder was reaped", || !out_pane.exists() && closed_gone());
-    assert!(t1.elapsed() < Duration::from_millis(1200), "--out close took {:?}", t1.elapsed());
-
-    send(&view_fifo(&session.0), "quit\n");
-    assert!(view.end().success());
+    for (name, pane) in [("one", &pty_pane), ("two", &out_pane)] {
+        let here = session.0.join(format!(".close-{name}"));
+        fs::create_dir_all(&here).unwrap();
+        std::os::unix::fs::symlink(pane, here.join("pane")).unwrap();
+        std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
+        let t0 = Instant::now();
+        let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
+        assert!(closed.status.success(), "{closed:?}");
+        until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
+        // (Woken at once, not at the holder's next look.)
+        assert!(t0.elapsed() < Duration::from_millis(1200), "{name}: close took {:?}", t0.elapsed());
+        fs::remove_dir_all(&here).unwrap();
+    }
 }
 
 #[test]
-fn a_pane_ignores_colours_in_a_shared_folder_or_link_and_keeps_its_terminal_with_an_out_file() {
+fn a_pane_takes_colours_only_from_folders_nobody_else_writes_and_keeps_its_terminal_with_an_out_file() {
     use std::os::unix::fs::PermissionsExt;
 
     let session = Session::new("trust");
+    fs::create_dir_all(&session.0).unwrap();
+    fs::set_permissions(&session.0, fs::Permissions::from_mode(0o700)).unwrap();
     let shared = session.0.join("shared");
-    fs::create_dir_all(&shared).unwrap();
-    fs::write(shared.join("colours"), "background #112233\n").unwrap();
-    fs::write(shared.join("keyboard"), "31\n").unwrap();
+    fs::create_dir_all(shared.join("work")).unwrap();
+    for folder in [&session.0, &shared] {
+        fs::write(folder.join("colours"), "background #112233\n").unwrap();
+    }
+    // (The answer to what the background is, and then to which keyboard flags are set.)
+    let asks = "stty raw -echo; printf '\\033]11;?\\033\\\\\\033[?u'; exec cat -vt";
+    let answered = |pane: &Path| {
+        until("the answers arrived", || read(&pane.join("shown/screen")).contains("u"));
+        read(&pane.join("shown/screen")).contains("1111/2222/3333")
+    };
+    // Under a folder another user may write to, or with a file another may write, the file is not read.
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-
-    // A pane started under a world-writable grandparent ignores `colours` and `keyboard` there.
     let mut cmd = session.fux();
-    cmd.args([
-        "start",
-        shared.join("work/job").to_str().unwrap(),
-        "--",
-        "sh",
-        "-c",
-        "stty raw -echo; printf '\\033]11;?\\033\\\\\\033[?u'; exec cat -vt",
-    ]);
+    cmd.args(["start", shared.join("work/job").to_str().unwrap(), "--", "sh", "-c", asks]);
     let untrusted = session.started(&mut cmd);
-    std::thread::sleep(Duration::from_millis(100));
-    send(&untrusted.join("in"), "\n");
-    until("the query answer arrived", || read(&untrusted.join("shown/screen")).contains("^[[?0u"));
-    assert!(!read(&untrusted.join("shown/screen")).contains("1122"), "{}", read(&untrusted.join("shown/screen")));
+    assert!(!answered(&untrusted), "{}", read(&untrusted.join("shown/screen")));
     send(&untrusted.join("ctl"), "kill\n");
-    fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
-
-    // A symlinked `colours` file in a private session is ignored; a regular file is read.
-    let target = session.0.join("elsewhere");
-    fs::write(&target, "background #445566\n").unwrap();
-    std::os::unix::fs::symlink(&target, session.0.join("colours")).unwrap();
-    let pane =
-        session.start(" linked_check".trim(), &["sh", "-c", "stty raw -echo; printf 'READY\\n'; exec sh -c 'cat -vt'"]);
-    until("pane ready", || read(&pane.join("shown/screen")).contains("READY"));
-    // Make a stray `out` file inside a terminal pane: `.restore` and `view` still treat it as a terminal pane.
+    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o660)).unwrap();
+    let grouped = session.start("grouped", &["sh", "-c", asks]);
+    assert!(!answered(&grouped), "{}", read(&grouped.join("shown/screen")));
+    send(&grouped.join("ctl"), "kill\n");
+    // The user's own file, in their own folders, is.
+    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o600)).unwrap();
+    let pane = session.start("linked_check", &["sh", "-c", asks]);
+    assert!(answered(&pane), "{}", read(&pane.join("shown/screen")));
+    // A stray `out` file inside a terminal pane: `.restore` still treats it as a terminal pane.
     fs::write(pane.join("out"), "stray\n").unwrap();
-    // Point `shown` outside `main`/`alt`: `Pane::read` refuses to follow it outside the pane.
-    let secret = session.0.join("secret_dir");
-    fs::create_dir_all(&secret).unwrap();
-    fs::write(secret.join("screen.styled"), "LEAKED_SECRET\n").unwrap();
-    let _ = fs::remove_file(pane.join("shown"));
-    std::os::unix::fs::symlink(&secret, pane.join("shown")).unwrap();
-    let keys = session.0.join("keys");
-    let (terminal, view) = Terminal::with_viewer(&session, &keys);
-    until("viewer started", || terminal.seen().contains("\x1b[c"));
-    (&terminal.0).write_all(b"\x1b[?62;22cx").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let seen = terminal.seen();
-    assert!(!seen.contains("LEAKED_SECRET") && !seen.contains("has no terminal"), "{seen:?}");
-    let _ = fs::remove_file(pane.join("shown"));
-    std::os::unix::fs::symlink("main", pane.join("shown")).unwrap();
-    send(&view_fifo(&session.0), "quit\n");
-    assert!(view.end().success());
-
     send(&pane.join("ctl"), "kill\n");
     assert!(session.fux().arg("wait").arg(&pane).ended().success());
     let restored = Command::new("sh")

@@ -515,7 +515,7 @@ changes nothing and leaves a line in `log`.
 
 A program that carries fux and shows a pane on a terminal that is somewhere else (koh, at the far end of a
 link) has a viewer for that, `fux::view_pane(pane, keyboard)` on a terminal or
-`fux::view_pane_on(pane, size, keyboard, input, ctl, output)` in-process over pipes and a writer (making no
+`fux::view_pane_on(pane, run, size, keyboard, input, ctl, output)` in-process over pipes and a writer (making no
 `.view.PID` folder): of one pane by its folder, which fills the
 terminal, with no `layout` read or written. It is not `fux view` with fewer panes:
 
