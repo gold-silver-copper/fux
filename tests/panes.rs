@@ -1998,7 +1998,9 @@ fn a_pane_says_where_its_program_is_and_what_it_wants_noticed_and_the_viewer_pas
     until("the viewer passed it on", || read(&view.join("notice")).ends_with(" p2: the build is done\n"));
     send(&view.join("in"), "\x02");
     until("the tab is marked", || read(&view.join("shown/screen")).contains(" p2! "));
-    assert_eq!(read(&view.join("notice")), "1 p2: the build is done\n", "passed on again in a later scan");
+    send(&p1.join("ctl"), "notify next\n");
+    until("a later scan ran", || read(&view.join("notice")).ends_with(" p1: next\n"));
+    assert_eq!(read(&view.join("notice")), "2 p1: next\n", "passed on again in a later scan");
     // The terminal's window loses and gains the keys with the menu open: the menu stays, and
     // the pane that asked is told.
     send(&view.join("in"), "\x1b[O\x1b[I");
@@ -2047,7 +2049,7 @@ fn a_pane_says_where_its_program_is_and_what_it_wants_noticed_and_the_viewer_pas
     // often it says that it draws.
     // (Its half is read once the holder answers what follows it, `5n`; a round is due 25 ms on.)
     let draws = "w() { until [ -e \"$PANE/$1\" ]; do sleep 0.05; done; }; stty raw -echo; w go; printf '\\033[?2026hhalf\\033[5n'; \
-        dd bs=1 count=4 >/dev/null 2>&1; : > \"$PANE/asked\"; w whole; printf ' whole\\033[?2026l'; \
+        dd bs=1 count=4 >/dev/null 2>&1 && : > \"$PANE/asked\"; w whole; printf ' whole\\033[?2026l'; \
         w stuck; printf '\\033[?2026h stuck'; while sleep 0.1; do printf '\\033[?2026h'; done";
     let draws = inner.start("draws", &["sh", "-c", draws]);
     fs::write(draws.join("go"), "").unwrap();
@@ -3711,26 +3713,28 @@ fn a_paste_larger_than_a_pane_takes_at_once_is_cut_and_said_and_holds_no_key() {
     until("the corner says what was not typed", || read(&view.join("shown/screen")).contains("typed"));
     send(&view.join("in"), "\x14");
     until("the key's script ran", || inner.0.join("ran").exists());
-    // What the program reads, up to a line typed after it (dropped too until there is room), is the start
-    // of what was pasted (8 KiB fit any FIFO), not all of it, and in order: writes of 4 KiB at most are
-    // dropped whole, so a line with no neighbour one apart is where a gap was.
+    // What the program reads, up to the first whole `\nEND\n` typed after it, is the start of what was
+    // pasted (512 B fit the first write on any FIFO), not all of it, and in order: writes that do not
+    // fit the FIFO are dropped whole, so a line with no neighbour one apart is where a gap was.
     fs::write(pane.join("go"), "").unwrap();
     let got = || fs::read(pane.join("got")).unwrap_or_default();
     until("the program has read what was typed", || {
         send(&view.join("in"), "\nEND\n");
-        got().ends_with(b"END\n")
+        got().ends_with(b"\nEND\n")
     });
     let got = got();
     let body = &got[..got.windows(5).position(|end| end == b"\nEND\n").unwrap_or(0)];
-    let n: Vec<u32> = body.split(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()?.parse().ok()).collect();
+    let parse = |l: &[u8]| (l.len() == 7).then(|| std::str::from_utf8(l).ok()?.parse().ok()).flatten();
+    let n: Vec<u32> = body.split(|&b| b == b'\n').filter_map(parse).collect();
     let whole = (0..n.len()).filter(|&i| n[i.max(1) - 1] + 1 == n[i] || n.get(i + 1) == Some(&(n[i] + 1)));
-    let (whole, head): (Vec<u32>, _) = (whole.map(|i| n[i]).collect(), &body[..(8 << 10).min(body.len())]);
+    let (whole, head): (Vec<u32>, _) = (whole.map(|i| n[i]).collect(), &body[..512.min(body.len())]);
+    assert!(body.len() < pasted.len() && head.len() == 512 && pasted.as_bytes().starts_with(head), "{}", body.len());
     assert!(
-        body.len() < pasted.len() && head.len() == 8 << 10 && pasted.as_bytes().starts_with(head),
-        "{}",
-        body.len()
+        whole.is_sorted_by(|a, b| a < b) && whole.iter().all(|&x| x < 1 << 17) && 2 * whole.len() > n.len(),
+        "{} lines, {} whole",
+        n.len(),
+        whole.len()
     );
-    assert!(whole.is_sorted_by(|a, b| a < b) && whole.last() < Some(&(1 << 17)) && 2 * whole.len() > n.len());
 }
 
 #[test]
@@ -3933,8 +3937,8 @@ fn a_notice_that_cannot_be_opened_is_old_when_it_can_be() {
     let (outer, inner) = (Session::new("shutout"), Session::new("shutin"));
     let keys = concat!(env!("CARGO_MANIFEST_DIR"), "/keys");
     let (p1, p2) = (inner.start("p1", &["sh", "-c", "echo SHOWN; sleep 600"]), inner.start("p2", &["sleep", "600"]));
-    // (`p2` first: a look at the panes that rang it again would do so before `p1`'s.)
-    lay(&inner.0, "  p2 focus=p2\n* p1 focus=p1\n");
+    // (`p1` first: a look at the panes that rang `p2` again in the same round would overwrite `p1`'s.)
+    lay(&inner.0, "* p1 focus=p1\n  p2 focus=p2\n");
     send(&p2.join("ctl"), "notify old\n");
     until("the notice is written", || read(&p2.join("notice")) == "1 old\n");
     let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(p2.join("notice")).ended().success());
