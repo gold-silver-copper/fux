@@ -151,7 +151,14 @@ def fux(case, binary):
     env = dict(os.environ, XDG_RUNTIME_DIR=str(played.dir), COLUMNS=str(case[0]), LINES=str(case[1]))
     try:
         pane = pathlib.Path(run([binary, "start", "r/p", "--", *played.command], env=env, text=True).strip())
-        cursor = played.run(lambda c, r: (pane / "ctl").write_text(f"resize {c} {r}\n"))
+        def resize(cols, rows):
+            try:
+                with os.fdopen(os.open(pane / "ctl", os.O_WRONLY | os.O_NONBLOCK), "w") as ctl:
+                    ctl.write(f"resize {cols} {rows}\n")
+            except OSError as error:
+                raise Unplayed(f"the pane's ctl: {error}") from error
+
+        cursor = played.run(resize)
         # The screen file follows the emulator by a moment. Once the player has left, the pane's
         # keeper has taken in all it wrote and published the last screen: `wait` says when.
         played.leave()
