@@ -3,14 +3,23 @@
 # the main screen), and prints the number to add to a line number of `marks` to have that line's
 # number in FILE (sed's kind, from 1). While the alternate screen is shown, that screen alone is
 # the pane's text. Blank rows at the end are left out and wrapped rows are joined as `lines` says.
-# The files are of one round of the holder's writing (`generation` the same even number before and after),
-# or read again, ten times: a pane that never stops printing, or whose holder was killed as it wrote, is taken as it is.
-# MARKS names a file for the pane's `marks` of that same round: the text
-# is then the main screen's and its history whichever screen is shown, as the marks number its lines.
+# MARKS names a file for the pane's `marks` of that same read: the text is then the main screen's
+# and its history whichever screen is shown, as the marks number its lines.
+# Exits 0 when the read is whole: the same `run` and the same even `generation` before and after.
+# Otherwise it reads again while the holder holds the pane's lock, 10 ms apart and 50 times at
+# most; a free lock, or the tries run out, and the read is torn: FILE is written all the same, and
+# it exits 2. It exits 1 when PANE is no pane or FILE cannot be written. Needs perl (for `held`).
 p=$1; shift
-umask 077; n=0
+umask 077
+held=$(dirname "$0")/held
+# A `run` is 32 lowercase hex digits and a line end, in a file: anything else is no pane's.
+run() { [ -f "$p/run" ] && [ "$(wc -c < "$p/run")" -eq 33 ] && r=$(cat "$p/run") &&
+  case $r in *[!0-9a-f]*) false ;; ????????????????????????????????) printf '%s' "$r" ;; *) false ;; esac; } 2>/dev/null
+r1=$(run) || { echo "text: $p: not a pane" >&2; exit 1; }
 generation() { cat "$p/generation" 2>/dev/null; }
-while g=$(generation); :; do
+n=0
+while :; do
+g1=$(generation)
 m=$p/main; [ -n "$2" ] || [ "$(readlink "$p/shown" 2>/dev/null)" != alt ] || m=$p/alt
 { read -r top; read -r wraps; } 2>/dev/null < "$m/lines"; [ -z "$2" ] || cat "$p/marks" > "$2"
 screen=$(awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joined[w[i] + 1] = 1 }
@@ -20,9 +29,15 @@ screen=$(awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joine
 # `lines` lists row 0, and is a line of its own if not.
 open=; [ "$m" != "$p/main" ] || open=$(tail -c 1 "$p/history" 2>/dev/null)
 case " $wraps " in *" 0 "*) open= ;; esac
-{ [ "$m" != "$p/main" ] || cat "$p/history.1" "$p/history" 2>/dev/null; [ -z "$open" ] || echo; } > "$1"
-n=$((n + 1)); [ "$g" != "$(generation)" ] || [ $((${g:-0} % 2)) = 1 ] && [ $n -lt 10 ] || break; sleep 0.02
+{ [ "$m" != "$p/main" ] || cat "$p/history.1" "$p/history" 2>/dev/null; [ -z "$open" ] || echo; } > "$1" || exit 1
+g2=$(generation)
+case $g1 in *[!0-9]* | "") even= ;; *[02468]) even=1 ;; *) even= ;; esac
+if [ "$g1" = "$g2" ] && [ -n "$even" ]; then torn=0; break; fi
+# (A probe that fails cannot tell, and is never taken for a free lock.)
+"$held" "$p"; [ $? != 1 ] && [ $n -lt 50 ] || { torn=2; break; }
+n=$((n + 1)); sleep 0.01
 done
 before=$(($(wc -l < "$1")))
-printf '%s\n' "$screen" >> "$1" || exit
+printf '%s\n' "$screen" >> "$1" || exit 1
 echo "$((before - ${top:-0} + 1))"
+exit $torn
