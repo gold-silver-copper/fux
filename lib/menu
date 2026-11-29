@@ -80,19 +80,20 @@ f=${1%/} keys=$(readlink keys 2>/dev/null)
 # (The title is the keys that led here: `C-b.d/x` is `C-b x`.)
 title() { printf '%s\n' "${f#"$keys"/}" | sed 's|\.d/| |; s|\.d$||; s|/| |g'; }
 s=$(readlink session) || { echo "menu: run it from a key's script" >&2; exit 1; }
-ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
-pick= rest=
+ui= pick= rest=
 trap 'rm -rf "$ui" $pick $rest' EXIT
 trap 'exit 1' HUP INT TERM
 while :; do
-  # (Each pane is given a file of its own for its answer. What was typed after the key that opened
-  # a submenu is typed into the submenu's pane.)
+  # (Each pane is given a workspace and a file of its own for its answer, both gone before an entry
+  # runs: an entry that ends the viewer leaves nothing of the menu. What was typed after the key
+  # that opened a submenu is typed into the submenu's pane.)
+  ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
   pick=$(mktemp "$s/.pick.XXXXXX") || exit 1
   p=$(fux start "$ui/" -- sh "$0" --draw "$f" "$(title)" "$pick") || exit 1
   [ -z "$rest" ] || { tail -n +2 "$rest" > "$p/in"; rm -f "$rest"; rest=; }
   echo "show $p"
   fux wait "$p" > /dev/null
-  rm -rf "$p"
+  rm -rf "$ui"; ui=
   k=$(head -n 1 "$pick") rest=$pick pick=
   [ -n "$k" ] || exit 0
   if [ -d "$f/$k" ]; then f=$f/$k; continue; fi
