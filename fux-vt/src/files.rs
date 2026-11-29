@@ -132,7 +132,7 @@ fn text(grid: &[Vec<Cell>]) -> String {
 fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_styled(row, goes_on, true, own, &mut Joiner::default(), &mut out);
+        row_styled(row, goes_on, own, &mut out);
         out.push('\n');
     }
     out
@@ -140,11 +140,10 @@ fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
 
 /// A row with its looks, from the default style to the default style, and no line's end.
 /// `own` are the colours the program set: a cell that has such a palette number or default
-/// is told in that colour. `joiner` is what came before the row in its line, and then what
-/// the row leaves.
-/// `screen`: the cell a wide character left empty at the row's end is told too, if it has a
-/// look (it is no text: U+200B before it says so, and a history has none of it).
-pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, joiner: &mut Joiner, out: &mut String) {
+/// is told in that colour. The cell a wide character left empty at the row's end is told
+/// too, if it has a look (it is no text: U+200B before it says so).
+fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
+    let mut joiner = Joiner::default();
     let plain = Style::default();
     let own = |color: Color, default: Option<u16>| {
         let slot = match color {
@@ -169,7 +168,7 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
         true => row.len() - usize::from(gap.is_some()),
         false => row.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
-    let gap = gap.filter(|cell| screen && look(cell) != blank);
+    let gap = gap.filter(|cell| look(cell) != blank);
     let mut style = plain;
     for cell in row.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
         if look(cell).style != style {
@@ -183,7 +182,7 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
         // takes no room and is no part of either.
         if joiner.joins(cell.ch) {
             out.push('\u{200b}');
-            *joiner = Joiner::default();
+            joiner = Joiner::default();
             joiner.joins(cell.ch);
         }
         cell.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));

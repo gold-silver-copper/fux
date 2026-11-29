@@ -33,8 +33,7 @@ const READ_BUDGET: usize = 512 << 10;
 /// The most typed bytes and answers waiting for the program; past it `in` is
 /// not read, so its writers wait.
 const INPUT_MAX: usize = 64 << 10;
-/// `history` becomes `history.1` when it is longer than this, or `history.styled` is (and that
-/// `history.styled.1` with it: the two have the same lines).
+/// `history` becomes `history.1` when it is longer than this.
 const HISTORY_MAX: u64 = 4 << 20;
 const CTL_LINE_MAX: usize = 1280;
 const LOG_MAX: usize = 64 << 10;
@@ -421,8 +420,8 @@ impl Holder {
             None => {}
         }
         out.refused.drain(..).for_each(|refused| self.log(refused));
-        if !out.history.is_empty() || !out.styled.is_empty() || out.unhistory.max(out.unstyled) > 0 {
-            self.history([("history", &out.history, out.unhistory), ("history.styled", &out.styled, out.unstyled)]);
+        if !out.history.is_empty() || out.unhistory > 0 {
+            self.history(&out.history, out.unhistory);
         }
         out
     }
@@ -465,41 +464,32 @@ impl Holder {
         Ok(())
     }
 
-    /// Appends the lines that scrolled off to `history`, and the same lines with their looks to
-    /// `history.styled`. What cannot be written to a file is lost to that file, and the log says
-    /// so: it is not kept to try again, and what a resize sent there is no longer taken back.
-    /// Before them, the bytes a resize took back from each file's end go from it (the third of each).
-    fn history(&mut self, files: [(&str, &str, usize); 2]) {
-        for (name, _, back) in &files {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(*back as u64));
-            let cut = if *back > 0 { OpenOptions::new().write(true).open(name).and_then(cut) } else { Ok(()) };
-            let kept = cut.err().map(|e| format!("{name} keeps bytes that are on the screen again: {e}"));
-            kept.into_iter().for_each(|kept| self.log(&kept));
-        }
-        // Once either file is past its size both are put aside, where the last of these lines ends: no line is in
-        // two files, and the two have the same lines. Neither while their last rows are a resize's to take back, which
-        // it takes from these files. One that cannot be put aside begins anew, its lines lost: still past its size, it
-        // would have the other put aside every round.
-        let size = files.iter().filter_map(|(name, ..)| fs::metadata(name).ok()).map(|m| m.len()).max().unwrap_or(0);
-        let aside = size > HISTORY_MAX && !self.term.lent();
-        // A line that never ends is ended when a file is twice its size: after these rows the text has a line's end
-        // the program did not print, in both files, and goes on as the next line (the marks count from there).
-        let endless = aside && size > 2 * HISTORY_MAX && !files.iter().any(|(_, text, _)| text.contains('\n'));
-        let ended = endless && self.term.end_line();
-        ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
-        for (name, text, _) in &files {
-            let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
-            let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
-            let append =
-                |text: &str| OpenOptions::new().append(true).create(true).open(name)?.write_all(text.as_bytes());
-            let turn = || {
-                let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename(name, format!("{name}.1")));
-                aside.or_else(|e| File::create(name).and(Err(e))).and(append(new))
-            };
-            if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
-                self.log(&format!("{name} was lost (some or all of {} bytes): {e}", text.len()));
-                self.term.keep_lent();
+    /// First takes back the bytes a resize brought onto the screen again, then appends
+    /// the lines that scrolled off. Lost writes are logged and not retried.
+    fn history(&mut self, text: &str, back: usize) {
+        if back > 0 {
+            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(back as u64));
+            if let Err(e) = OpenOptions::new().write(true).open("history").and_then(cut) {
+                self.log(&format!("history keeps bytes that are on the screen again: {e}"));
             }
+        }
+        // Put the file aside at a line's end, but not while a resize may take its last rows back.
+        let size = fs::metadata("history").map_or(0, |m| m.len());
+        let aside = size > HISTORY_MAX && !self.term.lent();
+        // A line that never ends gets a line break the program did not print (marks count from there).
+        let ended = aside && size > 2 * HISTORY_MAX && !text.contains('\n') && self.term.end_line();
+        ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
+        let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
+        let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
+        let append =
+            |text: &str| OpenOptions::new().append(true).create(true).open("history")?.write_all(text.as_bytes());
+        let turn = || {
+            let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename("history", "history.1"));
+            aside.or_else(|e| File::create("history").and(Err(e))).and(append(new))
+        };
+        if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
+            self.log(&format!("history was lost (some or all of {} bytes): {e}", text.len()));
+            self.term.keep_lent();
         }
     }
 
@@ -553,16 +543,14 @@ impl Holder {
         let (main, alt) = (folder(MAIN, false), folder(ALT, true));
         // `shown` is a link to the folder of the screen drawn: `alt` is filled before it is
         // turned there, and goes (with all that is in it) after it is turned back.
-        let hist = [("history", Some(String::new())), ("history.styled", Some(String::new()))];
+        let hist = [("history", Some(String::new()))];
         let turn = [("shown", Some(if alt.is_some() { "alt" } else { "main" }.to_string()))];
         let gone = alt.is_none().then_some(("alt", None));
         let files = pane.into_iter().chain(hist).chain(main.into_iter().flatten()).chain(alt.into_iter().flatten());
         let files = files.chain(turn).chain(gone).map(|(name, text)| (name, text.map(String::into_bytes)));
         let absent = |made: io::Result<()>, kind| made.or_else(|e| if e.kind() == kind { Ok(()) } else { Err(e) });
         let write = |name: &str, bytes: Option<&[u8]>| match (name, bytes) {
-            ("history" | "history.styled", Some(_)) => {
-                OpenOptions::new().create(true).append(true).open(name).map(drop)
-            }
+            ("history", Some(_)) => OpenOptions::new().create(true).append(true).open(name).map(drop),
             ("main" | "alt", Some(_)) => absent(fs::create_dir(name), ErrorKind::AlreadyExists),
             ("alt", None) => absent(fs::remove_dir_all(name), ErrorKind::NotFound),
             ("shown", Some(folder)) => {

@@ -3,7 +3,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::width::Joiner;
 use crate::{
     BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Screen, Term,
     UNDERLINE, Underline, continues, files, with_next,
@@ -51,8 +50,7 @@ impl Term {
                 }
                 before.extend(cells.iter().take(self.screen.cursor.place().1).flat_map(Cell::chars));
             }
-            open.joiner = Joiner::default();
-            Term::row_history(cells, goes_on, &self.own, HISTORY_PENDING_MAX, &mut open, &mut all);
+            Term::row_history(cells, goes_on, HISTORY_PENDING_MAX, &mut open, &mut all);
         }
         let whole = [&self.screen.grid, &self.other].iter().all(|grid| {
             grid.len() == self.screen.rows
@@ -84,74 +82,15 @@ fn every_line_printed_is_on_the_screen_or_in_history_in_order() {
 }
 
 #[test]
-fn styled_history_has_historys_lines_with_their_looks() {
-    // A line with colours, one that wraps (its rows are joined, each from and to the default
-    // style), wide characters, blanks with a colour to the
-    // row's end, and a line with none of it: what a plain row costs is its text once more.
-    let text =
-        "\x1b[1;31mred\x1b[m plain\r\n\x1b[32mgreen wraps\x1b[m\r\n日本 wide\r\n\x1b[44mbar\x1b[K\x1b[m\r\nbare\r\n";
-    let mut term = term(8, 2, &format!("{text}1\r\n2"));
-    assert_eq!(term.peek().history, "red plain\ngreen wraps\n日本 wide\nbar\nbare\n");
-    let styled = "\x1b[0;1;31mred\x1b[0m plain\n\x1b[0;32mgreen wr\x1b[m\x1b[0;32maps\x1b[m\n日本 wide\n\x1b[0;44mbar     \x1b[m\nbare\n";
-    assert_eq!(term.peek().styled, styled);
-    // Rows a resize sends there go to both, and are taken back from both: from what was not
-    // yet taken, and by the count of what was.
-    let colours = "\x1b[35mab\x1b[36mcdefgh\x1b[m";
-    let mut wide = crate::tests::term(8, 2, colours);
-    wide.resize(2, 2);
-    assert!(same_lines(&wide) && wide.peek().history == "abcd");
-    let sent = wide.take(0);
-    assert_eq!(sent.styled, "\x1b[0;35mab\x1b[m\x1b[0;36mcd\x1b[m");
-    wide.resize(8, 2);
-    assert!(wide.peek().history.is_empty() && wide.peek().styled.is_empty());
-    assert_eq!((wide.peek().unhistory, wide.peek().unstyled), (4, sent.styled.len()));
-    wide.resize(4, 1);
-    wide.resize(8, 2);
-    assert!(wide.peek().styled.is_empty() && wide.peek().unstyled > 0);
-    // A line whose rest was cleared away ends in both; a full reset leaves both as they are.
-    let mut cleared = crate::tests::term(4, 2, "\x1b[31mx\r\naaaabb\r\n\x1b[H\x1b[2J$ ls\r\nfile\r\n");
-    assert!(same_lines(&cleared) && cleared.peek().history == "x\naaaa\n$ ls\n", "{:?}", cleared.peek().history);
-    let kept = cleared.peek().styled.clone();
-    cleared.feed(b"\x1bc");
-    assert!(cleared.peek().styled == kept && kept.matches('\n').count() == 3 && kept.contains("\x1b[0;31maaaa"));
-    term.feed(b"\x1bc\x1b[33mafter\r\n\r\n\r\n");
-    assert!(same_lines(&term) && term.peek().styled.ends_with("\x1b[0;33mafter\x1b[m\n\n"));
-    // Where a line's rows are joined, two characters that were two cells stay two: U+200B is
-    // between them as it is inside a row, also before a row that is copied as it is.
-    let flag = crate::tests::term(2, 2, "a\u{1f1ef}X\x1b[2;1H\u{1f1f5}\r\n\r\n");
-    assert_eq!(flag.peek().styled, "a\u{1f1ef}\u{200b}\u{1f1f5}\n");
-    let prepend = crate::tests::term(2, 2, "abX\x1b[1;2H\u{600}\x1b[2;2H\r\n\r\n");
-    assert_eq!(prepend.peek().styled, "a\u{600}\u{200b}X\n");
-}
-
-#[test]
-fn history_waiting_to_be_written_is_bounded_in_both_texts_and_a_row_refused_ends_its_line_in_both() {
-    // One line of 65,536 rows of one cell, each 82 bytes with its looks: past 4 MiB of those
-    // the rows are refused, the line is ended in both texts, and the next line is its own.
-    let looks = "\x1b[1;2;3;4:3;5;7;8;9;38;2;255;255;255;48;2;255;255;255;58;2;255;255;255m";
-    let mut term = term(1, 1, &format!("{looks}x\x1b[65535b\r\n"));
+fn history_waiting_to_be_written_is_bounded_and_a_row_refused_ends_its_line() {
+    let mut term = Term::new(1, 1);
+    term.set_history_max(16);
+    term.feed(b"x\x1b[31b\r\n");
     let first = term.take(0);
-    assert!(first.styled.len() < (4 << 20) + 100 && first.history.ends_with("x\n") && first.refused.len() == 1);
-    assert_eq!(first.history.matches('\n').count(), 1);
-    term.feed(b"\x1b[mY\r\n");
-    assert_eq!((term.peek().history.as_str(), term.peek().styled.as_str()), ("Y\n", "Y\n"));
-    // A resize is held to the same: 499 rows of 500 cells, each cell with colours of its own.
-    let cells = "\x1b[38;2;254;255;255ma\x1b[38;2;255;255;255ma".repeat(125_000);
-    let mut term = crate::tests::term(500, 500, &format!("\x1b[48;2;255;255;255m{cells}"));
-    term.resize(500, 1);
-    assert!(same_lines(&term) && term.peek().refused.len() == 1);
-    assert!(term.peek().styled.len() < (4 << 20) + (64 << 10), "{}", term.peek().styled.len());
-    // (The rows kept to come back do: what was given of them is taken back, and no more.)
-    let sent = term.take(0);
-    term.resize(500, 500);
-    assert!(term.peek().unstyled <= sent.styled.len() && term.plain().starts_with("aaa"));
-    // And what waits of them is counted once: rows of 2.2 MiB that a resize sent there are taken
-    // back and given again by the next, with nothing taken between, and none is refused.
-    let mut term = crate::tests::term(200, 300, &format!("\x1b[48;2;255;255;255m{}", &cells[..cells.len() * 6 / 25]));
-    term.resize(200, 2);
-    assert!(term.peek().styled.len() > 2 << 20);
-    term.resize(200, 1);
-    assert!(term.peek().refused.is_empty() && same_lines(&term), "{:?}", term.peek().refused);
+    assert_eq!(first.history, "x".repeat(16) + "\n");
+    assert_eq!(first.refused.len(), 1);
+    term.feed(b"Y\r\n");
+    assert_eq!(term.peek().history, "Y\n");
 }
 
 #[test]
@@ -267,8 +206,7 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     assert_eq!(gap.styled(), format!("{bg}ABC\u{200b} \x1b[m\n{bg}\u{754c}  \x1b[m\n"));
     assert_eq!((gap.plain().as_str(), gap.wraps().as_str()), ("ABC\n\u{754c}\n", "1"));
     gap.feed(b"\r\n\r\n");
-    let styled = format!("{bg}ABC\x1b[m{bg}\u{754c}  \x1b[m\n");
-    assert_eq!((gap.peek().history.as_str(), gap.peek().styled.as_str()), ("ABC\u{754c}\n", styled.as_str()));
+    assert_eq!(gap.peek().history, "ABC\u{754c}\n");
     // Given back one by one (104 with numbers, 110, 111, 112), a colour is the terminal's again.
     let asks = "\x1b]4;1;?;2;?;3;?\x07\x1b]10;?;?;?\x07";
     let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07\x1b]112\x07{asks}"));
@@ -291,22 +229,6 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1b]12;#000003\x07\x1bc{asks}"));
     assert_eq!(told, "");
     assert_eq!((pane.styled(), pane.cursor_colour()), ("\n\n".to_string(), None));
-    // A row that leaves the screen is in the history with colours as it was on the screen then,
-    // and stays so: one that left before a colour was set, two after (a row of plain text among
-    // them), one as wide as the screen under a background of the pane's own, and a blank one and
-    // one of text after all were given back.
-    pane.feed(b"\x1b[31ma\x1b[m\r\nb\r\n\x1b]4;1;#010203\x07\x1b]10;#040506\x07\x1b[31mc\x1b[m\r\nd\r\n");
-    pane.feed(b"\x1b]11;#070809\x07\r\n\x1b]104\x07\x1b]110\x07\x1b]111\x07e\r\n\r\n");
-    let (red, own, fg) = ("\x1b[0;31ma\x1b[m\n", "\x1b[0;38;2;1;2;3mc\x1b[m\n", "38;2;4;5;6");
-    let styled = format!("{red}\x1b[0;{fg}mb\x1b[m\n{own}\x1b[0;{fg};48;2;7;8;9md   \x1b[m\n\ne\n");
-    assert_eq!((pane.peek().history.as_str(), pane.peek().styled.as_str()), ("a\nb\nc\nd\n\ne\n", styled.as_str()));
-    // Only a row a resize sent there, which the next resize takes back, is told again: as it is then.
-    let mut pane = term(4, 2, "\x1b[31ma\x1b[m\r\nb");
-    pane.resize(4, 1);
-    assert!(pane.peek().styled == red);
-    pane.feed(b"\x1b]4;1;#010203\x07");
-    pane.resize(3, 1);
-    assert!(pane.peek().styled == own.replace('c', "a"), "{:?}", pane.peek().styled);
 }
 
 #[test]
@@ -755,13 +677,6 @@ fn bare(styled: &str) -> String {
     parts.collect::<String>().replace('\u{200b}', "")
 }
 
-/// Whether styled history has history's lines (blanks that have a colour are kept at a line's end).
-fn same_lines(term: &Term) -> bool {
-    let ends = |text: &str| text.split('\n').map(|line| line.trim_end_matches(' ')).collect::<Vec<_>>().join("\n");
-    let out = term.peek();
-    !out.styled.contains("\x1b]") && ends(&bare(&out.styled)) == ends(&out.history)
-}
-
 /// Text as its lines, without the blanks at a line's end (where a cursor stood, blanks may be
 /// kept) and without the empty lines at its end.
 fn lines_of(text: &str) -> String {
@@ -965,7 +880,6 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
         let printed = bare(&text.replace("\r\n", "\n"));
         let everything = |term: &Term| lines_of(&(term.peek().history.clone() + &term.lines().0));
         assert_eq!(everything(&term), lines_of(&printed), "seed {seed}: as printed");
-        assert!(same_lines(&term), "seed {seed}: styled history as printed");
         // A saved cursor is put somewhere on the screen, and then the cursor, on text or beside it
         // (not in the last column, where a cell may be the gap a wide character left: no place in the text).
         let place = |term: &Term| term.peek().history.clone() + &term.lines().1;
@@ -989,8 +903,6 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
                 term.screen.rows
             );
             assert!(term.lines().2, "seed {seed}: a character in half at {}x{}", term.screen.cols, term.screen.rows);
-            // (7) Styled history has history's lines, whatever was sent there and taken back.
-            assert!(same_lines(&term), "seed {seed}: styled history at {}x{}", term.screen.cols, term.screen.rows);
             // (Unless its own row had to go to history, to make room for text below it: then
             // it is at the top, and on another character from then on.)
             there &= term.screen.cursor.row > 0 || term.peek().history.len() == kept;
@@ -1010,7 +922,6 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
         term.resize(size.0, size.1);
         if there {
             assert_eq!(term.peek().history.len(), history, "seed {seed}: history, back at {size:?}");
-            assert!(same_lines(&term), "seed {seed}: styled history, back at {size:?}");
             assert_eq!(
                 (term.plain(), (term.screen.cursor.row, term.screen.cursor.col)),
                 (was, at),
@@ -1472,7 +1383,7 @@ fn in_memory_vt_api_for_external_consumers() {
     no_hist.set_history_max(0);
     no_hist.feed(b"a\r\nb\r\nc\r\nd\r\n");
     let out = no_hist.take(0);
-    assert!(out.history.is_empty() && out.styled.is_empty() && out.refused.is_empty());
+    assert!(out.history.is_empty() && out.refused.is_empty());
 }
 
 #[test]

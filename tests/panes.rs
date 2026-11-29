@@ -678,105 +678,6 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
     let (last, next) = (number(aside.lines().last()), number(history.lines().next()));
     assert!(last.is_some() && next == last.map(|n| n + 1), "{last:?} {next:?}");
     assert!(history.lines().take(100).all(|line| line.len() == 251));
-    // `history.styled` has the same lines with their colours, and was put aside with `history`
-    // each time, at the same line.
-    let (styled_aside, styled) = (read(&pane.join("history.styled.1")), read(&pane.join("history.styled")));
-    assert!(styled_aside.starts_with("\x1b[0;3") && styled.lines().all(|line| line.starts_with("\x1b[0;3")));
-    assert!(bare(&styled_aside) == aside && bare(&styled) == history);
-}
-
-#[test]
-fn the_two_histories_keep_their_bounds_and_the_same_lines() {
-    let session = Session::new("pair");
-    let size = |pane: &Path, name: &str| fs::metadata(pane.join(name)).map_or(0, |file| file.len());
-    // Rows that are a colour and nothing else are a byte in `history` and a row's worth in
-    // `history.styled`: what waits to be written is counted by the longer, and so is a file.
-    // (The program says it is drawing, so nothing is published for half a second.)
-    let bar = "printf '\\033[?2026h\\033[44m'; yes '' | head -n 200000; printf '\\033[?2026l\\033[mdone'; sleep 600";
-    let mut start = session.fux();
-    start.env("COLUMNS", "100").env("LINES", "24").args(["start", "bar", "--", "sh", "-c", bar]);
-    let pane = session.started(&mut start);
-    let mut most = 0;
-    until("the bars are printed", || {
-        most = most.max(size(&pane, "history.styled")).max(size(&pane, "history.styled.1"));
-        read(&pane.join("shown/screen")).contains("done")
-    });
-    assert!(most < 6 << 20 && size(&pane, "history.styled.1") > 4 << 20, "{most}");
-    // A file is not put aside while its last rows are a resize's to take back: they are taken
-    // back from it. (One line of 700,000 characters in rows of two, 4.2 MiB with its colours,
-    // then a row the smaller screen has no room for.)
-    let long = "printf '\\033[31m'; head -c 700000 /dev/zero | tr '\\0' a; printf 'b\\nZ'; sleep 600";
-    let mut start = session.fux();
-    start.env("COLUMNS", "2").env("LINES", "2").args(["start", "long", "--", "sh", "-c", long]);
-    let pane = session.started(&mut start);
-    let texts = |pane: &Path| (read(&pane.join("shown/screen")), read(&pane.join("history")));
-    until("the line is printed", || texts(&pane).0 == "b\nZ\n" && size(&pane, "history") == 700_000);
-    assert!(size(&pane, "history.styled") > 4 << 20);
-    send(&pane.join("ctl"), "resize 2 1\n");
-    until("the row is in history", || texts(&pane).0 == "Z\n" && texts(&pane).1.ends_with("ab\n"));
-    send(&pane.join("ctl"), "resize 2 2\n");
-    until("the row is back", || texts(&pane).0 == "b\nZ\n" && size(&pane, "history") == 700_000);
-    let styled = read(&pane.join("history.styled"));
-    assert!(!pane.join("history.1").exists() && !pane.join("history.styled.1").exists());
-    assert!(bare(&styled) == texts(&pane).1 && styled.ends_with("\x1b[0;31maa\x1b[m"), "{}", styled.len());
-    // When one of the two cannot be written, the other is written all the same and the log
-    // says what was lost: the file that could not be written lacks those lines, and no others.
-    let lines = "p() { i=0; while [ $i -lt 40 ]; do printf '\\033[3%dm%s\\033[m\\n' $((i % 8)) $1$i; i=$((i + 1)); done; }; \
-        w() { until [ -e \"$PANE/$1\" ]; do sleep 0.05; done; }; p one; w go1; p two; w go2; p three; sleep 600";
-    let pane = session.start("lost", &["sh", "-c", lines]);
-    let mode = |mode| {
-        fs::set_permissions(pane.join("history.styled"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap()
-    };
-    // (`history.styled` is written after `history`, and the screen after both: a round is over
-    // when its last lines are on the screen.)
-    until("the first lines are in both histories", || {
-        texts(&pane).0.contains("one39") && bare(&read(&pane.join("history.styled"))).contains("one10\n")
-    });
-    mode(0o000);
-    fs::write(pane.join("go1"), "").unwrap();
-    until("the log says what was lost", || {
-        let (screen, plain) = texts(&pane);
-        screen.contains("two39")
-            && plain.contains("two10\n")
-            && read(&pane.join("log")).contains("history.styled was lost")
-    });
-    mode(0o600);
-    fs::write(pane.join("go2"), "").unwrap();
-    until("both are written again", || {
-        let (plain, styled) = (texts(&pane).1, bare(&read(&pane.join("history.styled"))));
-        plain.ends_with("three16\n") && styled.ends_with("three16\n")
-    });
-    let (plain, styled) = (texts(&pane).1, bare(&read(&pane.join("history.styled"))));
-    assert!(plain.starts_with("one0\none1\n") && plain.contains("one39\ntwo0\n") && plain.contains("two39\nthree0\n"));
-    assert!(
-        styled.starts_with("one0\none1\n") && styled.contains("one10\n") && !styled.contains("two10\n"),
-        "{styled}"
-    );
-}
-
-#[test]
-fn a_history_that_cannot_be_put_aside_begins_anew_and_the_other_keeps_its_lines() {
-    // `history.styled.1` is a directory: `history.styled` cannot be put aside when the two are
-    // past their size. It begins anew, and the log says so; left as it was, it would be past its
-    // size at every later round, and `history` put aside each time, over the lines it kept.
-    // (56,000 lines of 80 bytes: past 4 MiB once, and not twice. Files are put aside when already
-    // past their size as lines are written, so after `done` one more line end scrolls a line: of the
-    // 56,000, the last 22 are on the screen above `done`.)
-    let session = Session::new("aside");
-    let prints = "mkdir \"$PANE/history.styled.1\"; awk 'BEGIN { for (i = 0; i < 56000; i++) printf \"%079d\\n\", i }'; printf done; while [ ! -e \"$PANE/go\" ]; do sleep 0.05; done; echo; sleep 600";
-    let pane = session.start("p", &["sh", "-c", prints]);
-    until("the lines are printed", || read(&pane.join("shown/screen")).contains("done"));
-    fs::write(pane.join("go"), "").unwrap();
-    let lines = || read(&pane.join("history.1")).lines().count() + read(&pane.join("history")).lines().count();
-    let aside = || read(&pane.join("history.1")).starts_with("0000") && lines() == 56000 - 22;
-    let aside = || aside() && read(&pane.join("log")).contains("history.styled was lost");
-    until_or("history is put aside, with all but 22 lines", || format!(": {} lines", lines()), aside);
-    let (styled, log) = (fs::metadata(pane.join("history.styled")).unwrap().len(), read(&pane.join("log")));
-    assert!(styled < 4 << 20 && log.matches("history.styled was lost").count() == 1, "{styled} {log}");
-    // The lines kept are the lines printed, each once and in order.
-    let kept = read(&pane.join("history.1")) + &read(&pane.join("history"));
-    let wrong = kept.lines().enumerate().find(|(n, line)| **line != format!("{n:079}"));
-    assert_eq!(wrong, None, "a line that is not the one printed there");
 }
 
 #[test]
@@ -901,7 +802,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
     };
     assert_eq!(folder("alt"), folder("main"), "the same names in each screen's folder");
     // The pane's text, as the keys make it, is the program's screen while the program is open, and no
-    // more (in colour too); for a key that goes by the marks it is the shell's, whose lines they number.
+    // more; for a key that goes by the marks it is the shell's, whose lines they number.
     let text = session.0.join("text");
     let made = |words: &[&str]| {
         let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.text"));
@@ -909,8 +810,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
         read(&text)
     };
     assert_eq!(made(&[]).trim_end_matches('\n'), file("alt/screen").trim_end_matches('\n'));
-    assert!(bare(&made(&["styled"])).contains("\nfull") && !made(&["styled"]).contains("green"));
-    let marked = made(&["", &session.0.join("marks").to_string_lossy()]);
+    let marked = made(&[&session.0.join("marks").to_string_lossy()]);
     assert!(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
@@ -1351,7 +1251,7 @@ fn a_pane_made_narrow_and_wide_again_is_as_it_was_and_loses_no_text_on_the_way()
     let screen = || read(&pane.join("shown/screen"));
     let rows = screen;
     until("the program has printed", || screen().contains("\nready\n"));
-    let history = || (read(&pane.join("history")), read(&pane.join("history.styled")));
+    let history = || read(&pane.join("history"));
     let (before, kept) = (rows(), history());
     // Narrow: lines wrap, rows leave by the top into `history`, and every line is whole in
     // `history` and `screen` together (the screen's rows that go on are joined to tell).
@@ -1359,15 +1259,11 @@ fn a_pane_made_narrow_and_wide_again_is_as_it_was_and_loses_no_text_on_the_way()
         send(&pane.join("ctl"), format!("resize {size}\n"));
         // (The size is written a moment before the text that was wrapped for it.)
         until("the pane has the size and every line whole", || {
-            // (No line here has a colour: the two files are the same, once both are written.)
-            let (plain, styled) = history();
-            fact(&pane, "size") == size
-                && plain == styled
-                && (plain + &rows()).replace('\n', "") == lines.concat() + "ready"
+            fact(&pane, "size") == size && (history() + &rows()).replace('\n', "") == lines.concat() + "ready"
         });
     }
     // Back at the size it had, with nothing printed between: the screen as it was, and
-    // `history` has given back what it was sent, and `history.styled` too.
+    // `history` has given back what it was sent.
     assert_eq!((rows(), history()), (before, kept));
     // A size that is refused changes nothing and is in the log.
     send(&pane.join("ctl"), "resize 0 5\n");
@@ -2104,30 +2000,6 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     assert_eq!((text.lines().count(), text.lines().last()), (line, Some("$")));
     assert_eq!(read(&session.0.join("out.in")), format!("{}\n", session.root().join("home").display()));
     assert_eq!(fs::read_dir(session.0.join(".view.0")).unwrap().count(), 1, "a key's folder was left");
-    // History in colour is the same text with its colours, in `less -R` at its end (a `less`
-    // for the test: the same script).
-    fs::write(session.0.join("less"), fake("$*")).unwrap();
-    Command::new("chmod").arg("+x").arg(session.0.join("less")).ended();
-    clear();
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let mut script = session.key(&keys, "C-b/M-c", "main", Some(&pane));
-    script.env("PATH", format!("{}:{bin}:{}", session.0.display(), std::env::var("PATH").unwrap()));
-    assert!(script.env("OUT", &out).ended().success());
-    until("less was given the file", || bare(&read(&out)) == text);
-    assert!(read(&out).contains("\n\x1b[0;32ma-long-line-\x1b[mthat-wraps-in-twelve\n$ second\n"), "{:?}", read(&out));
-    let asked = read(&session.0.join("out.at"));
-    assert!(asked.starts_with(&format!("-+F -R +G {}/.text.", session.0.display())), "{asked}");
-    // The rows left out at the screen's end are those with no text: a colour alone is none.
-    // And the cell a wide character left empty at a row's end is no text: the rows are joined without it.
-    let blue = session.start("blue", &["sh", "-c", "printf 'x\\033[44m\\033[J%78s\u{754c}\\033[m' ''; sleep 600"]);
-    until("the screen is blue", || read(&blue.join("shown/screen.styled")).matches("\x1b[0;44m").count() == 24);
-    let mut text = session.command(keys.join(".text"));
-    assert!(text.arg(&blue).arg(&out).arg("styled").run().status.success());
-    assert!(
-        read(&blue.join("shown/screen.styled")).starts_with(&format!("x\x1b[0;44m{}\u{200b} \x1b[m\n", " ".repeat(78)))
-    );
-    let joined = format!("x\x1b[0;44m{}\x1b[m\x1b[0;44m\u{754c} ", " ".repeat(78));
-    assert!(read(&out).starts_with(&joined) && read(&out).lines().count() == 1, "{:?}", read(&out));
     // A command that prints nothing has no output to open, and the key says so; one whose
     // output does not end its line has that output, every character of it whole, without the
     // prompt that follows on the line. (And the editor is run as `.editor` in the keys' directory says.)
@@ -3827,21 +3699,18 @@ fn the_marks_and_how_many_were_dropped_are_of_one_round_so_a_reader_numbers_each
 
 #[test]
 fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_aside() {
-    // One line of 1,200,000 characters in rows of one, each row with its looks (16 bytes of
-    // `history.styled` for a character): that file is past twice its size twice, so the line's start
-    // is in no file any more. Then a command's output with its marks, in that same line.
+    // A line long enough for `history` to pass 8 MiB twice, followed by marked output in that
+    // same printed line. Its start is in neither file after the second rotation.
     let session = Session::new("endless");
-    let prints = "printf '\\033[1;31;44m'; head -c 1200000 /dev/zero | tr '\\0' x; \
+    let prints = "head -c 18000000 /dev/zero | tr '\\0' x; \
         printf '\\033]133;C\\007MARKED-TAIL\\033]133;D;0\\007yy\\r\\nafter\\r\\n'";
     let mut start = session.fux();
-    start.env("COLUMNS", "1").env("LINES", "2").args(["start", "line", "--", "sh", "-c", prints]);
+    start.env("COLUMNS", "80").env("LINES", "2").args(["start", "line", "--", "sh", "-c", prints]);
     let pane = session.started(&mut start);
     until("the program has ended", || fact(&pane, "state") == "exited 0");
     assert!(session.fux().arg("wait").arg(&pane).ended().success());
     // (The line was ended where history was put aside, and `log` says so each time.)
-    assert!(
-        pane.join("history.styled.1").exists() && read(&pane.join("log")).matches("was ended in history").count() == 2
-    );
+    assert!(pane.join("history.1").exists() && read(&pane.join("log")).matches("was ended in history").count() == 2);
     // The pane's text as the keys make it, and the marks' places in it.
     let text = session.0.join("text");
     let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.text"));
@@ -4464,7 +4333,7 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
     let healed = hold_with("healed", false);
     let generation: u64 = fact(&healed, "generation").parse().unwrap();
     assert!(generation >= 2 && generation.is_multiple_of(2) && fact(&healed, "state") == "exited 3");
-    assert!(read(&healed.join("history")).starts_with("L1\n") && healed.join("history.styled").is_file());
+    assert!(read(&healed.join("history")).starts_with("L1\n"));
     assert!(read(&healed.join("main/screen")).contains("\nok"));
     let blocked = hold_with("blocked", true);
     assert_eq!((fact(&blocked, "generation").as_str(), fact(&blocked, "state").as_str()), ("1", "exited 3"));

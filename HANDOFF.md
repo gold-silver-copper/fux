@@ -84,7 +84,7 @@ title, cwd, clipboard, notice   what the program said
 shown -> main | alt             the screen being drawn
 main/ screen screen.styled lines    the main screen, always in a pane with a terminal
 alt/  screen screen.styled lines    the alternate screen, while a program has it
-history, history.styled (.1)    the text that scrolled off the main screen
+history, history.1              the text that scrolled off the main screen
 marks                           OSC 133 prompt marks, in the text's numbering
 marks.dropped                   how many marks `marks` no longer has: its line n is mark number that + n
 out                             with --out alone: the program's output and errors (no terminal files then)
@@ -189,7 +189,7 @@ about two minutes.
   Mouse is passed through to programs; no mouse resizing.
 - No command in the binary that a script recipe can do; recipes are plain sh (perl alternatives are
   documented, not required).
-- Plain and styled files both stay; no header lines in files; one file per fact.
+- Plain and styled screen files both stay; no header lines in files; one file per fact.
 - When a pane shrinks, the main screen's text is kept: rows go to history and the cursor may move
   (D54). The alternate screen is cut or padded; it has no history.
 - Lowest common denominator of Linux and macOS; no workarounds for a platform's kernel bugs (D46: a

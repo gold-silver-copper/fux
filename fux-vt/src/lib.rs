@@ -288,31 +288,27 @@ enum At {
 
 /// Where history's text ends: how many whole lines it has (the number of the line the screen's
 /// first row is of); if its last row was not ended (its line goes on in the screen's first row),
-/// how many bytes of that line it has; and what its last character is to the next (in
-/// `history.styled`, two that would read as one are kept apart).
+/// how many bytes of that line it has.
 #[derive(Clone, Copy, Default)]
 struct Tail {
     lines: usize,
     open: Option<usize>,
-    joiner: Joiner,
 }
 
 impl Tail {
-    /// The line is ended, in both texts.
-    fn end(&mut self, out: &mut String, styled: &mut String) {
+    /// Ends the line.
+    fn end(&mut self, out: &mut String) {
         out.push('\n');
-        styled.push('\n');
         *self = Tail { lines: self.lines + 1, ..Tail::default() };
     }
 }
 
 /// The rows a resize sent to history, while they are still its last lines: a later resize that
-/// has room takes them back. With them, how many bytes (plain and styled) they are there, and
+/// has room takes them back. With them, how many bytes they are there, and
 /// where history ended before them.
 struct Lent {
     rows: Vec<Vec<Cell>>,
     bytes: usize,
-    styled: usize,
     before: Tail,
 }
 
@@ -325,10 +321,6 @@ pub struct Out {
     /// how many bytes to take off the end of what history has: a resize took rows back.
     pub history: String,
     pub unhistory: usize,
-    /// The same lines with their looks (text and SGR codes only, a row as `styled` gives it),
-    /// and how many bytes to take off the end of what was given of those.
-    pub styled: String,
-    pub unstyled: usize,
     /// What was dropped for being over a bound, or refused, for the log (each kind once).
     pub refused: Vec<&'static str>,
     /// What the program put on the clipboard last.
@@ -640,9 +632,9 @@ impl Term {
         &self.title
     }
 
-    /// How much history waits to be taken, in bytes (of the longer of its two texts).
+    /// How much history waits to be taken, in bytes.
     pub fn waits(&self) -> usize {
-        self.out.history.len().max(self.out.styled.len())
+        self.out.history.len()
     }
 
     /// What was produced since the last time this was asked: the answers and refusals; the history
@@ -663,16 +655,13 @@ impl Term {
     /// A row's text as history keeps it. A row that goes on in the next is not ended, so history
     /// holds whole lines however they were wrapped; `open` says the line before was left so, and
     /// a row that does not go on from it ends it first (what it went on in was erased).
-    /// `styled` gets the same row with its looks, and a line's end wherever `out` gets one;
-    /// `joiner` is what the open line's last character is to this row's first, `own` the colours
-    /// the program set, in which the row is told as it is now: history is not told again later.
     /// Past `limit` bytes waiting in `out` the row is not kept, which is what false says:
-    /// it ends the line it would have gone on, in both texts.
-    fn row_history(row: &[Cell], goes_on: bool, own: &Own, limit: usize, tail: &mut Tail, out: &mut Out) -> bool {
-        let (out, styled) = (&mut out.history, &mut out.styled);
-        let kept = out.len().max(styled.len()) < limit;
+    /// it ends the line it would have gone on.
+    fn row_history(row: &[Cell], goes_on: bool, limit: usize, tail: &mut Tail, out: &mut Out) -> bool {
+        let out = &mut out.history;
+        let kept = out.len() < limit;
         if tail.open.is_some() && !(kept && continues(row)) {
-            tail.end(out, styled);
+            tail.end(out);
         }
         if !kept {
             return false;
@@ -680,23 +669,8 @@ impl Term {
         let start = out.len();
         files::row_text(row, goes_on, out);
         tail.open = goes_on.then(|| tail.open.unwrap_or(0) + out.len() - start);
-        // (Most rows have no looks and no character that could join another: their text is all of it.)
-        let looks = |cell: &Cell| Style { flags: cell.style.flags & !MARKS, ..cell.style } != Style::default();
-        let bare = |cell: &Cell| cell.ch.is_ascii() && cell.more.first() == Some(&'\0') && !looks(cell);
-        let text = out.get(start..).unwrap_or_default();
-        let first = text.chars().next().is_some_and(|first| tail.joiner.clone().joins(first));
-        // (With a default colour of the program's own no cell is without a look.)
-        let plain = !own.contains_key(&FOREGROUND) && !own.contains_key(&BACKGROUND);
-        if !first && plain && row.iter().all(bare) {
-            styled.push_str(text);
-            // (No ASCII character joins the one before it: the last one is all the next row needs.)
-            tail.joiner = Joiner::default();
-            text.chars().next_back().map(|last| tail.joiner.joins(last));
-        } else {
-            files::row_styled(row, goes_on, false, own, &mut tail.joiner, styled);
-        }
         if !goes_on {
-            tail.end(out, styled);
+            tail.end(out);
         }
         true
     }
@@ -819,7 +793,7 @@ impl Term {
     /// (that row was erased), history's line is ended there.
     fn settle(&mut self) {
         if self.tail.open.is_some() && !self.main().first().is_some_and(|row| continues(row)) {
-            self.tail.end(&mut self.out.history, &mut self.out.styled);
+            self.tail.end(&mut self.out.history);
             // (What comes after them in history makes the rows a resize sent there stay there.)
             self.lent = None;
         }
@@ -951,7 +925,7 @@ impl Term {
             let used = row.iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.get(..used.max(1)).filter(|_| cut && !goes_on).unwrap_or(row);
-                full |= !Term::row_history(text, goes_on, &self.own, self.history_max, &mut self.tail, &mut self.out);
+                full |= !Term::row_history(text, goes_on, self.history_max, &mut self.tail, &mut self.out);
             }
             row.iter_mut().take(used).for_each(|cell| *cell = blank);
         }
@@ -1239,20 +1213,18 @@ impl Term {
         // History is given the rows above the screen again. First what it had of them is taken
         // back (here what waits still, the rest by whoever took it) and it ends where it did before
         // them. The last of the rows, a screen's worth at most, are kept to come back another time.
-        let (back, was) = lent.as_ref().map_or(([0, 0], self.tail), |lent| ([lent.bytes, lent.styled], lent.before));
-        let given = [(&mut self.out.history, &mut self.out.unhistory), (&mut self.out.styled, &mut self.out.unstyled)];
-        for ((given, taken), back) in given.into_iter().zip(back) {
-            *taken += back.saturating_sub(given.len());
-            given.truncate(given.floor_char_boundary(given.len().saturating_sub(back)));
-        }
+        let (back, was) = lent.as_ref().map_or((0, self.tail), |lent| (lent.bytes, lent.before));
+        let given = &mut self.out.history;
+        self.out.unhistory += back.saturating_sub(given.len());
+        given.truncate(given.floor_char_boundary(given.len().saturating_sub(back)));
         self.tail = was;
         let keep = up.saturating_sub(ABOVE_MAX / cols);
-        let (mut before, mut full) = ((0, 0, self.tail), false);
+        let (mut before, mut full) = ((0, self.tail), false);
         for (y, (row, goes_on)) in with_next(&wrapped).take(up).enumerate() {
             if y == keep {
-                before = (self.out.history.len(), self.out.styled.len(), self.tail);
+                before = (self.out.history.len(), self.tail);
             }
-            full |= !Term::row_history(row, goes_on, &self.own, self.history_max, &mut self.tail, &mut self.out);
+            full |= !Term::row_history(row, goes_on, self.history_max, &mut self.tail, &mut self.out);
         }
         let rows_lent: Vec<Vec<Cell>> = wrapped.drain(..up).skip(keep).collect();
         wrapped.resize(rows, vec![blank; cols]);
@@ -1293,8 +1265,7 @@ impl Term {
         self.lent = (!rows_lent.is_empty()).then(|| Lent {
             rows: rows_lent,
             bytes: self.out.history.len() - before.0,
-            styled: self.out.styled.len() - before.1,
-            before: before.2,
+            before: before.1,
         });
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
