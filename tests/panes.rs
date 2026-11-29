@@ -2969,8 +2969,8 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
 fn the_prefix_shows_the_menu_in_a_pane_of_its_own_and_runs_the_entry_as_the_keys_script() {
     let (outer, inner) = (Session::new("menuouter"), Session::new("menuinner"));
     let keys = inner.0.join(".keys");
-    let menu = concat!(env!("CARGO_MANIFEST_DIR"), "/lib/menu");
-    key_script(&keys, "C-b", &format!("#!/bin/sh\nexec '{menu}' \"$(readlink keys)/C-b.d\"\n"));
+    // The default prefix key: the menu as `fux lib` installs it.
+    key_script(&keys, "C-b", include_str!("../keys/C-b"));
     key_script(&keys, "C-b.d/n", "#!/bin/sh\n# next tab\n# group: Tabs\necho next\n");
     key_script(&keys, "C-b.d/x/y", "#!/bin/sh\n# yes\nprintf 'echo by-y\\r' 1<>pane/in\n");
     fs::write(keys.join("C-b.d/x/.about"), "deeper\n# group: More\n").unwrap();
