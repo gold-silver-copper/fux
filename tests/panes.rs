@@ -3402,6 +3402,28 @@ fn a_read_of_a_pane_whose_holder_died_in_a_round_is_torn() {
 }
 
 #[test]
+fn a_read_across_two_runs_under_one_name_is_torn() {
+    // Between the first and the last look of a read, another pane takes the name, at the same even
+    // `generation`: its `run` is another, and the read is torn. The reader is held in the middle of
+    // its read by a FIFO where it reads the older history.
+    let session = Session::new("runs");
+    let (first, second) = (session.start("p", &["cat"]), session.start("w/q", &["cat"]));
+    until("both have written a round", || fact(&first, "generation") == "2" && fact(&second, "generation") == "2");
+    assert!(Command::new("mkfifo").arg(first.join("history.1")).ended().success());
+    let reader = {
+        let mut text = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
+        text.arg(&first).arg(session.0.join(".text"));
+        std::thread::spawn(move || text.run())
+    };
+    let held = fs::OpenOptions::new().write(true).open(first.join("history.1")).unwrap();
+    fs::rename(&first, session.0.join("main/.gone")).unwrap();
+    fs::rename(&second, &first).unwrap();
+    drop(held);
+    let out = reader.join().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
 fn two_files_of_a_pane_that_floods_are_read_as_of_one_moment() {
     // Line n of the pane's text (from 0) is the number n + 1: the screen's first row reads one more
     // than the lines `main/lines` says are before it, if the two files are of one round of writing.
