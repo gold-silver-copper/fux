@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -58,6 +58,9 @@ struct Holder {
     noticed: u32,
     ctl_line: Vec<u8>,
     logged: usize,
+    /// History taken from the emulator and not yet in `history`, in order: while there is any, no
+    /// more is taken and no round ends well.
+    owed: Vec<u8>,
     /// The program's number, which leads its own process group: what `kill SIGNAL` is sent to.
     program: i32,
 }
@@ -109,6 +112,7 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         noticed: 0,
         ctl_line: Vec::new(),
         logged: 0,
+        owed: Vec::new(),
         program: 0,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
@@ -345,7 +349,9 @@ impl Holder {
     /// clipboard, a directory, a notice) comes with `over` 0 alone, and is the caller's to write.
     fn collect(&mut self, over: usize) -> Out {
         // (History is written under an odd `generation`: while that cannot be written, it waits where it is.)
-        let over = if over > 0 && self.term.waits() >= over && self.turn(true).is_err() { usize::MAX } else { over };
+        // (And while what was taken before is not written, the rest waits behind it.)
+        let wait = over > 0 && self.term.waits() >= over && (!self.owed.is_empty() || self.turn(true).is_err());
+        let over = if wait { usize::MAX } else { over };
         let mut out = self.term.take(over);
         match &mut self.pty {
             Some((_, waiting)) if waiting.len() + out.reply.len() <= INPUT_MAX => waiting.extend_from_slice(&out.reply),
@@ -356,7 +362,9 @@ impl Holder {
         }
         out.refused.drain(..).for_each(|refused| self.log(refused));
         if !out.history.is_empty() {
-            self.history(&out.history);
+            self.owed.extend_from_slice(out.history.as_bytes());
+            // (What cannot be written now fails the next round, which tries it again.)
+            let _ = self.history();
         }
         out
     }
@@ -401,25 +409,37 @@ impl Holder {
         Ok(())
     }
 
-    /// Appends the lines that scrolled off: history only grows. Lost writes are logged and not retried.
-    fn history(&mut self, text: &str) {
-        // Put the file aside at a line's end.
-        let size = fs::metadata("history").map_or(0, |m| m.len());
+    /// Appends the lines that scrolled off (`owed`): history only grows. When it has passed 4 MiB it
+    /// is put aside, at a line's end, as `history.1`. What could not be written stays owed, and is
+    /// written first by the next try: `history` is never cut.
+    fn history(&mut self) -> io::Result<()> {
+        let said = |e: io::Error| io::Error::new(e.kind(), format!("history: {e}"));
+        let mut size = fs::metadata("history").map_or(0, |m| m.len());
+        // History past 4 MiB that ends a line is put aside before more is written to it: so a
+        // rotation that failed is tried again first, and nothing is written past it meanwhile.
+        let last = |file: File| {
+            let mut last = [0];
+            file.read_exact_at(&mut last, size.saturating_sub(1)).map(|()| last == *b"\n")
+        };
+        if size > HISTORY_MAX && sys::open("history", false).and_then(last).unwrap_or(false) {
+            fs::rename("history", "history.1").map_err(said)?;
+            size = 0;
+        }
+        if self.owed.is_empty() {
+            return Ok(());
+        }
         let aside = size > HISTORY_MAX;
         // A line that never ends gets a line break the program did not print (marks count from there).
-        let ended = aside && size > 2 * HISTORY_MAX && !text.contains('\n') && self.term.end_line();
-        ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
-        let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
-        let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
-        let append =
-            |text: &str| OpenOptions::new().append(true).create(true).open("history")?.write_all(text.as_bytes());
-        let turn = || {
-            let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename("history", "history.1"));
-            aside.or_else(|e| File::create("history").and(Err(e))).and(append(new))
-        };
-        if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
-            self.log(&format!("history was lost (some or all of {} bytes): {e}", text.len()));
+        if aside && size > 2 * HISTORY_MAX && !self.owed.contains(&b'\n') && self.term.end_line() {
+            self.owed.push(b'\n');
+            self.log("a line that never ends was ended in history: the text has a line's end there");
         }
+        if let Some(end) = self.owed.iter().rposition(|byte| *byte == b'\n').filter(|_| aside) {
+            append(&mut self.owed, end + 1).map_err(said)?;
+            fs::rename("history", "history.1").map_err(said)?;
+        }
+        let all = self.owed.len();
+        append(&mut self.owed, all).map_err(said)
     }
 
     /// Says in `generation` that the files are being written (`odd`: nothing, if it says so) or agree again (even).
@@ -443,7 +463,10 @@ impl Holder {
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
-        let out = self.collect(0);
+        // What history a round before could not write is tried first. While some is owed, the rest of what
+        // the emulator made waits in it, and the round fails once every other write has been tried.
+        let owed = self.history();
+        let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
         // Every file is written when it changes.
         let words = files::modes(&mut self.term);
         let (term, screen) = (&self.term, self.term.shown());
@@ -524,6 +547,7 @@ impl Holder {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
         }
+        owed.and_then(|()| self.history())?;
         // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
         if ended.is_some() {
             write("in", None)?;
@@ -531,4 +555,22 @@ impl Holder {
         }
         Ok(())
     }
+}
+
+/// Appends the first `upto` bytes of `text` to `history`, and takes off `text` what was written.
+fn append(text: &mut Vec<u8>, upto: usize) -> io::Result<()> {
+    let mut written = 0;
+    let done = OpenOptions::new().append(true).create(true).open("history").and_then(|mut file| {
+        while let Some(rest) = text.get(written..upto).filter(|rest| !rest.is_empty()) {
+            match file.write(rest) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    text.drain(..written);
+    done
 }

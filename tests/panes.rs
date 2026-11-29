@@ -3202,3 +3202,28 @@ fn a_menu_left_by_a_key_with_no_name_in_a_session_whose_path_has_a_blank_removes
     let left: Vec<_> = fs::read_dir(&spaced).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
     assert!(left.iter().all(|name| !name.starts_with(".ui.") && !name.starts_with(".pick.")), "{left:?}");
 }
+
+#[test]
+fn history_that_cannot_be_put_aside_is_kept_whole_and_its_round_fails_until_it_can_be() {
+    // `history.1` is a folder with something in it: `history` cannot be renamed to it. Nothing of
+    // `history` is lost meanwhile, and no round ends well (`generation` stays odd) until it can be.
+    let session = Session::new("aside");
+    let flood = "until [ -e \"$PANE/.go\" ]; do sleep 0.02; done; seq 1 1000000; echo D''ONE; exec cat";
+    let pane = session.start("p", &["sh", "-c", flood]);
+    fs::create_dir_all(pane.join("history.1/blocked")).unwrap();
+    fs::write(pane.join(".go"), "").unwrap();
+    until("the holder says history cannot be written", || read(&pane.join("log")).contains("history"));
+    assert!(read(&pane.join("history")).starts_with("1\n2\n"), "history was cut");
+    let odd = |pane: &Path| fact(pane, "generation").parse::<u64>().is_ok_and(|n| n % 2 == 1);
+    assert!(odd(&pane), "a round that could not write history ended well");
+    fs::remove_dir_all(pane.join("history.1")).unwrap();
+    until_or(
+        "a later round puts history aside and ends well",
+        || fact(&pane, "generation"),
+        || !odd(&pane) && read(&pane.join("main/screen")).contains("DONE"),
+    );
+    let all = read(&pane.join("history.1")) + &read(&pane.join("history"));
+    // (The last of the lines are on the screen.)
+    let lines = all.lines().enumerate().take_while(|(n, line)| *line == (n + 1).to_string()).count();
+    assert!(lines == all.lines().count() && lines > 990_000, "history lost lines: {lines} in order");
+}
