@@ -10,7 +10,7 @@ session directory holds the workspaces: $XDG_RUNTIME_DIR/fux, else ~/.cache/fux 
 session: `fux dir` prints it). fux reads no variable of its own and gives a pane's program none.
 A name always means one in the default session, wherever you type it; anything else is named
 by its directory's path. A program that must know which pane it runs in is told by whoever
-starts it (the path `fux start` prints), or asks the files: .here, under RESIZE, RENAME.
+starts it (the path `fux start` prints), or asks the files: here, under RESIZE, RENAME.
 
 START A PANE
     D=$(fux dir)                              # the session directory (made when the first pane starts)
@@ -221,7 +221,8 @@ RESIZE, RENAME, RING, END
     mv "$W" "$D/agent-demo/broad"; W=$D/agent-demo/broad    # a rename: the pane lives on, under the new path
     echo kill > "$P/ctl"; fux wait "$P"       # hangs up the program: state killed 1, or exited N
 A renamed pane is a tab of its own in the layout again. Move only within one filesystem.
-.here [SESSION-DIRECTORY] prints the directory of the pane it is run in: it must be given the session's directory
+"$(fux lib)"/here [SESSION-DIRECTORY] prints the directory of the pane it is run in (`fux lib` installs
+fux's scripts, here, text, close and held, and prints their folder): it must be given the session's directory
 wherever that is not the default one, as nothing in a pane says which session it is in. It needs more than sh: the optional section below says what.
 `kill` hangs up (SIGHUP), as closing a terminal does. It does not remove the pane: the
 directory stays, with the last screen and state. It does not force: a program that
@@ -273,7 +274,7 @@ of a pane in the workspace shown, made after it first looked, goes to the viewer
 and its tab is marked; a viewer in a pane has that in its own pane's `notice`, as above
 (`N broad: look here`; a bell is passed on as a bell, so there it is the number alone).
 From inside a pane, to the pane's own ctl: its directory is what whoever started the program
-told it, or what .here prints: printf 'notify %s\n' done > "$(sh ~/.config/fux/keys/.here)/ctl".
+told it, or what here prints: printf 'notify %s\n' done > "$("$(fux lib)"/here)/ctl".
 A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
 else ~/.config/fux/keys (or the directory named: fux view WORKSPACE KEYS), and while it runs a folder
 `.view.PID` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
@@ -287,7 +288,8 @@ forms. A write that never waits and fails at once, saying why (512 bytes at most
 "not a FIFO", "No such file": the pane ended or is gone; "No such device or address": no
 holder reads, it is dead; "Resource temporarily unavailable": alive, its queue full. And
 alive by the lock the holder holds on the pane's directory, which no pid can fake (the keys'
-.here, named under RESIZE, RENAME, uses perl for that lock):
+here and held, named under RESIZE, RENAME, use perl for that lock: "$(fux lib)"/held DIR exits 0
+held, 1 free, 2 cannot tell):
     locked() { perl -e 'use Fcntl ":flock"; open(D, "<", $ARGV[0]) or exit 1; exit(flock(D, LOCK_SH|LOCK_NB) ? 1 : 0)' "$1"; }
     locked "$W"; locked "$X" || echo "crash holds no lock"
 In python: os.open(path, os.O_WRONLY | os.O_NONBLOCK) then os.write, and fcntl.flock.

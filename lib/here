@@ -1,5 +1,5 @@
 #!/bin/sh
-# .here [SESSION]: prints the folder of the pane this is run in; fails (1), saying why, in none.
+# here [SESSION]: prints the folder of the pane this is run in; fails (1), saying why, in none.
 # SESSION is the session's directory: the one `fux dir` prints, if it is not given.
 # How: a pane's `holder` and `pid` name its holder and its program by number. This script's
 # ancestors are asked of `ps`, nearest first; the first of them that a `holder` or `pid` of the

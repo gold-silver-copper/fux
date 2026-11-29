@@ -9,7 +9,7 @@
 [ -s pane/marks ] || { echo "no marks here: the shell does not mark its prompts (OSC 133)"; exit; }
 k=$(readlink keys); f=$(mktemp "$(readlink session)/.text.XXXXXX") || exit
 umask 077
-add=$("$k/.text" pane "$f" "$f.marks") || { rm -f "$f" "$f.marks"; exit; }
+add=$("$(fux lib)/text" pane "$f" "$f.marks"); [ $? != 1 ] || { rm -f "$f" "$f.marks"; exit; }
 set -- $(awk '$3 == "output" { from = $1 " " $2; to = "" } $3 == "end" && from != "" && to == "" { to = $1 " " $2 } END { print from, to }' "$f.marks"; rm -f "$f.marks")
 [ -n "$1" ] || { rm -f "$f"; echo "no command has run here yet"; exit; }
 [ "$1 $2" != "$3 $4" ] || { rm -f "$f"; echo "nothing of the last command's output is here (it printed none, or the screen was cleared)"; exit; }

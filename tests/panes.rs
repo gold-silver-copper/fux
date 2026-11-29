@@ -210,8 +210,11 @@ impl Session {
         command.env("HOME", self.root().join("home"));
         command
     }
+    /// This `fux`, with itself first in `PATH`, as a person has it: what a pane runs finds it (`fux lib`).
     fn fux(&self) -> Command {
         let mut command = self.command(env!("CARGO_BIN_EXE_fux"));
+        let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
+        command.env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
         command.env_remove("COLUMNS").env_remove("LINES");
         command
     }
@@ -723,7 +726,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
     // more; for a key that goes by the marks it is the shell's, whose lines they number.
     let text = session.0.join("text");
     let made = |words: &[&str]| {
-        let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.text"));
+        let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
         assert!(script.arg(&pane).arg(&text).args(words).ended().success());
         read(&text)
     };
@@ -1383,7 +1386,10 @@ fn a_path_with_a_line_end_in_it_is_whole_to_the_keys_scripts() {
         fs::remove_file(home.join(name)).unwrap();
     };
     let mut start = session.fux();
-    start.env("SHELL", session.root().join("shell")).env("HERE", keys.join(".here")).env("SHOWN", &shown);
+    start
+        .env("SHELL", session.root().join("shell"))
+        .env("HERE", concat!(env!("CARGO_MANIFEST_DIR"), "/lib/here"))
+        .env("SHOWN", &shown);
     start.env("COLUMNS", "100").env("LINES", "30").current_dir(&project);
     let view = session.started(
         start.args(["start", "view", "--", env!("CARGO_BIN_EXE_fux"), "view"]).arg(shown.join("main")).arg(&keys),
@@ -1930,7 +1936,9 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     let closing = editor().unwrap();
     assert!(!closing.join("text").exists(), "the text is in the editor's pane");
     assert_eq!(run_in("x/y", &closing, String::new()), "");
-    until("the pane and its file are gone", || {
+    let left =
+        || format!(": {:?}", fs::read_dir(&session.0).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>());
+    until_or("the pane and its file are gone", left, || {
         !closing.exists()
             && fs::read_dir(&session.0).unwrap().flatten().all(|file| {
                 let name = file.file_name().to_string_lossy().into_owned();
@@ -2862,7 +2870,7 @@ fn a_pane_is_born_before_its_program_is_started_and_a_start_that_failed_reads_as
 #[test]
 fn here_says_which_pane_a_program_is_in_and_believes_only_a_folder_a_holder_keeps() {
     let session = Session::new("here");
-    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.here");
+    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/lib/here");
     let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
     let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
     let (dir, out) = (session.0.display(), session.0.join(".out"));
@@ -3487,7 +3495,7 @@ fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_a
     assert!(pane.join("history.1").exists() && read(&pane.join("log")).matches("was ended in history").count() == 2);
     // The pane's text as the keys make it, and the marks' places in it.
     let text = session.0.join("text");
-    let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.text"));
+    let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
     let add = script.arg(&pane).arg(&text).run().stdout;
     let add: i64 = String::from_utf8(add).unwrap().trim().parse().unwrap();
     let marks = read(&pane.join("marks"));
@@ -3921,6 +3929,45 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
 }
 
 #[test]
+fn fux_lib_installs_its_scripts_once_in_one_step() {
+    let session = Session::new("lib");
+    let lib = || PathBuf::from(String::from_utf8(session.fux().arg("lib").run().stdout).unwrap().trim());
+    let installed = lib();
+    assert_eq!(installed.parent(), Some(session.root().join("config/fux/lib").as_path()));
+    let name = installed.file_name().unwrap().to_string_lossy().into_owned();
+    let hash = name.strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "-")).unwrap_or_default();
+    assert!(hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    // Every file of the repository's `lib/`, as it is there, executable.
+    use std::os::unix::fs::PermissionsExt;
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/lib")).unwrap().flatten() {
+        let script = installed.join(entry.file_name());
+        assert_eq!(fs::read(&script).unwrap(), fs::read(entry.path()).unwrap(), "{}", script.display());
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+    // There, it is printed and not written again; and no staging folder is left.
+    let here = stamp_of(&installed, "here");
+    assert!(lib() == installed && stamp_of(&installed, "here") == here);
+    let left: Vec<_> = fs::read_dir(installed.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [installed.file_name().unwrap()]);
+}
+
+#[test]
+fn a_holder_whose_ctl_is_gone_leaves_at_once_and_writes_no_state() {
+    // As `close` wakes it: `in` removed, then `ctl` opened, removed, and a line end written.
+    let session = Session::new("sentinel");
+    let pane = session.start("p", &["sh", "-c", "echo ready; exec sleep 600"]);
+    until("the pane is ready", || read(&pane.join("shown/screen")).contains("ready"));
+    let program = fact(&pane, "pid");
+    fs::remove_file(pane.join("in")).unwrap();
+    let mut ctl = fs::OpenOptions::new().read(true).write(true).open(pane.join("ctl")).unwrap();
+    fs::remove_file(pane.join("ctl")).unwrap();
+    ctl.write_all(b"\n").unwrap();
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert_eq!(String::from_utf8_lossy(&waited.stdout), format!("pid {program}\nstate lost\n"));
+    until("the kernel hung up the program", || !alive(&program));
+}
+
+#[test]
 fn closing_a_pane_ends_it_at_once() {
     let session = Session::new("close");
     let pane = session.start("one", &["sh", "-c", "printf ONE_READY; exec sleep 600"]);
@@ -3940,7 +3987,7 @@ fn closing_a_pane_ends_it_at_once() {
     std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
     let program = pid_of(&pane).to_string();
-    let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
+    let closed = session.command("sh").arg(script).current_dir(&here).env("PATH", &path).run();
     assert!(closed.status.success(), "{closed:?}");
     // The program is hung up, and the folder goes.
     until("the program was hung up", || !alive(&program));

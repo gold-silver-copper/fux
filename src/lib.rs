@@ -37,6 +37,7 @@ const USAGE: &str = "\
 fux dir                         print the default session's directory
 fux start [PANE] [-- PROGRAM…]  start a pane; PANE is NAME (in main), WORKSPACE/NAME or WORKSPACE/, and not one that is there
 fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid (0: none) and its state (lost: none)
+fux lib                         install fux's scripts (here, text, close, held, …) if they are not there; print their directory
 fux view [WORKSPACE [KEYS]]     show a workspace's panes in tiles and tabs (default: main), with the key scripts of KEYS
 fux layout [WORKSPACE [EDIT…]]  print the layout of a workspace (default: main), or edit it
 fux --help                      this summary and the complete guide (for people, scripts and agents)
@@ -61,6 +62,72 @@ impl From<&str> for Failed {
 /// A variable of the environment that is set and not empty, as a path.
 fn var(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The folder of the keys and of fux's scripts: `$XDG_CONFIG_HOME/fux`, else `~/.config/fux`.
+fn config() -> Option<PathBuf> {
+    var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config"))).map(|config| config.join(FOLDER))
+}
+
+/// fux's own scripts, every file of `lib/` by its name: what `fux lib` installs.
+const LIB: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/lib.rs"));
+
+/// Which scripts these are: the crate's version, `-`, and 8 hex digits of a hash (FNV-1a) of their names and bytes.
+fn lib_version() -> String {
+    let bytes = LIB.iter().flat_map(|(name, script)| name.bytes().chain([0]).chain(script.iter().copied()).chain([0]));
+    let hash = bytes.fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    format!("{}-{hash:08x}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Installs this build's scripts as `CONFIG/lib/V`, unless that is there (it is never compared or rewritten),
+/// and prints that folder. They are written into a folder of their own beside it, `.V.XXXXXX`, given the name in
+/// one rename: whoever finds the name finds them all. Where another got there first, that one stays.
+fn lib() -> Result<(), String> {
+    let config = config().ok_or("no config directory: neither XDG_CONFIG_HOME nor HOME is set")?;
+    let lib = std::path::absolute(config.join("lib")).map_err(|e| format!("{}: {e}", config.display()))?;
+    let (version, fail) = (lib_version(), |path: &Path, e: std::io::Error| format!("{}: {e}", path.display()));
+    let installed = lib.join(&version);
+    if fs::symlink_metadata(&installed).is_err() {
+        DirBuilder::new().mode(0o700).recursive(true).create(&lib).map_err(|e| fail(&lib, e))?;
+        let staged = unique(&lib, &format!(".{version}.")).map_err(|e| fail(&lib, e))?;
+        let write = |(name, script): &(&str, &[u8])| {
+            let file = staged.join(name);
+            fs::OpenOptions::new().write(true).create_new(true).open(&file)?.write_all(script)?;
+            fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        };
+        let written = LIB.iter().try_for_each(write).and_then(|()| fs::rename(&staged, &installed));
+        if written.is_err() {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        match written {
+            Err(e)
+                if !matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty) =>
+            {
+                return Err(fail(&installed, e));
+            }
+            _ => {}
+        }
+    }
+    say(installed.as_os_str().as_bytes())
+}
+
+/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir`.
+fn unique(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut random = sys::open("/dev/urandom", false)?;
+    loop {
+        let mut bits = [0; 6];
+        random.read_exact(&mut bits)?;
+        let name: String = bits
+            .iter()
+            .map(|bit| char::from(SIGNS.get(usize::from(*bit) % SIGNS.len()).copied().unwrap_or(b'x')))
+            .collect();
+        let folder = dir.join(format!("{prefix}{name}"));
+        match DirBuilder::new().mode(0o700).create(&folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => return made.map(|()| folder),
+        }
+    }
 }
 
 /// The default session's directory, the one a name is a name in: `$XDG_RUNTIME_DIR/fux`; else
@@ -298,6 +365,7 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
         Some("dir") => say(session()?.as_os_str().as_bytes()),
         Some("start") => return start(rest),
         Some("wait") => wait(rest),
+        Some("lib") if rest.is_empty() => lib(),
         Some("view") => {
             let wrong = "view takes a workspace, by its name or its directory, and then perhaps the keys' directory";
             let ([] | [_] | [_, _]) = rest else { return Err(wrong.into()) };
@@ -308,8 +376,7 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
             std::io::stdin().is_terminal().then_some(()).ok_or(view::NO_TERMINAL)?;
             let workspace = if named.starts_with(['/', '.']) { made(&workspace)? } else { workspace };
             let name = workspace.file_name().and_then(|name| name.to_str()).filter(|name| is_name(name));
-            let config = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")));
-            let keys = rest.get(1).map(PathBuf::from).or_else(|| config.map(|config| config.join(FOLDER).join("keys")));
+            let keys = rest.get(1).map(PathBuf::from).or_else(|| config().map(|config| config.join("keys")));
             let keys = keys.map(|keys| std::path::absolute(&keys).unwrap_or(keys));
             let (Some(session), Some(name), Some(keys)) = (workspace.parent(), name, keys) else {
                 return Err(format!("{}: {wrong}", workspace.display()).into());

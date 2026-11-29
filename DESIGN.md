@@ -45,6 +45,8 @@ Three crates in one workspace; the two beside the program name nothing of it, an
 - `fuxix/` owns the Unix FFI: the pty, `poll`, opens that do not wait, a signal, raw mode that is put back when dropped.
 - `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files. `layout.rs` places the panes.
 - `view.rs` draws them and `keys.rs` names keys for the scripts in `keys/`.
+- `lib/` is fux's own scripts (`here`, `text`, `close`, `held`), embedded by `build.rs` and installed by `fux lib`
+  as `CONFIG/lib/V/`: the sh and perl readers of the format, which key scripts call as `"$(fux lib)"/NAME`.
 - `main.rs` dispatches commands. Run `./sizes.sh` for the current line counts, crate by crate.
 
 ## How it works

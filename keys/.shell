@@ -3,8 +3,8 @@
 # COMMAND), and when that has ended, the removal of the pane's own folder. That a
 # pane closes when its shell exits is this script's doing, not fux's.
 # SESSION is the session's directory. Which folder is this pane's is asked when the shell has
-# ended, of `.here` beside this script (it needs perl): the pane as it is called by then, so one
-# that was given another name meanwhile closes too. Where `.here` finds none, the folder stays,
+# ended, of fux's `here` (`"$(fux lib)"/here`, which needs perl): the pane as it is called by then, so
+# one that was given another name meanwhile closes too, by fux's `close`. Where `here` finds none, the folder stays,
 # and the pane's `state` is how the shell ended.
 # This script killed outright never gets there: the folder stays for the close key.
 s=$1; [ $# -eq 0 ] || shift
@@ -13,16 +13,8 @@ code=$?
 # (A program that could not be run at all has said why: that stays to be read.
 # One that is there to run has run, and 126 or 127 is its own: a shell's last command's, say.)
 case $code in 126 | 127) [ -x "$(command -v "${1:-${SHELL:-sh}}" 2> /dev/null)" ] || { echo "it could not be run: Enter closes this pane"; read -r _; } ;; esac
-here=$("$(dirname "$0")/.here" "$s" 2>/dev/null) || exit $code
-# Its folder leaves its workspace in one step, as the close key takes it (`C-b x y`), into a
-# dot-named folder of its session that is this script's alone: what is removed there is this
-# pane, whatever has its name by then. (One that cannot be moved stays.)
-gone=$(mktemp -d "${here%/*/*}/.closed.XXXXXX" 2>/dev/null) || exit $code
-mv "$here" "$gone/pane" 2>/dev/null
-# (The holder may write a file into it in the moment it is emptied, and `rm`
-# then finds it "not empty": so once more, a few times, without a word.)
-n=0
-while [ -e "$gone" ] && [ $n -lt 20 ]; do
-  rm -rf "$gone" 2>/dev/null || sleep 0.05
-  n=$((n + 1))
-done
+lib=$(fux lib 2>/dev/null) && here=$("$lib/here" "$s" 2>/dev/null) || exit $code
+# Its folder leaves its workspace in one step, as the close key takes it (`C-b x y`): what is
+# closed is this pane, whatever has its name by then. (One that cannot be moved stays.)
+"$lib/close" "$here" 2>/dev/null
+exit $code
