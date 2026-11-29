@@ -14,7 +14,7 @@ The rules have no exceptions. fux writes no name that is not a row in §2.
 4. **`generation` brackets the holder.** If two reads of `generation` give the same even number, the holder changed nothing in its folder between them. It makes `generation` even only after every change of a round has succeeded.
 5. **The lock is life.** A holder lives exactly as long as it holds the exclusive `flock` on its pane folder. No file says "running".
 6. **`run` is the commit of birth.** A folder is a pane only once `run` holds 32 lowercase hex digits and a newline. `main/`, `in`, `ctl`, `generation` and `holder` exist before `run` does.
-7. **The holder stays in its folder.** It writes only inside its pane folder and reads nothing outside it.
+7. **The holder stays in its folder:** it writes only inside its pane folder and reads no other name of fux's.
 
 ## 2. The tree and its names
 
@@ -33,9 +33,9 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 
 | Name | T | Writer | When | Lifetime | Grammar | A reader may conclude · absence |
 |---|---|---|---|---|---|---|
-| `keys/` | d | `fux view` | When it is absent: the defaults | For ever; fux never touches it again | A file `keys/KEY` (0755) is the script the viewer runs when KEY is pressed; every other key goes to the shown pane. A folder is data for scripts (the default menu reads `keys/C-b/` as a menu: a file is a key's script, a folder a submenu). A dot-file is a helper run by path, never bound to a key | The user's bindings. The viewer reads only `keys/KEY` files; it knows no chords or menus. No: the next `fux view` writes the defaults |
+| `keys/` | d | `fux view` | When it is absent: the defaults | For ever; fux never touches it again | A file `keys/KEY` (0755) is the script the viewer runs when KEY is pressed; every other key goes to the shown pane. A folder is data for scripts (the default menu reads `keys/C-b.d/` as a menu: a file is a key's script, a folder a submenu). A dot-file is a helper run by path, never bound to a key | The user's bindings. The viewer reads only `keys/KEY` files; it knows no chords or menus. No: the next `fux view` writes the defaults |
 | `keys/.shell .new-shell .empty .edit .pick` | f | `fux view` | With `keys/` | The user's | sh | The user's policy. `.empty` is what the viewer runs for an empty workspace. `.editor` is the user's own and is never written |
-| `keys/C-b` and `keys/…/.about`, `keys/…/.repeat` | f | `fux view` | With `keys/` | The user's | `keys/C-b` runs `"$(fux lib)"/menu` on `keys/C-b/`. `.about`: a caption line, then optionally `# group: NAME`; `.repeat`: may be empty | Read by `lib/menu`, not by the viewer: a folder's caption and heading; `.repeat` present: the menu stays open for the next key. A key script's caption is its line 2 after `# `, its heading line 3 `# group: NAME` |
+| `keys/C-b` and `keys/…/.about`, `keys/…/.repeat` | f | `fux view` | With `keys/` | The user's | `keys/C-b` runs `"$(fux lib)"/menu` on `keys/C-b.d/`. `.about`: a caption line, then optionally `# group: NAME`; `.repeat`: may be empty | Read by `lib/menu`, not by the viewer: a folder's caption and heading; `.repeat` present: the menu stays open for the next key. A key script's caption is its line 2 after `# `, its heading line 3 `# group: NAME` |
 | `lib/V/` | d | `fux lib` only **(chosen)** | When absent, by §3.8 | For ever; never rewritten or swept | V = crate version, `-`, 8 hex digits of a hash of the scripts | Complete scripts for build V. No: never written, or the write failed |
 | `lib/V/here text close held menu` | f 0755 | the same | With `lib/V` | With `lib/V` | `here [SESSION]` prints the pane it runs in · `text PANE FILE [MARKS]` writes the pane's text and prints the line offset; exits 0 whole, 2 torn but written, 1 failed **(chosen)** · `close PANE` (§3.4) · `held DIR` exits 0 held, 1 free, 2 cannot tell · `menu FOLDER` (§3.7) | fux's sh and perl readers of FORMAT 2. To override one, copy it into `keys/` and bind the copy |
 | `lib/.V.XXXXXX/` | d | the same | While `lib/V` is written | Renamed or removed; a crash leaves it | – | Nobody's |
@@ -75,13 +75,13 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 4. The holder checks that its stdin is its working directory. It then makes `main/`, opens a pty, and makes `in` and `ctl`.
 5. It writes `generation` = 1, then `holder`, then `run`. Birth is committed.
 6. It spawns the program on the pty, in its own session. If that fails, it logs why, removes the FIFOs and exits 127 (not found) or 126. The folder keeps a `run` with no `pid` and no `state`, so readers see it as lost **(chosen)**.
-7. It writes `pid`, then runs the first round, which ends at `generation` = 2. The holder prints one line, and `fux start` prints the folder's path. `fux start` exits with the holder's code.
+7. It writes `pid`, then tries the first round, which ends at `generation` = 2. The holder prints its line once the first round has been tried; a failed first round is retried like any round. `fux start` then prints the folder's path. `fux start` exits with the holder's code.
 
 **3.2 Round** (the holder)
 1. Make `generation` odd.
 2. Append to `history` the rows that scrolled off. If it passed 4 MiB, rotate it.
 3. Rename each changed file into place, in this order: `title marks marks.dropped size modes state`, then the screen files (fill `alt/` before `shown` turns to it), then `shown`, then remove a left `alt/`, then `clipboard cwd notice`. In the last round, after the program's end, also remove `in` and `ctl` **(chosen)**.
-4. Make `generation` even only if every write succeeded. Otherwise it stays odd, and the holder tries again within 2 s.
+4. Make `generation` even only if every write succeeded. Otherwise it stays odd, and the holder tries again within 2 s. The last round is not tried again: a holder whose last round fails exits, and readers see it as at a death (§3.5).
 
 **3.3 Committed read** (`lib/text`, `fux wait`'s readers, and any script)
 1. Read `run` (R1). If it is not valid, stop: this is not a pane.
@@ -98,7 +98,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
    3. `rm G/pane/in`. Then open `ctl` for writing, `rm` it, and write `\n`.
    4. Detached from the pane's session, so the hangup cannot stop it **(chosen)**: `fux wait G/pane`, then `rm -rf G`.
 3. The holder wakes, finds no `ctl`, and exits without writing `state` **(chosen)**. The kernel then hangs up the program.
-4. `fux wait DIR` refuses a folder with no valid `run`. Otherwise it takes a blocking shared lock and prints `pid N` (0 if `pid` is absent) and `state S` (`lost` if `state` is absent).
+4. `fux wait DIR` refuses a folder with no valid `run`. Otherwise it takes a blocking shared lock and prints `pid N` (0 if `pid` is absent) and `state S` (`lost` if `state` is absent). If `generation` is odd once it has the lock, it prints `state lost`: a torn read certifies nothing.
 
 **3.5 Death** (kill -9, a crash, a reboot)
 1. The kernel releases the lock and closes the master, which hangs up the program's session.
@@ -114,7 +114,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 5. `show DIR` shows the pane DIR full screen, wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; then the viewer shows the focused tab again. It is how every UI of fux's own or the user's is a script: a menu, a picker, a whole other view.
 6. A new pane is not focused until a script says `pane NAME`. If the focused pane goes, focus moves to the next tab, else to the last. If there is no tab, the viewer runs `keys/.empty`.
 
-**3.7 The default menu** (`lib/menu FOLDER`, run by `keys/C-b`)
+**3.7 The default menu** (`lib/menu FOLDER`, run by `keys/C-b` on `keys/C-b.d/`)
 1. Make `.ui.XXXXXX/` in the session, and start in it a pane running the menu: it draws FOLDER's entries (each file's caption and heading, each folder's `.about`, `…` for a folder) and reads one key.
 2. Print `show` with that pane's path, and wait for it to end.
 3. The pane prints the chosen entry and ends. A file: run it, here, in this key script's `N/`, so it has the same links and its lines reach `ctl`. A folder: go back to 1 with it. A key with no entry: nothing.
@@ -122,7 +122,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 
 **3.8 lib install** (`fux lib`, which key scripts call as `"$(fux lib)"/NAME` **(chosen)**)
 1. P = `CONFIG/lib/V`. If P exists, print P and exit 0. It is never compared or rewritten.
-2. `mkdir -p CONFIG/lib`, then S = `mkdtemp lib/.V.XXXXXX`. Write the four scripts from the binary into S.
+2. `mkdir -p CONFIG/lib`, then S = `mkdtemp lib/.V.XXXXXX`. Write the five scripts (`here text close held menu`) from the binary into S.
 3. Rename S to P. If P appeared meanwhile (EEXIST or ENOTEMPTY), another writer won: remove S.
 4. On any failure, remove S and exit 1. Otherwise print P.
 
@@ -164,7 +164,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - A committed read uses `run` plus an even `generation`, and a torn read is final.
 - `.view.PID` became `.view.XXXXXX` (mkdtemp).
 - `history` is append-only.
-- `lib/` holds only `here text close held`, in `lib/V`.
+- `lib/` holds only `here text close held menu`, in `lib/V`.
 - The dot-name rule is worded with no exception. That is possible because the holder's `.F.new` files are not facts.
 
 **Chosen** (where decisions-v2 left a detail open):
@@ -179,7 +179,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
   - names may not start with `-`, and there is no reserved-word list;
   - `lib/V` is written by `fux lib` only, and there is no `N/lib` link: scripts call `"$(fux lib)"`;
   - lib staging is `lib/.V.XXXXXX` (mkdtemp);
-  - a menu is a pane: `keys/C-b` runs `lib/menu`, which shows a pane of its own through `show DIR`; `.about`, captions and `.repeat` are its data (owner's choice).
+  - a menu is a pane: `keys/C-b` runs `lib/menu` on `keys/C-b.d/`, which shows a pane of its own through `show DIR`; `.about`, captions and `.repeat` are its data (owner's choice).
 - **Holder:**
   - the holder appends to `log` only while `generation` is odd, so rule 4 needs no exception;
   - the holder removes `in` and `ctl` inside its last round.
