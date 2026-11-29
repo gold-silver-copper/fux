@@ -180,10 +180,14 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     made.map_err(|e| format!("{}: {e}", session.display()))?;
     if !keys.exists() {
         for (name, script) in keys::DEFAULT {
-            let path = keys.join(name);
-            let made = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, script));
-            let made = made.and_then(|()| {
-                fs::set_permissions(&path, fs::Permissions::from_mode(if name.contains("/.") { 0o644 } else { 0o755 }))
+            let (path, mode) = (keys.join(name), if name.contains("/.") { 0o644 } else { 0o755 });
+            // (Each is put together under a dot-name beside it, with its mode, and given its name.)
+            let new = crate::staging(&path);
+            let made = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| {
+                crate::write_new(&new, script.as_bytes())
+                    .and_then(|()| fs::set_permissions(&new, fs::Permissions::from_mode(mode)))
+                    .and_then(|()| fs::rename(&new, &path))
+                    .inspect_err(|_| _ = fs::remove_file(&new))
             });
             made.map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -192,7 +196,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     let ctl = sys::fifo(own.0.join("ctl")).map_err(|e| format!("{}: {e}", own.0.display()))?;
     // (Where it was started: a new shell that has no pane to follow starts there.)
     let cwd = std::env::current_dir().map(|cwd| [cwd.as_os_str().as_encoded_bytes(), b"\n"].concat());
-    let _ = cwd.and_then(|cwd| fs::write(own.0.join("cwd"), cwd));
+    let _ = cwd.and_then(|cwd| crate::replace(own.0.join("cwd"), &cwd));
     let restore = sys::raw_mode(tty.try_clone().map_err(|e| e.to_string())?, LEAVING);
     let restore = restore.map_err(|e| format!("cannot set the terminal: {e}"))?;
     let (out, queue) = mpsc::channel::<String>();
