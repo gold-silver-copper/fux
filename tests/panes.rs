@@ -2945,6 +2945,16 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
     until("the next tab is shown whole", || screen().starts_with("i-am-a") && fact(&a, "size") == "70 20");
     send(&view.join("in"), "typed\r");
     until("what is typed goes to the tab shown", || read(&a.join("shown/screen")).contains("\ntyped\n"));
+    // The cursor is drawn where the shown pane's screen has it.
+    let cursors = || (fact(&view, "shown/cursor"), fact(&a, "shown/cursor"));
+    until_or(
+        "the viewer draws the pane's cursor",
+        || format!(": {:?}", cursors()),
+        || {
+            let (drawn, pane) = cursors();
+            drawn == pane && pane.contains(" shown ") && !pane.starts_with("0 ")
+        },
+    );
     // Only the pane shown is asked to take another size; a hidden one keeps its own.
     send(&view.join("ctl"), "resize 60 15\n");
     until("the tab shown has the new size", || fact(&a, "size") == "60 15");
