@@ -881,10 +881,7 @@ impl View {
         }
         self.from = (!resize_pending).then_some(from);
         // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
-        let hint = match self.keys.join("C-b/c").is_file() {
-            true => format!("no panes in {}: C-b c starts a shell", self.workspace),
-            false => format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display()),
-        };
+        let hint = format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display());
         let note = if current.is_none() && self.message.is_empty() { &hint } else { &self.message };
         if !note.is_empty() {
             let last = h.saturating_sub(1);
