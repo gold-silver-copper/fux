@@ -165,7 +165,7 @@ Surest: make the command the pane's program. `fux wait DIR` returns when the pan
 is gone, and prints `pid N` and `state ...` as the files have them: the exit code is in that
 line (fux wait itself exits 0). A holder whose program ended wrote `state`, and its last screen,
 first; one that was killed did not, and `state lost` is what you
-get (and `pid 0` where the program never ran). The pane stays.
+get (also at an odd generation: a round it never ended) (and `pid 0` where the program never ran). The pane stays.
     J=$(fux start agent-demo/ls -- sh -c 'ls /; exit 3')
     code=$(fux wait "$J" | sed -n 's/^state exited //p'); echo "exit code $code"
     whole "$J"                                # all it printed
