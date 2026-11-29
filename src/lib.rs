@@ -246,12 +246,10 @@ fn start(args: &[OsString]) -> Result<(), Failed> {
     // The lock on the pane's directory is the proof that a holder lives: the kernel drops it when the holder is
     // gone, however it went. We take it here and the holder inherits it, and the directory with it: entered
     // first, it is the one that is locked and the one the holder works in, even if it is renamed meanwhile.
-    let lock = std::env::set_current_dir(&dir).and_then(|()| sys::open(".", false)).map_err(|e| fail(&dir, e))?;
-    let started = match lock.try_lock() {
-        Ok(()) => launch(&cwd, lock, out, sections.next().unwrap_or_default()),
-        // (Of a folder made a moment ago: whoever looked at it in that moment has its lock.)
-        Err(_) => Err("its folder is locked by another".into()),
-    };
+    // (Blocking: whoever looked at the folder in the moment since it was made holds a shared lock for a moment.)
+    let entered = std::env::set_current_dir(&dir).and_then(|()| sys::open(".", false));
+    let lock = entered.and_then(|lock| lock.lock().map(|()| lock)).map_err(|e| fail(&dir, e))?;
+    let started = launch(&cwd, lock, out, sections.next().unwrap_or_default());
     started.map_err(|Failed(code, why)| Failed(code, format!("{}: {why}", dir.display())))?;
     Ok(say(dir.as_os_str().as_bytes())?)
 }
