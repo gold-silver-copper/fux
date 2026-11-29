@@ -152,7 +152,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         // (Looked at before the end takes the folder away; a test that is failing says that, not this.)
         let config = self.root().join("config/fux");
-        let strangers = if std::thread::panicking() { Vec::new() } else { world::closed_world(&self.0, Some(&config)) };
+        let strangers =
+            if std::thread::panicking() { Vec::new() } else { world::closed_world(&self.0, Some(&config), false) };
         let mut wrong = self.end();
         wrong.extend(strangers);
         sessions().retain(|session| session.0 != self.root());
@@ -3353,8 +3354,24 @@ fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
         start.end();
         panes.push(pane);
     }
-    let wrong = world::closed_world(&session.0, Some(&session.root().join("config/fux")));
+    let wrong = world::closed_world(&session.0, Some(&session.root().join("config/fux")), true);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A dot-name planted in one of those panes is a stranger to this check; in a script's own pane
+    // (`.ui.X/`) or a closed one, to every check.
+    let (ui, closed) = (session.0.join(".ui.STRAY1"), session.0.join(".closed.STRAY1"));
+    let planted = [panes[0].join(".stray"), ui.join("p/.stray"), closed.join("pane/.stray")];
+    for stray in &planted {
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        fs::write(stray, "").unwrap();
+    }
+    for (strict, found) in [(true, 3), (false, 2)] {
+        let wrong = world::closed_world(&session.0, None, strict).join("\n");
+        let named = planted.iter().filter(|stray| wrong.contains(&*stray.to_string_lossy())).count();
+        assert_eq!((named, wrong.lines().count()), (found, found), "strict {strict}: {wrong}");
+    }
+    fs::remove_file(&planted[0]).unwrap();
+    fs::remove_dir_all(ui).unwrap();
+    fs::remove_dir_all(closed).unwrap();
     for pane in panes {
         let waited = session.fux().arg("wait").arg(&pane).run();
         let said = String::from_utf8_lossy(&waited.stdout).into_owned();

@@ -178,7 +178,7 @@ fn carries(me: &Path, root: &Path) -> Result<(), String> {
     check(folder.try_lock_shared().is_ok(), "the lock is still held after the holder has gone".into())?;
 
     // What the pane left, in its workspace of the test's folder, is fux's: every name in its place.
-    let wrong = world::closed_world(root, None);
+    let wrong = world::closed_world(root, None, true);
     check(wrong.is_empty(), wrong.join("\n"))?;
 
     // The usage names fux, whatever the program is: after the program's own word it reads as it is typed.

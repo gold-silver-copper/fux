@@ -4,7 +4,8 @@
 //! patterns §2 documents, each with what it holds: `.view.X/` (`ctl`, `cwd`, `N/` with its links),
 //! `.ui.X/` (a workspace), `.closed.X/` (`pane`), `.text.X` and `.pick.X` (files), `.F.new` (a name of
 //! that place, being written), and in CONFIG `lib/V/` and `lib/.V.X/` (the scripts). Any other dot-name
-//! is a test's own scratch, and passed over: in a session, a workspace and a pane only.
+//! is a test's own scratch, and passed over: in a session and a workspace, and in a pane of a workspace
+//! unless the check is `strict`. A pane of `.ui.X/` or `.closed.X/` has no scratch of a test's.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,17 +24,17 @@ struct World {
 }
 
 /// What is wrong in a session (and in the config folder, if one is given): each name that is not
-/// fux's in its place, by its path.
-pub fn closed_world(session: &Path, config: Option<&Path>) -> Vec<String> {
+/// fux's in its place, by its path. `strict`: no pane has a test's scratch.
+pub fn closed_world(session: &Path, config: Option<&Path>, strict: bool) -> Vec<String> {
     let mut world = match World::of(FORMAT) {
         Ok(world) => world,
         Err(why) => return vec![format!("FORMAT.md §2: {why}")],
     };
     for (name, path) in entries(session) {
         match name.as_str() {
-            _ if !name.starts_with('.') => world.workspace(&path),
+            _ if !name.starts_with('.') => world.workspace(&path, strict),
             _ if made(&name, ".view.") => world.view(&path),
-            _ if made(&name, ".ui.") => world.workspace(&path),
+            _ if made(&name, ".ui.") => world.workspace(&path, true),
             _ if made(&name, ".closed.") => world.closed(&path),
             _ if made(&name, ".text.") || made(&name, ".pick.") => {
                 if !path.is_file() {
@@ -100,16 +101,17 @@ impl World {
     }
 
     /// A workspace (or a script's own, `.ui.X/`): its entries are panes.
-    fn workspace(&mut self, dir: &Path) {
+    fn workspace(&mut self, dir: &Path, strict: bool) {
         if !dir.is_dir() {
             return self.stranger(dir, "a file where a workspace would be");
         }
         for (_, path) in entries(dir).into_iter().filter(|(name, _)| !name.starts_with('.')) {
-            self.pane(&path);
+            self.pane(&path, strict);
         }
     }
 
-    fn pane(&mut self, dir: &Path) {
+    /// A pane: its rows, and those being written; and a test's scratch, unless `strict`.
+    fn pane(&mut self, dir: &Path, strict: bool) {
         if !dir.is_dir() {
             return self.stranger(dir, "a file where a pane would be");
         }
@@ -117,7 +119,7 @@ impl World {
             match staged(&name) {
                 Some(staged) if !self.pane.iter().any(|row| row == staged) => self.stranger(&path, "a staging name"),
                 Some(_) => {}
-                None if name.starts_with('.') => {}
+                None if name.starts_with('.') && !strict => {}
                 None if !self.pane.contains(&name) => self.stranger(&path, "a name in a pane"),
                 None if name == "main" || name == "alt" => self.screen(&path),
                 None => {}
@@ -151,7 +153,7 @@ impl World {
     fn closed(&mut self, dir: &Path) {
         for (name, path) in entries(dir) {
             match name.as_str() {
-                "pane" => self.pane(&path),
+                "pane" => self.pane(&path, true),
                 _ => self.stranger(&path, "a name in a closed pane's folder"),
             }
         }
