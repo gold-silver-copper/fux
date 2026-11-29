@@ -6,7 +6,7 @@ fux is a view over the filesystem and pane daemons. Everything else follows.
 
 - **What exists.** A session directory. In it, workspaces: folders. In a
   workspace, panes: folders, each kept by one holder process for as long as
-  its program runs, and a `layout` file. Viewers: processes that read all of
+  its program runs. Viewers: processes that read all of
   this. Key scripts: files.
 - **One source of truth for each fact.** What a terminal shows: the holder's
   emulator, published as a folder for each of its two screens (`main/`
@@ -14,27 +14,24 @@ fux is a view over the filesystem and pane daemons. Everything else follows.
   in each. Which of them is drawn: the link `shown` (that `alt/` is there
 says the same in the same round, of the program). Whether a pane lives:
   the kernel's lock on its directory, held by its holder. Which run of a
-  program a folder is of: its `run`, written once. Which panes exist:
-  the folders. Where they are drawn and which has the keys: the `layout`
-  file. What a key does: the file of its name. Whether the pane's files
+  program a folder is of: its `run`, written once. Which panes exist, and in which order they are tabs:
+  the folders and the time of their `run`. Which tab a viewer shows: that viewer's
+  memory, and nobody else's. What a key does: the file of its name. Whether the pane's files
   agree: that `generation` is even. A name is a thing and never a role:
   `main/screen` is the main screen whichever is drawn, and a fact counts in
   the numbering of the thing it is of (the marks in the pane's text). In the code as in the
   files: no field mirrors another, and what is kept of a file is kept under
   that file's stamp and read again when the stamp changes.
-- **What is derived.** The viewer's picture, from the screens and the layout.
-  The layout's panes, from the folders (a folder it does not place gets a
-  tab; a name with no folder is dropped). The menu, from the keys directory.
+- **What is derived.** The viewer's picture, from the screen of the pane it shows.
+  Its tabs, from the folders. The menu, from the keys directory, by a script.
 - **What changes it, and who may.** A program writes to its terminal. Anyone
-  writes to `in` and `ctl`, makes, renames and removes folders, edits
-  `layout`. Nothing is asked of a server, because there is none.
+  writes to `in` and `ctl`, makes, renames and removes folders. Nothing is asked of a server, because there is none.
 - **What makes a change correct.** A file is replaced in one rename, so it
   is always whole; `shown` too. `generation` is odd from the first change of
   a round of writing to its last, so files read between two looks at the
   same even number are of one round. History is appended before the screens
   that no longer show those lines, and holds whole lines: one that never
-  ends is ended there, in the text's numbering too. A layout edit is read, change, rename, under a
-  lock on the workspace folder. A pane's name is claimed by `mkdir`, and
+  ends is ended there, in the text's numbering too. A pane's name is claimed by `mkdir`, and
   the pane by the lock on its folder.
 
 ## The parts
@@ -43,8 +40,8 @@ Three crates in one workspace; the two beside the program name nothing of it, an
 
 - `fux-vt/` emulates the terminal (`lib.rs`, `width.rs`).
 - `fuxix/` owns the Unix FFI: the pty, `poll`, opens that do not wait, a signal, raw mode that is put back when dropped.
-- `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files. `layout.rs` places the panes.
-- `view.rs` draws them and `keys.rs` names keys for the scripts in `keys/`.
+- `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files.
+- `view.rs` shows them as tabs and `keys.rs` names keys for the scripts in `keys/`.
 - `main.rs` dispatches commands. Run `./sizes.sh` for the current line counts, crate by crate.
 
 ## How it works
@@ -92,12 +89,13 @@ folder made by hand they may still disagree: the viewer takes the rows that
 are there and keeps the cursor inside them). It sets the
 outer terminal's cursor-key and keypad modes to the focused program's, so key
 bytes pass through untouched; mouse reports it asks for in the SGR form, and
-gives the program in its own, counted from the tile's corner.
+gives the program in its own.
 
-**Keys.** The viewer names each key and looks for a file of that name in the
-keys directory (or the open menu's directory). The layout is changed by the
-scripts through `fux layout`, an edit of the file; the viewer sees the file
-change like anyone else.
+**Keys.** The viewer names each key and runs the file of that name at the top
+of the keys directory; every other key goes to the pane shown. A script's
+lines on the viewer's FIFO say which tab or pane to show. A menu is a script
+(`lib/menu`) that starts a pane of its own in a dot-named workspace and asks
+the viewer to `show` it: the viewer knows no chords and draws no menus.
 
 ## What it deliberately has not
 
