@@ -3379,6 +3379,28 @@ fn a_start_waits_for_a_shared_lock_taken_between_its_claim_and_its_lock() {
     panic!("the racer never took the lock first");
 }
 
+/// `lib/text PANE FILE`, fux's reader of a pane's text: how it ended.
+fn text_of(session: &Session, pane: &Path) -> std::process::ExitStatus {
+    let mut text = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
+    text.arg(pane).arg(session.0.join(".text")).stdout(Stdio::null()).ended()
+}
+
+#[test]
+fn a_read_of_a_pane_whose_holder_died_in_a_round_is_torn() {
+    // A holder killed while `generation` was odd: no read of its files is ever whole.
+    let session = Session::new("torn");
+    let pane = session.start("p", &["sh", "-c", "echo r''eady; exec cat"]);
+    until("the program has printed", || read(&pane.join("shown/screen")).contains("ready"));
+    let status = read(&pane.join("status"));
+    let holder = status.lines().find_map(|line| line.strip_prefix("holder ")).unwrap().to_string();
+    assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
+    until("the holder is gone", || !alive(&holder));
+    // (As it had made `generation` odd for a round it never ended.)
+    fs::write(pane.join("generation"), "3\n").unwrap();
+    assert_eq!(text_of(&session, &pane).code(), Some(2));
+    assert!(read(&session.0.join(".text")).contains("ready"), "a torn read is still written");
+}
+
 #[test]
 fn two_files_of_a_pane_that_floods_are_read_as_of_one_moment() {
     // Line n of the pane's text (from 0) is the number n + 1: the screen's first row reads one more
