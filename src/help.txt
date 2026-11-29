@@ -4,8 +4,8 @@ top to bottom: they are run as written by tools/help-agents.sh. Names here (agen
 examples: choose your own.
 
 WHAT THERE IS
-A pane is a directory. One small process (its holder) runs a program, as a rule on a terminal
-of its own, and keeps the directory's files up to date. A workspace is a directory of panes. The
+A pane is a directory. One small process (its holder) runs a program on a terminal of its
+own, and keeps the directory's files up to date. A workspace is a directory of panes. The
 session directory holds the workspaces: $XDG_RUNTIME_DIR/fux, else ~/.cache/fux (the default
 session: `fux dir` prints it). fux reads no variable of its own and gives a pane's program none.
 A name always means one in the default session, wherever you type it; anything else is named
@@ -17,7 +17,7 @@ START A PANE
     P=$(fux start agent-demo/job -- sh)       # workspace agent-demo, pane job: prints $D/agent-demo/job
     ls "$D" "$D/agent-demo"                   # workspaces; the panes of one
 NAME is WORKSPACE/PANE (or PANE alone: the workspace main, ALSO WHEN YOU TYPE IT IN A PANE OF
-ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not - or layout. (A workspace may be a directory's path instead, one that begins with / or
+ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no . or - first. (A workspace may be a directory's path instead, one that begins with / or
 . : `fux start /some/where/job` puts the pane in /some/where, a session or not, and
 `fux start ./job` MAKES THE PANE'S FOLDER IN THE DIRECTORY YOU ARE IN. What is printed is the
 folder's own path, links followed.) No program after -- means $SHELL, else /bin/sh. The program gets the
@@ -163,8 +163,8 @@ text has a line end the program did not print, and `log` says so).
 RUN A COMMAND, GET ITS OUTPUT AND EXIT CODE
 Surest: make the command the pane's program. `fux wait DIR` returns when the pane's holder
 is gone, and prints `pid N` and `state ...` as the files have them: the exit code is in that
-line (fux wait itself exits 0). A holder whose program ended wrote `state`, and for a pane with a
-terminal its last screen, first; one that was killed did not, and `state lost` is what you
+line (fux wait itself exits 0). A holder whose program ended wrote `state`, and its last screen,
+first; one that was killed did not, and `state lost` is what you
 get (and `pid 0` where the program never ran). The pane stays.
     J=$(fux start agent-demo/ls -- sh -c 'ls /; exit 3')
     code=$(fux wait "$J" | sed -n 's/^state exited //p'); echo "exit code $code"
@@ -222,7 +222,7 @@ RESIZE, RENAME, RING, END
     echo kill > "$P/ctl"; fux wait "$P"       # hangs up the program: state killed 1, or exited N
 A renamed pane lives on under its new name. Move only within one filesystem.
 "$(fux lib)"/here [SESSION-DIRECTORY] prints the directory of the pane it is run in (`fux lib` installs
-fux's scripts, here, text, close and held, and prints their folder): it must be given the session's directory
+fux's scripts, here, text, close, held and menu, and prints their folder): it must be given the session's directory
 wherever that is not the default one, as nothing in a pane says which session it is in. It needs more than sh: the optional section below says what.
 `kill` hangs up (SIGHUP), as closing a terminal does. It does not remove the pane: the
 directory stays, with the last screen and state. It does not force: a program that
@@ -237,7 +237,9 @@ own number, and what it started is in it as a rule (a job-control shell's jobs a
     kill -TERM -"$p"; n=0
     while kill -0 -"$p" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 50 ] || break; sleep 0.1; done
     kill -0 -"$p" 2>/dev/null || echo "nothing of it is left"
-Removing a pane's directory ends the pane too (its holder sees it within 2 seconds).
+Removing a pane's directory ends the pane too (its holder sees its ctl gone within 2 seconds).
+"$(fux lib)"/close PANE-DIRECTORY ends one at once: the folder leaves its workspace, the holder
+leaves without writing state, the kernel hangs up the program, and the folder is removed after.
 `kill SIGNAL` (a number) has the holder, the program's parent, send the program's process group
 that signal, until it has seen the program end; no number read from a file is signalled.
 Ended with SIGTERM:
@@ -286,7 +288,7 @@ forms. A write that never waits and fails at once, saying why (512 bytes at most
     printf 'x' | send "$W/in"; printf 'x' | send "$X/in" || echo "refused at once"
 "not a FIFO", "No such file": the pane ended or is gone; "No such device or address": no
 holder reads, it is dead; "Resource temporarily unavailable": alive, its queue full. And
-alive by the lock the holder holds on the pane's directory, which no pid can fake (the keys'
+alive by the lock the holder holds on the pane's directory, which no pid can fake (fux's
 here and held, named under RESIZE, RENAME, use perl for that lock: "$(fux lib)"/held DIR exits 0
 held, 1 free, 2 cannot tell):
     locked() { perl -e 'use Fcntl ":flock"; open(D, "<", $ARGV[0]) or exit 1; exit(flock(D, LOCK_SH|LOCK_NB) ? 1 : 0)' "$1"; }

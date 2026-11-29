@@ -44,8 +44,9 @@ Three crates in one workspace; the two beside the program name nothing of it, an
 - `fuxix/` owns the Unix FFI: the pty, `poll`, opens that do not wait, a signal, raw mode that is put back when dropped.
 - `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files.
 - `view.rs` shows them as tabs and `keys.rs` names keys for the scripts in `keys/`.
-- `lib/` is fux's own scripts (`here`, `text`, `close`, `held`), embedded by `build.rs` and installed by `fux lib`
-  as `CONFIG/lib/V/`: the sh and perl readers of the format, which key scripts call as `"$(fux lib)"/NAME`.
+- `lib/` is fux's own scripts (`here`, `text`, `close`, `held`, `menu`), embedded by `build.rs` and installed by
+  `fux lib` as `CONFIG/lib/V/`: the sh and perl readers of the format and the default menu, which key scripts
+  call as `"$(fux lib)"/NAME`.
 - `main.rs` dispatches commands. Run `./sizes.sh` for the current line counts, crate by crate.
 
 ## How it works
@@ -102,7 +103,8 @@ the viewer to `show` it: the viewer knows no chords and draws no menus.
 
 ## What it deliberately has not
 
-No guard against `mv`, `rm` or `kill -9`; no staging folders, markers or sweeps;
+No guard against `mv`, `rm` or `kill -9`; no markers or sweeps (a dot-named folder a killed
+script or install leaves stays);
 no pane ids; no recipes or restart; no kill of process trees; no embedded
 language; no socket. See `DECISIONS.md` for why, and for which of the old
 fux's bugs this removes.

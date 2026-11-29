@@ -41,6 +41,7 @@ scripts" says where that is).
 | `fux dir` | prints the default session's directory: `$XDG_RUNTIME_DIR/fux`, else `~/.cache/fux` |
 | `fux start [PANE] [-- PROGRAM…]` | starts a pane and prints its directory, by the folder's own whole path. PANE is `NAME`, `WORKSPACE/NAME`, or `WORKSPACE/` or nothing for the first free number, 1 to 9999 (no workspace named: below); the workspace is a name or a directory's path (below). No program: `$SHELL`, else `/bin/sh`. A pane is one run: a name that is there is refused, whether its pane runs, has ended or never came up, and nothing of it is touched (`rm -r` the folder to start the name anew; a number is the first that is not there). When the system refused to start the program, `fux start` exits 127 if it said there is no such file (the program, the interpreter its `#!` names, a working directory that is gone) and 126 for any other error (not executable, a directory, no permission to enter the working directory); the folder stays, with a `log` that says why. Any other failure of `start` (a name taken, a bad name, the directory could not be printed) exits 1. |
 | `fux wait PANE-DIRECTORY` | refuses a folder with no valid `run` (no pane). Otherwise waits until the pane's holder is gone (a shared lock on the folder), then prints `pid N` (`0` if there is no `pid`) and `state S` (`lost` if there is no `state`). A holder that ended by itself wrote `state`, and its last screen, first (`log` says if it could not); one that was killed, or left through a close, or whose program could not be started, wrote none: `state lost`. Wait with this, not by watching `state`, before you read a program's last screen |
+| `fux lib` | installs fux's own scripts (`here`, `text`, `close`, `held`, `menu`) as `CONFIG/lib/V/` if that folder is not there, and prints it (below: "fux's own scripts"). Exits 1, printing nothing, when they could not be written |
 | `fux view [WORKSPACE [KEYS]]` | the viewer of a workspace, with the key scripts of the directory KEYS ("Keys are scripts" says which it is if none is named) |
 | `fux --help` | prints the command summary and the complete one-page guide (for people, scripts and agents): how to start a pane, type, read, wait, get a command's exit code, tell a live pane from a dead one and clean up, in plain sh, with the hazards said. It is `src/help.txt`, in the binary; its indented lines are run, in order, as one sh session by `tools/help-agents.sh` (CI, both systems; the perl section where perl is) |
 
@@ -80,9 +81,10 @@ the default session, without a word of warning. To mean another place, name it b
 renamed in one step; it is never compared, rewritten or swept) and prints the folder, so a
 script calls one as `"$(fux lib)"/NAME`. They are `here [SESSION]` (below), `text PANE FILE
 [MARKS]` (the pane's text, below; exits 0 when its read is whole, 2 when it is torn but written,
-1 when it failed), `close PANE` (below) and `held DIR` (exits 0 when a holder holds the folder's
-lock, 1 when it is free, 2 when that cannot be told). To change one, copy it into `keys/` and
-bind the copy. They need perl.
+1 when it failed), `close PANE` (below), `held DIR` (exits 0 when a holder holds the folder's
+lock, 1 when it is free, 2 when that cannot be told) and `menu FOLDER` (the default menu, under
+"The viewer"). To change one, copy it into `keys/` and bind the copy. All but `menu`, which is
+plain sh, need perl.
 
 **Which pane am I in** is a script's to say, from the files: `"$(fux lib)"/here` prints the
 folder of the pane it is run in, and fails, saying why, in none. It asks `ps` for its
@@ -117,7 +119,7 @@ folder.
 | `shown` | a link to `main` or to `alt` (relative, so it holds in a copy of the folder): the screen that is drawn. `cat shown/screen` is what the pane shows, `readlink shown` says which screen that is. Replaced in one step, as a file is: when a program takes the alternate screen, `alt/` is filled first and `shown` turned to it after; when it leaves, `shown` is turned back first and `alt/` removed after, with all that is in it (a reader standing in `alt/` then is told: "No such file or directory") |
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
 | `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
-| `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 0, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
+| `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 1, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
 | `size` | `COLS ROWS` (`read cols rows < size`) |
 | `cursor` (in a screen's folder) | `ROW COL shown\|hidden SHAPE`: that screen's cursor, row and column from 0, and the shape's number as a program sets it (0 to 6). Behind the alternate screen, `main/cursor` is the cursor saved for the main screen to come back to |
 | `modes` | one line of words, empty when none: how input is to be sent to the program. `appcursor`, `keypad`, `paste`, `focus` (it asked to be told when its pane gains and loses the keys), `mouse9`, `mouse1000`, `mouse1002` or `mouse1003` (the mouse reports the program asked for), `mousesgr` (their newer form), `keysN` (the keyboard flags in force for it, below) |
@@ -148,7 +150,7 @@ program's next output, a command on `ctl`, the program's end or (while `generati
 notice that a failed round did not write is lost, as history is; `log`
 says so for each round that failed.
 
-**The format's number** is 2 (`fux::FORMAT`, for a program that carries a pane's folder elsewhere and compares the fux at each end): it is raised when a reader of a folder written by the fux before would misread one written by this one (a file's meaning or shape changed, a file a reader needs is gone), and not when a file is added. No file in a pane says it: a pane kept by a holder of an older build has that build's files.
+**The format's number** is 2 (`fux::FORMAT`; [FORMAT.md](FORMAT.md) is that format): it is raised when a reader of a folder written by the fux before would misread one written by this one (a file's meaning or shape changed, a file a reader needs is gone), and not when a file is added. No file in a pane says it: a pane kept by a holder of an older build has that build's files.
 
 **Files that agree.** One file read by itself needs nothing more: it is
 whole, and of one moment. Two files read one after the other may be of two
@@ -245,7 +247,7 @@ fux's holder reads only so much between two screens (Bounds), which is what boun
 the frames a program can write. From run to run the key rows move by a millisecond and the flood by a few
 hundredths of a second.)
 
-The program of a pane with a terminal runs with `TERM=xterm-256color`, `TERM_PROGRAM=fux`,
+A pane's program runs with `TERM=xterm-256color`, `TERM_PROGRAM=fux`,
 `TERM_PROGRAM_VERSION` and `COLORTERM=truecolor`, in
 the directory `fux start` was run in, with the rest of that environment and
 the signals 1 to 31 at their defaults. Nothing in it names the pane: fux sets no variable
@@ -321,7 +323,7 @@ it sets is set all the same. From then on:
   (and tells DECRQSS so). With a background of its own every cell of the
   pane that has the default one has it, the blank ones too: each row of `screen.styled` is then as
   long as the pane is wide (the cell a wide character left empty at a
-  row's end among them), and the tile is that colour to its edges. The
+  row's end among them), and the pane is that colour to its edges. The
   plain `screen` and `history` have no colours and do not change;
 - the cursor's colour a program sets (OSC 12) is not kept in any file: the
   cursor is drawn in the terminal's own colour;
@@ -512,10 +514,10 @@ program asked for. When it does not ask, your terminal's own selection works as 
 fux adds nothing to stop these. What happens is what Unix does:
 
 - **Don't `rm -r` a pane you want.** The directory is the pane: its holder
-  notices within 2 seconds, hangs up the program and leaves. That is also how
-  to close one. `rm -r` of a workspace ends all its panes; a viewer that
-  shows it says that the folder is gone and stays, until you show it another
-  (`C-b w g`) or a new tab (`C-b c`) makes the folder again.
+  notices within 2 seconds (its `ctl` is gone) and leaves, and the kernel hangs
+  up the program. (`"$(fux lib)"/close` closes one at once.) `rm -r` of a
+  workspace ends all its panes; a viewer that shows it then has no tab, and runs
+  `keys/.empty`, whose default starts a shell there, making the folder again.
 - **Don't `mv` a live pane across filesystems** (that is a copy and an `rm`).
   Within one, the pane simply has the new name, in a tab of its own. A default shell pane that was
   moved still removes its folder when its shell ends, if it is still a pane of
@@ -692,7 +694,7 @@ A shell that does not mark its prompt, after its pane is made narrower: bash
 draws a long command you have not entered yet a second time below the first
 (it clears and redraws as if nothing had been wrapped anew; tmux shows the
 same). Ctrl-L or Enter tidies it. With prompt marks (OSC 133: the bash lines
-are with the `C-b C` key, above) it does not happen: while a command is
+are with the `C-b S-c` key, above) it does not happen: while a command is
 being typed, its line is not wrapped anew when the width changes (its rows
 are cut or padded where they are, as kitty and Ghostty do), and the shell's
 own redraw lands on it clean. That is done only where the line is surely the
@@ -704,14 +706,14 @@ no text is ever cut that the shell would not draw again.
 
 
 Of the mouse, the UTF-8 and urxvt report forms
-(1005, 1015: programs get the SGR form or the oldest one), dragging a line
-to resize, and any menu use;
+(1005, 1015: programs get the SGR form or the oldest one) and any use of the
+viewer's own;
 links (OSC 8: a link's text is drawn as any other text); reading the clipboard (setting it
 works); a colour by its name (`OSC 4;1;red`) and the colours xterm has past the cursor's (OSC 13 to 19); the visual bell, the printer codes and memory lock; left and right margins; line feed mode (`CSI 20 h`);
 more than ten
 parts in one character (a letter with twelve marks loses the last three,
 and the pane's `log` says so); prompts of the viewer's own (renaming a pane
-would be a script); a copy mode (`C-b c` is the
+would be a script); a copy mode (`C-b [` is the
 editor on the pane's text); Windows. `clear` clears the screen, not the
 `history` file (`CSI 3 J` is ignored).
 
