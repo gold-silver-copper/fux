@@ -3346,7 +3346,10 @@ fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
         match n % 4 {
             0 => {}
             1 => until("the first round is written", || generation() >= 2),
-            2 => until("rounds of the flood are written", || generation() >= 2 + 2 * n),
+            // (A round past the first, or the flood's end: a slow machine writes the flood in fewer rounds.)
+            2 => until("rounds of the flood are written", || {
+                generation() >= 4 || read(&pane.join("main/screen")).contains("flooded")
+            }),
             _ => until("the flood is over", || read(&pane.join("main/screen")).contains("flooded")),
         }
         let holder = fact(&pane, "holder");
