@@ -2730,7 +2730,13 @@ fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_a
     until("the program has ended", || fact(&pane, "state") == "exited 0");
     assert!(session.fux().arg("wait").arg(&pane).ended().success());
     // (The line was ended where history was put aside, and `log` says so each time.)
-    assert!(pane.join("history.1").exists() && read(&pane.join("log")).matches("was ended in history").count() == 2);
+    let ended = read(&pane.join("log")).matches("was ended in history").count();
+    assert!(
+        pane.join("history.1").exists() && ended == 2,
+        "history.1 {}, ended {ended} times, log {:?}",
+        pane.join("history.1").exists(),
+        read(&pane.join("log"))
+    );
     // The pane's text as the keys make it, and the marks' places in it.
     let text = session.0.join(".text");
     let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
