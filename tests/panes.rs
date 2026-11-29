@@ -62,7 +62,7 @@ fn deadline() -> Instant {
 ///
 /// Only those: no file of the session says whom to kill (a `status` there may be a test's own
 /// making, and name anything). A pane that was started another way (by a key's script, by
-/// `.restore`, by a `fux start` that a test runs as a command of its own and not through `start` or
+/// a `fux start` that a test runs as a command of its own and not through `start` or
 /// `started`) ends as panes did before: its holder finds the folder gone within two seconds and
 /// hangs up its program. None of the tests starts a program that ignores the hangup that way.
 fn end(session: &Path, started: &[Started], by: Instant) -> Vec<String> {
@@ -699,61 +699,6 @@ fn a_pane_that_is_moved_is_held_where_it_went_and_its_name_is_anothers_to_start(
     until("the first holder writes where its folder went", || read(&old.join("shown/screen")).contains("moved"));
     assert_eq!((read(&old.join("status")), read(&pane.join("status"))), (held.clone(), second.clone()));
     assert!(held != second && !read(&pane.join("shown/screen")).contains("moved"));
-}
-
-#[test]
-fn ended_panes_are_started_again_as_they_were() {
-    let session = Session::new("recipes");
-    fs::create_dir_all(&session.0).unwrap();
-    let keys = session.0.join(".keys");
-    assert!(
-        Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys")).arg(&keys).ended().success()
-    );
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-    let old = session.start("w/old", &["sh", "-c", "echo 'a needle in old'; seq 1 60; exec sleep 600"]);
-    // (The other's arguments: what a shell would expand, one with a blank in it, and one that is empty.)
-    let other = session.start("v/other", &["printf", "<%s>\\n", "*", "the-needle;$HOME", "two  words", ""]);
-    until("both have printed", || {
-        read(&old.join("history")).contains("needle") && read(&other.join("shown/screen")).contains("$HOME")
-    });
-    // A pane whose program has ended is started anew by `.restore`, from its `command` file: the
-    // program and its arguments as they were given, each ended by a zero byte, none of them split,
-    // expanded or lost. The folder of the run that is over goes, and what that run had printed is the
-    // new pane's `.before`. The pane that runs is left alone.
-    assert!(session.fux().arg("wait").arg(&other).ended().success());
-    let (was, runs) = (read(&other.join("status")), read(&old.join("status")));
-    assert!(was.ends_with("\ncommand printf <%s>\\n * the-needle;$HOME two  words \n"), "{was}");
-    assert_eq!(fs::read(other.join("command")).unwrap(), b"printf\0<%s>\\n\0*\0the-needle;$HOME\0two  words\0\0");
-    let printed = "<*>\n<the-needle;$HOME>\n<two  words>\n<>\n";
-    // (The session is named from where the script is run, as a login may name it: it is the same
-    // session after the script has gone to the pane's directory, here the home it is given.)
-    let (home, named) = (session.0.join("home"), session.0.file_name().unwrap());
-    fs::create_dir_all(&home).unwrap();
-    let restore = || {
-        let mut restore = session.command("sh");
-        restore.arg(keys.join(".restore")).arg(named).env("PATH", &path).env("HOME", &home);
-        restore.current_dir(session.0.parent().unwrap()).run()
-    };
-    // One whose program had no terminal is not: what it wrote is that run's record, and stays with it.
-    let job = start_out(&session, "v/job", "echo done");
-    assert!(session.fux().arg("wait").arg(&job).ended().success());
-    let restored = restore();
-    assert_eq!(String::from_utf8_lossy(&restored.stdout), "started v/other again\n", "{restored:?}");
-    assert_eq!(read(&job.join("out")), "done\n");
-    assert!(!home.join(named).exists(), "the pane was started in a session of that name under its own directory");
-    until("it has run again", || {
-        read(&other.join("status")) != was && read(&other.join("shown/screen")).starts_with(printed)
-    });
-    assert_eq!(read(&other.join(".before")).trim_end(), printed.trim_end());
-    assert_eq!(read(&old.join("status")), runs);
-    // Restored a second time, the pane has what both runs printed: the `.before` it had, then its own.
-    assert!(session.fux().arg("wait").arg(&other).ended().success());
-    assert_eq!(String::from_utf8_lossy(&restore().stdout), "started v/other again\n");
-    assert_eq!(read(&other.join(".before")).matches("<two  words>").count(), 2);
-    // Nothing of the script's is left in the session (a name with a dot first is nobody's pane).
-    let left = fs::read_dir(&session.0).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap());
-    assert_eq!(left.filter(|name| name.starts_with(".restore")).collect::<Vec<_>>(), [""; 0]);
 }
 
 #[test]
@@ -1450,18 +1395,6 @@ fn a_path_with_a_line_end_in_it_is_whole_to_the_keys_scripts() {
     stands("editor", &project);
     send(&view.join("in"), "\x02wn");
     stands("shell", &project);
-    // A pane that is over is started again where its program last said it was.
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-    let mut over = session.fux();
-    over.current_dir(session.root());
-    let over = session.started(over.arg("start").arg(shown.join("r/over")).args(["--", "sh", "-c", &notes("over")]));
-    assert!(session.fux().arg("wait").arg(&over).ended().success());
-    stands("over", session.root());
-    fs::write(over.join("cwd"), format!("{}\n", said.display())).unwrap();
-    let restored = session.command("sh").arg(keys.join(".restore")).arg(&shown).env("PATH", &path).run();
-    assert_eq!(String::from_utf8_lossy(&restored.stdout), "started r/over again\n", "{restored:?}");
-    stands("over", &said);
     // In that session `.here` finds the pane it is asked in, and a shell's pane closes when its shell
     // ends (`.shell` asks `.here` which folder to remove).
     let second = shown.join("main/2");
@@ -2936,27 +2869,6 @@ fn a_panes_status_names_its_holder_before_its_program_is_started() {
 }
 
 #[test]
-fn a_command_that_cannot_be_written_down_does_not_cost_the_pane_its_holder() {
-    // The program is started, and then what it runs cannot be written: here a file may have 8 KiB
-    // (`ulimit -f`, with the signal for it blocked, so that the write fails and nothing is killed)
-    // and the arguments are 16. The holder goes on holding, and its `log` says what is missing: a
-    // holder that left then left a program running that nothing kept.
-    let session = Session::new("norecord");
-    let blocks = "sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGXFSZ)); exec @ARGV";
-    let mut start = session.command("sh");
-    start.args(["-c", "ulimit -f 16 && exec perl -MPOSIX -e \"$0\" \"$@\"", blocks, env!("CARGO_BIN_EXE_fux")]);
-    start.env_remove("COLUMNS").env_remove("LINES");
-    let pane =
-        session.started(start.args(["start", "big", "--", "sh", "-c", "exec sleep 600", "sh", &"x".repeat(16 << 10)]));
-    let (status, log) = (read(&pane.join("status")), read(&pane.join("log")));
-    assert!(fact(&pane, "state") == "running" && status.lines().nth(1).is_some_and(|line| line.starts_with("pid ")));
-    assert!(log.contains("command") && log.contains("File too large"), "{log}");
-    assert!(!pane.join("command").exists() && pane.join("in").exists());
-    send(&pane.join("ctl"), "notify alive\n");
-    until("the holder still takes what it is told", || fact(&pane, "notice").ends_with(" alive"));
-}
-
-#[test]
 fn here_says_which_pane_a_program_is_in_and_believes_only_a_folder_a_holder_keeps() {
     let session = Session::new("here");
     let here = concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.here");
@@ -3097,83 +3009,6 @@ fn what_is_typed_right_after_the_new_workspace_key_goes_to_its_shell() {
         )
     };
     until_or("the letter is typed to the new shell", seen, || read(&shell.join("shown/screen")).contains('Z'));
-}
-
-#[test]
-fn a_restore_that_fails_leaves_the_run_before_whole_and_starts_the_others() {
-    let session = Session::new("unrestored");
-    let keys = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/keys"));
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    // Two ended panes: one whose program is gone by the time it is started again, and one that
-    // prints a word.
-    fs::create_dir_all(&session.0).unwrap();
-    let counts = session.0.join("counts");
-    fs::write(&counts, "#!/bin/sh\nseq 1 60\n").unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(&counts).ended().success());
-    let lost = session.start("w/lost", &[counts.to_str().unwrap()]);
-    let told = session.start("w/told", &["echo", "told"]);
-    for pane in [&lost, &told] {
-        assert!(session.fux().arg("wait").arg(pane).ended().success());
-    }
-    assert!(read(&lost.join("history")).contains("\n17\n") && read(&told.join("shown/screen")).trim() == "told");
-    let command = fs::read(lost.join("command")).unwrap();
-    fs::remove_file(&counts).unwrap();
-    // (Run as a login runs it: by the script's path, with no session named: it is the default one.)
-    // (A CDPATH that leads to the script's folder makes `cd` print where it went: the session is still one path.)
-    let restore = || {
-        let mut restore = session.command("sh");
-        restore.arg("keys/.restore").env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
-        restore.current_dir(env!("CARGO_MANIFEST_DIR")).env("CDPATH", env!("CARGO_MANIFEST_DIR"));
-        restore.run()
-    };
-    let restored = restore();
-    assert_eq!(String::from_utf8_lossy(&restored.stdout), "started w/told again\n");
-    assert_eq!(restored.status.code(), Some(1), "a start failed: whoever ran it is told so");
-    until_or(
-        "the pane started again has printed its word, after the one of the run before",
-        || read(&told.join("shown/screen")),
-        || read(&told.join("shown/screen")).trim() == "told" && read(&told.join(".before")).trim() == "told",
-    );
-    // The start that failed put nothing back: the run before is whole where the script says, and
-    // the name has the failed start's folder, with its `log` and no `command` (nothing ran there).
-    let said = String::from_utf8_lossy(&restored.stderr).into_owned();
-    let before = said.split("(the run before is in ").nth(1).and_then(|rest| rest.split(')').next()).map(PathBuf::from);
-    let before = before.unwrap_or_else(|| panic!("{said}"));
-    assert!(said.starts_with("w/lost: ") && said.contains("cannot start ") && before.starts_with(&session.0), "{said}");
-    assert!(read(&before.join("history")).contains("\n17\n") && read(&before.join("state")) == "exited 0\n");
-    assert_eq!(fs::read(before.join("command")).ok(), Some(command), "the run before lost its command");
-    assert!(read(&lost.join("log")).contains("cannot start ") && !lost.join("command").exists());
-    // So it is not tried again, and nothing more is moved (the other has ended once more by now).
-    assert!(session.fux().arg("wait").arg(&told).ended().success());
-    let again = restore();
-    assert_eq!(String::from_utf8_lossy(&again.stdout), "started w/told again\n");
-    assert!(again.stderr.is_empty() && read(&before.join("history")).contains("\n17\n"), "{again:?}");
-    assert!(again.status.success());
-    // With no `fux` to start anything with (a login whose PATH has none yet), nothing is moved: before,
-    // every pane that was over was moved aside, none was started, and the script ended well.
-    let tools = session.0.join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    let links =
-        "for tool in sh perl mktemp mv rm rmdir sed cat dirname; do ln -s \"$(command -v $tool)\" \"$0/$tool\"; done";
-    assert!(Command::new("sh").arg("-c").arg(links).arg(&tools).ended().success());
-    assert!(session.fux().arg("wait").arg(&told).ended().success());
-    let was = read(&told.join("status"));
-    let mut bare = session.command("sh");
-    bare.arg(keys.join(".restore")).arg(&session.0).env("PATH", &tools);
-    let none = bare.run();
-    assert!(none.status.code() == Some(1) && String::from_utf8_lossy(&none.stderr).contains("fux"), "{none:?}");
-    assert_eq!(read(&told.join("status")), was);
-    // Nor does it end well where it could move nothing: a session nothing can be made in (no place
-    // to put the run that is over). The pane is as it was, and whoever ran the script is told.
-    let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&session.0).ended().success());
-    mode("555");
-    if fs::write(session.0.join("probe"), "").is_ok() {
-        return mode("755"); // (Whoever may write anywhere, root, has no session it cannot move a pane in.)
-    }
-    let unmoved = restore();
-    mode("755");
-    assert!(unmoved.status.code() == Some(1) && !unmoved.stderr.is_empty() && unmoved.stdout.is_empty(), "{unmoved:?}");
-    assert_eq!(read(&told.join("status")), was);
 }
 
 #[test]
@@ -3345,33 +3180,6 @@ fn what_is_typed_after_a_key_whose_script_makes_the_pane_waits_for_it_though_emp
     until("the workspace has its pane", || fact(&shell, "state") == "running");
     let seen = || format!("{}, the viewer {}", read(&shell.join("shown/screen")), read(&view.join("shown/screen")));
     until_or("the letter is typed to it", seen, || read(&shell.join("shown/screen")).contains('Z'));
-}
-
-#[test]
-fn a_restore_that_cannot_copy_what_a_pane_printed_keeps_the_run_before_whole() {
-    // `.restore` moves a pane that is over out of its workspace and starts its name anew; what the
-    // old run printed is copied after that. Where it cannot be (a `screen` that cannot be read), the
-    // old folder stays, whole, where the script says, and the new pane has no half of a copy.
-    let session = Session::new("unreadable");
-    let keys = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/keys"));
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let pane = session.start("w/kept", &["echo", "KEEP"]);
-    assert!(session.fux().arg("wait").arg(&pane).ended().success());
-    assert!(Command::new("chmod").arg("000").arg(pane.join("main/screen")).ended().success());
-    if fs::read(pane.join("main/screen")).is_ok() {
-        return; // (Whoever may read every file, root, has no file that cannot be copied.)
-    }
-    let mut restore = session.command("sh");
-    restore.arg(keys.join(".restore")).env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
-    let restored = restore.run();
-    let (said, wrong) = (String::from_utf8_lossy(&restored.stdout), String::from_utf8_lossy(&restored.stderr));
-    assert_eq!(said, "started w/kept again\n", "{wrong}");
-    assert_eq!(restored.status.code(), Some(1), "a folder was left aside: whoever ran it is told so");
-    let before = wrong.lines().find_map(|line| line.strip_prefix("w/kept: what it had printed is in "));
-    let before = PathBuf::from(before.unwrap_or_else(|| panic!("{wrong}")));
-    assert!(wrong.contains("screen"), "cat says which file it could not read: {wrong}");
-    assert!(read(&before.join("status")).ends_with("command echo KEEP\n") && !pane.join(".before").exists());
-    until("the new pane has printed", || read(&pane.join("main/screen")).starts_with("KEEP\n"));
 }
 
 #[test]
@@ -3777,112 +3585,6 @@ fn workspace_prev_next_wrap_skip_invalid_names_and_new_workspace_is_0700() {
 }
 
 #[test]
-fn two_restores_of_a_session_at_once_run_one_after_the_other() {
-    // `.restore` looks whether a pane is over and then moves its folder away. Two runs at once did
-    // both to one pane: the second moved away the folder the first had just started anew, alive.
-    // A run has the session's folder locked from its first look to its last start, and another waits.
-    let session = Session::new("tworestores");
-    let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys");
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let restore = || {
-        let mut restore = session.command("sh");
-        restore.arg(keys.join(".restore")).arg(&session.0);
-        restore.env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
-        restore
-    };
-    let panes: Vec<PathBuf> = (1..=12).map(|n| session.start(&format!("c/{n}"), &["sleep", "600"])).collect();
-    let holders = || panes.iter().map(|pane| fact(pane, "status").lines().next().unwrap()[7..].to_string()).collect();
-    let kill = |holders: &Vec<String>| {
-        assert!(Command::new("kill").arg("-KILL").args(holders).ended().success());
-        until("the holders are gone", || !holders.iter().any(|pid| alive(pid)));
-    };
-    let first: Vec<String> = holders();
-    kill(&first);
-    // While the session's folder is locked by another (here by the test, as a run locks it), a run
-    // waits: it has moved nothing and started nothing.
-    let lock = fs::File::open(&session.0).unwrap();
-    lock.lock().unwrap();
-    let waits = restore().stdout(Stdio::null()).begin();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(waits.over().is_none() && holders() == first, "a run did not wait for the session's lock");
-    drop(lock);
-    assert!(waits.end().success());
-    let second: Vec<String> = holders();
-    assert!(second.iter().all(|pid| alive(pid)) && second.iter().all(|holder| !first.contains(holder)), "{second:?}");
-    // Two runs at once: every pane is started once, by one of them, and nothing is left aside.
-    kill(&second);
-    let (one, other) = std::thread::scope(|runs| {
-        let (one, other) = (runs.spawn(|| restore().run()), runs.spawn(|| restore().run()));
-        (one.join().unwrap(), other.join().unwrap())
-    });
-    let said = format!("{}{}", String::from_utf8_lossy(&one.stdout), String::from_utf8_lossy(&other.stdout));
-    let wrong = format!("{}{}", String::from_utf8_lossy(&one.stderr), String::from_utf8_lossy(&other.stderr));
-    assert!(one.status.success() && other.status.success() && wrong.is_empty(), "{wrong}");
-    assert_eq!(said.lines().filter(|line| line.starts_with("started c/")).count(), 12, "{said}");
-    let third: Vec<String> = holders();
-    assert!(third.iter().all(|pid| alive(pid)) && third.iter().all(|holder| !second.contains(holder)), "{third:?}");
-    let left = fs::read_dir(&session.0).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap());
-    assert_eq!(left.filter(|name| name.starts_with('.')).collect::<Vec<_>>(), [""; 0]);
-}
-
-#[test]
-fn restore_skips_viewer_and_helper_panes() {
-    let session = Session::new("restoreskip");
-    let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys");
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display();
-    for (name, cmd) in [
-        ("v1", format!("{} view w", env!("CARGO_BIN_EXE_fux"))),
-        ("v2", "fux view w".to_string()),
-        ("v3", "fux-next view w".to_string()),
-        ("h1", "/opt/fux-next hold /tmp sh".to_string()),
-        ("ed", format!("{}/.shell {}/.edit --in /tmp/x 1", keys.display(), keys.display())),
-        ("pk", format!("{}/.shell {}/.pick /tmp/x", keys.display(), keys.display())),
-        ("mirror", "sleep 600".to_string()),
-        ("old", "sleep 600".to_string()),
-    ] {
-        let dir = session.0.join("w").join(name);
-        fs::create_dir_all(dir.join("main")).unwrap();
-        fs::write(dir.join("status"), format!("holder 99999\npid 99998\ncommand {cmd}\n")).unwrap();
-        fs::write(dir.join("command"), cmd.replace(' ', "\0") + "\0").unwrap();
-        fs::write(dir.join("state"), "exited 0\n").unwrap();
-        fs::write(dir.join("main/screen"), "\n").unwrap();
-    }
-    // Nor one whose `in` somebody reads, though no holder keeps its folder: the picture of a pane
-    // that is kept elsewhere. And none that has no `command`: nothing says what to start.
-    let reads = session.0.join("w/mirror/in");
-    assert!(Command::new("mkfifo").arg(&reads).ended().success());
-    let reader = fuxix::open(&reads, false).unwrap();
-    fs::remove_file(session.0.join("w/old/command")).unwrap();
-    let restore = || {
-        let mut restore = session.command("sh");
-        restore.arg(keys.join(".restore")).env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
-        restore.run()
-    };
-    let out = restore();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "should skip viewer, helper and mirrored panes: {out:?}");
-    assert!(out.status.success() && out.stderr.is_empty(), "a viewer under another name was not passed over: {out:?}");
-    // (The same folder with nobody reading its `in` is a pane that is over, and is started.)
-    drop(reader);
-    assert_eq!(String::from_utf8_lossy(&restore().stdout), "started w/mirror again\n");
-    // Whose pane it is, is its program's first argument as it was given, whole: a line's end in an
-    // argument is a character of it. A program whose first argument only begins with the line `view`
-    // is started anew, and a viewer whose own name has a line's end in it is passed over.
-    let odd = session.0.join("fux\nnext");
-    fs::write(&odd, "#!/bin/sh\nexit 0\n").unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(&odd).ended().success());
-    let panes = [
-        session.start("x/odd", &[odd.to_str().unwrap(), "view"]),
-        session.start("x/prints", &["printf", "view\nno-viewer"]),
-    ];
-    for pane in &panes {
-        assert!(session.fux().arg("wait").arg(pane).ended().success());
-    }
-    let out = restore();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "started x/prints again\n", "{out:?}");
-    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-}
-
-#[test]
 fn bracketed_paste_does_not_leak_while_prefix_menu_is_open() {
     let (outer, inner) = (Session::new("pmouter"), Session::new("pminner"));
     let keys = inner.0.join(".keys");
@@ -4067,7 +3769,7 @@ fn a_pane_started_with_out_has_no_terminal_and_out_has_what_its_program_wrote_by
     assert_eq!(String::from_utf8_lossy(&waited.stdout), format!("pid {}\nstate exited 3\n", pid_of(&job)));
     assert_eq!(fs::read(job.join("out")).unwrap(), b"a\xffbe\nf");
     // The folder has the facts of a run and `out`, and none of a terminal's: nothing to type to, no screen.
-    assert!(["command", "run", "state", "status"].iter().all(|name| job.join(name).exists()));
+    assert!(["run", "state", "status"].iter().all(|name| job.join(name).exists()));
     assert!(!job.join("in").exists() && !job.join("main").exists());
     assert_eq!(read(&job.join("log")), "");
     // None of its three streams is a terminal, and it has none it could open.
@@ -4276,33 +3978,4 @@ fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
         until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
         fs::remove_dir_all(&here).unwrap();
     }
-}
-
-#[test]
-fn a_pane_keeps_its_terminal_with_an_out_file() {
-    let session = Session::new("stray");
-    let pane = session.start("linked_check", &["sh"]);
-    // A stray `out` file inside a terminal pane: `.restore` still treats it as a terminal pane.
-    fs::write(pane.join("out"), "stray\n").unwrap();
-    send(&pane.join("ctl"), "kill\n");
-    assert!(session.fux().arg("wait").arg(&pane).ended().success());
-    let restored = Command::new("sh")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/.restore"))
-        .arg(&session.0)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display(),
-                std::env::var("PATH").unwrap()
-            ),
-        )
-        .run();
-    assert!(
-        restored.status.success()
-            && String::from_utf8_lossy(&restored.stdout).contains("started main/linked_check again"),
-        "{:?}",
-        restored
-    );
-    send(&pane.join("ctl"), "kill\n");
 }

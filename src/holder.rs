@@ -12,7 +12,6 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -181,12 +180,6 @@ impl Holder {
         let fifos = fifos.and_then(|fifos| run().map(|()| fifos));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs, the run or the status: {e}"))?;
-        // What it runs, as it was given: the program and each of its arguments, each ended by a zero
-        // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
-        // blanks, which cannot be split again: this is what starts the same anew. Written when the
-        // program has been started: a pane with none has run nothing.
-        let given = std::iter::once(program.get_program()).chain(program.get_args());
-        let given: Vec<u8> = given.flat_map(|word| word.as_bytes().iter().copied().chain([0])).collect();
         // The program's end arrives as a line on a pipe, so the loop waits on it
         // like on everything else.
         let (mut ended, mut end_writer) = io::pipe().map_err(|e| format!("cannot make a pipe: {e}"))?;
@@ -198,8 +191,8 @@ impl Holder {
         let pid = child.id();
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
-        if let Err(e) = status(Some(pid)).and_then(|()| replace("command", &given)) {
-            self.log(&format!("the program runs, but its `status` or its `command` could not be written: {e}"));
+        if let Err(e) = status(Some(pid)) {
+            self.log(&format!("the program runs, but its `status` could not be written: {e}"));
         }
         let waiter = std::thread::Builder::new().spawn(move || {
             let state = match child.wait() {

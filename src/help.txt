@@ -126,8 +126,6 @@ run     32 hex digits: which run this folder is, written once. A name removed an
         has another: keep it (`read -r run < "$P/run"`) to know later that $P is still that pane
 status  three lines: holder N / pid N (the program's) / command ... (no pid line until the
         program runs: none at all if it could not be started)
-command the program and its arguments as given, each ended by a zero byte (absent until the
-        program runs): tr '\0' '\n' < command
 main/, alt/, shown   a folder for each screen, the same three names in each (screen,
         screen.styled, lines), in a pane with a terminal: main always, the
         screen a shell prints on; alt while a full-screen program has the alternate screen (kept
