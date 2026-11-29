@@ -429,6 +429,8 @@ impl Holder {
         };
         if size > HISTORY_MAX && sys::open("history", false).and_then(last).unwrap_or(false) {
             fs::rename("history", "history.1").map_err(said)?;
+            // (`history` is there again at once, even with nothing owed: the round ends with one.)
+            append(&mut self.owed, 0).map_err(said)?;
             size = 0;
         }
         if self.owed.is_empty() {

@@ -683,6 +683,31 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
 }
 
 #[test]
+fn history_put_aside_by_a_round_with_no_new_line_is_there_again_empty() {
+    // 65,537 lines of 64 bytes scroll off a screen of 36 rows: one line more than 4 MiB, so the
+    // last line's append is what takes `history` past it, and it is put aside by a round after it
+    // (at the latest the one of an `x` on the screen), which scrolls nothing off: `history` is
+    // there all the same, empty.
+    let session = Session::new("asideempty");
+    let line = "a".repeat(63);
+    let prints = format!(
+        "yes {line} | head -n {}; until [ -e \"$PANE/.go\" ]; do sleep 0.02; done; printf x; exec cat",
+        65_537 + 35
+    );
+    let mut start = session.fux();
+    start.env("COLUMNS", "80").env("LINES", "36").env("PANE", session.0.join("main/p"));
+    let pane = session.started(start.args(["start", "p", "--", "sh", "-c", &prints]));
+    let size = |name: &str| fs::metadata(pane.join(name)).map(|file| file.len()).ok();
+    let even = || fact(&pane, "generation").parse::<u64>().is_ok_and(|n| n % 2 == 0);
+    // (Put aside by then, or not yet.)
+    let full = Some((4 << 20) + 64);
+    until("the lines have scrolled off", || (size("history.1") == full || size("history") == full) && even());
+    fs::write(pane.join(".go"), "").unwrap();
+    until("the x is shown", || read(&pane.join("main/screen")).contains("\nx") && even());
+    assert_eq!((size("history.1"), size("history")), (full, Some(0)));
+}
+
+#[test]
 fn a_pane_that_is_moved_is_held_where_it_went_and_its_name_is_anothers_to_start() {
     // A holder keeps the folder it was started in, whatever that is called by now (it works in it,
     // and never by its name). Moved, the pane lives on under its new name, and the old name is free
