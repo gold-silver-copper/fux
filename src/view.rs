@@ -981,13 +981,11 @@ impl View {
             let pane_directory = directory.join(name);
             pane.read(&pane_directory, seen, held);
             let focused = self.focus.as_ref() == Some(name);
-            // Each pane is asked once to take the tile's size, and told the size of a cell in pixels.
+            // Each pane is asked once to take the tile's size.
             let asked = Some((body.w, body.h, cell_size));
             if pane.asked != asked {
-                let cell =
-                    if cell_size.0 > 0 { format!(" {} {}", cell_size.0, cell_size.1.max(1)) } else { String::new() };
-                if pane.size != (body.w, body.h) || !cell.is_empty() {
-                    let resize = format!("resize {} {}{cell}\n", body.w, body.h);
+                if pane.size != (body.w, body.h) {
+                    let resize = format!("resize {} {}\n", body.w, body.h);
                     if matches!(send_to(&pane_directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
                         pane.asked = asked;
                     } else if held {
@@ -1018,11 +1016,11 @@ impl View {
                 }
             }
             // A pane whose program ended, or whose holder is gone, says so in its last row's corner.
-            let live = pane.state == "running" && held;
-            let state = match (live, pane.state.as_str()) {
-                (true, "running") => String::new(),
-                (false, "running") => " lost ".into(),
-                (_, "") => " no pane here ".into(),
+            // (No `state` is a program that runs; with no holder, and no final word, the pane is lost.)
+            let live = held && pane.state.is_empty();
+            let state = match (held, pane.state.as_str()) {
+                (true, "") => String::new(),
+                (false, "" | "hungup") => " lost ".into(),
                 (_, state) => format!(" {state} "),
             };
             let state = cells(&state, colour(11, Some(236), 0));
@@ -1371,7 +1369,7 @@ impl Pane {
         let cols = if self.size.0 == 0 { SIZE_MAX } else { self.size.0 };
         self.screen = files::read_screen(&styled, cols);
         files::parse_modes(&mut self.screen, &fact("modes", 256));
-        let cursor = fact("cursor", 64);
+        let cursor = fact("shown/cursor", 64);
         let mut cursor = cursor.split_whitespace();
         let mut place = || cursor.next().and_then(|n| n.parse::<usize>().ok());
         let at = (place(), place());

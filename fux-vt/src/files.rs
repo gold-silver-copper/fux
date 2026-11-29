@@ -12,11 +12,13 @@ use std::fmt::Write as _;
 
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
-/// 0 on the alternate one, which is in no text), then the rows that go on.
+/// 0 on the alternate one, which is in no text), then the rows that go on; and its cursor, `ROW COL
+/// shown|hidden SHAPE`.
 pub struct Files {
     pub screen: String,
     pub styled: String,
     pub lines: String,
+    pub cursor: String,
 }
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
@@ -28,7 +30,11 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     };
     let top = if alt { 0 } else { term.tail.lines };
     let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
-    Some(Files { screen, styled: looks(grid, &term.own), lines })
+    // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
+    let at = if term.screen.alt && !alt { term.saved[0] } else { term.screen.cursor };
+    let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
+    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape);
+    Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
 }
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's

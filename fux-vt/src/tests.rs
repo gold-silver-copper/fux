@@ -158,7 +158,6 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     assert_eq!(told, " 4;1;rgb:ffff/8080/0000 4;2;rgb:1111/2222/3333 4;3;rgb:ffff/0000/8080");
     let told = answers(&mut pane, "\x1b]10;#f80;rgb:f/8/0;#123456789abc\x07\x1b]10;?;?;?;?\x07\x1b]12;?\x07");
     assert_eq!(told, " 10;rgb:f0f0/8080/0000 11;rgb:ffff/8888/0000 12;rgb:1212/5656/9a9a 12;rgb:1212/5656/9a9a");
-    assert_eq!(pane.cursor_colour(), Some([0x12, 0x56, 0x9a]));
     // The cells are as they were written, and are shown in the colours set, text that was there
     // before among it: direct colour for a palette number that was set and for the two defaults,
     // so that every cell of the screen has the background, the blank ones too.
@@ -211,7 +210,6 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     let asks = "\x1b]4;1;?;2;?;3;?\x07\x1b]10;?;?;?\x07";
     let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07\x1b]112\x07{asks}"));
     assert_eq!(told, " 4;2;rgb:1111/2222/3333 10;rgb:f0f0/8080/0000");
-    assert_eq!(pane.cursor_colour(), None);
     assert_eq!(
         pane.styled().lines().next(),
         Some("\x1b[0;4;31;48;2;17;34;51m\x1b[58:5:3ma\x1b[0;38;2;240;128;0mb\x1b[m")
@@ -228,7 +226,7 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     // A full reset gives back all of them.
     let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1b]12;#000003\x07\x1bc{asks}"));
     assert_eq!(told, "");
-    assert_eq!((pane.styled(), pane.cursor_colour()), ("\n\n".to_string(), None));
+    assert_eq!(pane.styled(), "\n\n");
 }
 
 #[test]
@@ -1330,7 +1328,6 @@ fn in_memory_vt_api_for_external_consumers() {
     assert_eq!(t.palette(5), Some([0x12, 0x34, 0x56]));
     assert_eq!(t.foreground(), Some([0xab, 0xcd, 0xef]));
     assert_eq!(t.background(), Some([0x01, 0x02, 0x03]));
-    assert_eq!(t.cursor_colour(), Some([0xfe, 0xdc, 0xba]));
     assert!(!t.shown().is_alt());
     t.feed(b"\x1b[?1049h");
     assert!(t.shown().is_alt());

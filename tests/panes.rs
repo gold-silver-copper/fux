@@ -36,7 +36,7 @@ type Scenario = Option<(usize, Instant, Arc<AtomicBool>)>;
 thread_local! {
     static SCENARIO: RefCell<Scenario> = const { RefCell::new(None) };
 }
-/// A pane a session started itself: its holder's number and its program's, as its `status` had them
+/// A pane a session started itself: its holder's number and its program's, as `holder` and `pid` had them
 /// when `fux start` had just said that it was up.
 type Started = (u32, u32);
 /// The sessions of the tests that run now, each with what it started: what a watcher ends.
@@ -263,9 +263,8 @@ impl Session {
         let out = start.run();
         assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
         let pane = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
-        let status = read(&pane.join("status"));
-        let number = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)?.parse::<u32>().ok());
-        if let (Some(holder @ 2..), Some(program @ 2..)) = (number("holder "), number("pid ")) {
+        let number = |name: &str| fact(&pane, name).parse::<u32>().ok();
+        if let (Some(holder @ 2..), Some(program @ 2..)) = (number("holder"), number("pid")) {
             sessions()
                 .iter_mut()
                 .filter(|session| session.0 == self.root())
@@ -478,9 +477,8 @@ fn what_a_test_runs_and_writes_to_ends_at_the_tests_one_deadline() {
     let session = Session::new("bounded");
     let pane = session.start("deaf", &["sh", "-c", "trap '' HUP; echo r''eady; while :; do sleep 1; done"]);
     until("the program ignores the hangup", || read(&pane.join("shown/screen")).contains("ready"));
-    let status = read(&pane.join("status"));
-    let numbers: Vec<&str> = status.lines().take(2).filter_map(|line| line.split(' ').nth(1)).collect();
-    assert!(numbers.len() == 2 && numbers.iter().all(|pid| alive(pid)), "{status}");
+    let numbers = [fact(&pane, "holder"), fact(&pane, "pid")];
+    assert!(numbers.iter().all(|pid| alive(pid)), "{numbers:?}");
     assert_eq!(session.end(), [""; 0]);
     until("the holder and the program are gone", || !numbers.iter().any(|pid| alive(pid)));
     assert!(!session.0.exists());
@@ -519,13 +517,12 @@ fn a_session_ends_a_program_whose_holder_has_died() {
     let deaf = ["sh", "-c", "trap '' HUP; echo r''eady; exec sh -c 'trap \"\" HUP; while :; do sleep 1; done'"];
     let pane = session.start("deaf", &deaf);
     until("the program ignores the hangup", || read(&pane.join("shown/screen")).contains("ready"));
-    let status = read(&pane.join("status"));
-    let numbers: Vec<&str> = status.lines().take(2).filter_map(|line| line.split(' ').nth(1)).collect();
-    assert!(Command::new("kill").args(["-KILL", numbers[0]]).ended().success(), "{status}");
-    until("the holder is gone", || !alive(numbers[0]));
-    assert!(alive(numbers[1]), "the program went with its holder: the test means one that does not");
+    let numbers = [fact(&pane, "holder"), fact(&pane, "pid")];
+    assert!(Command::new("kill").args(["-KILL", &numbers[0]]).ended().success(), "{numbers:?}");
+    until("the holder is gone", || !alive(&numbers[0]));
+    assert!(alive(&numbers[1]), "the program went with its holder: the test means one that does not");
     assert_eq!(session.end(), [""; 0]);
-    until("the program is gone", || !alive(numbers[1]));
+    until("the program is gone", || !alive(&numbers[1]));
 }
 
 #[test]
@@ -538,7 +535,8 @@ fn a_session_ends_no_process_that_a_file_in_it_names() {
     let sleeps = Command::new("sleep").arg("600").process_group(0).begin();
     let pid = locked(&sleeps.child).id();
     fs::create_dir_all(session.0.join("main/made")).unwrap();
-    fs::write(session.0.join("main/made/status"), format!("holder {pid}\npid {pid}\ncommand sleep 600\n")).unwrap();
+    fs::write(session.0.join("main/made/holder"), format!("{pid}\n")).unwrap();
+    fs::write(session.0.join("main/made/pid"), format!("{pid}\n")).unwrap();
     assert_eq!(session.end(), [""; 0]);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(sleeps.over(), None, "the session's end killed a process a file named");
@@ -637,10 +635,7 @@ fn a_test_that_opens_a_fifo_nobody_writes() {
     let session = Session::new("held");
     eprintln!("its session: {}", session.0.display());
     let pane = session.start("p", &["sleep", "600"]);
-    eprintln!(
-        "its holder: {}",
-        read(&pane.join("status")).lines().next().unwrap_or_default().trim_start_matches("holder ")
-    );
+    eprintln!("its holder: {}", fact(&pane, "holder"));
     assert!(Command::new("mkfifo").arg(pane.join("fifo")).ended().success());
     // (To open a FIFO to read is to wait for its writer: nothing here has a deadline.)
     drop(fs::File::open(pane.join("fifo")));
@@ -691,13 +686,13 @@ fn a_pane_that_is_moved_is_held_where_it_went_and_its_name_is_anothers_to_start(
     let session = Session::new("twostarts");
     let (pane, old) = (session.0.join("main/p"), session.0.join("main/old"));
     assert_eq!(session.start("p", &["sh", "-c", "read x; echo mo''ved; exec sleep 600"]), pane);
-    let held = read(&pane.join("status"));
+    let held = read(&pane.join("pid"));
     fs::rename(&pane, &old).unwrap();
     assert_eq!(session.start("p", &["sleep", "600"]), pane);
-    let second = read(&pane.join("status"));
+    let second = read(&pane.join("pid"));
     send(&old.join("in"), "\n");
     until("the first holder writes where its folder went", || read(&old.join("shown/screen")).contains("moved"));
-    assert_eq!((read(&old.join("status")), read(&pane.join("status"))), (held.clone(), second.clone()));
+    assert_eq!((read(&old.join("pid")), read(&pane.join("pid"))), (held.clone(), second.clone()));
     assert!(held != second && !read(&pane.join("shown/screen")).contains("moved"));
 }
 
@@ -738,7 +733,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
     );
-    assert_eq!(folder("main"), ["lines", "screen", "screen.styled"]);
+    assert_eq!(folder("main"), ["cursor", "lines", "screen", "screen.styled"]);
     assert!(!pane.join("screen").exists() && !pane.join("lines").exists() && !pane.join("screen.main").exists());
     // What the program draws meanwhile is not the main screen's: its files are not written again.
     let stamp = |name: &str| stamp_of(&pane, name);
@@ -806,6 +801,17 @@ fn fact(pane: &Path, name: &str) -> String {
     read(&pane.join(name)).trim_end().to_string()
 }
 
+/// Whether a pane's program runs as its files say: born, and no `state` yet.
+fn runs(pane: &Path) -> bool {
+    fux::run_of(pane).is_some() && !pane.join("state").exists()
+}
+
+/// A pane's program's command line, as `ps` tells it.
+fn command_of(pane: &Path) -> String {
+    let out = Command::new("ps").args(["-ww", "-o", "args=", "-p", &fact(pane, "pid")]).env_remove("COLUMNS").run();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// What `look` reads of a pane, if it was all of one round of writing: `generation` the same even
 /// number before and after.
 fn of_one_round<T>(pane: &Path, look: impl FnOnce() -> T) -> Option<T> {
@@ -829,10 +835,10 @@ fn what_is_written_to_in_is_typed_and_what_the_program_shows_is_in_screen() {
     assert_eq!(fact(&pane, "size"), "91 17");
     assert_eq!(read(&pane.join("shown/screen")).lines().count(), 17, "one line a row");
     // Every fact has its file: where the cursor is, how input is sent, whether the program runs, who it is.
-    let cursor: Vec<String> = fact(&pane, "cursor").split(' ').map(str::to_string).collect();
+    let cursor: Vec<String> = fact(&pane, "shown/cursor").split(' ').map(str::to_string).collect();
     assert!(cursor.len() == 4 && cursor[2] == "shown", "{cursor:?}");
-    assert_eq!((fact(&pane, "state").as_str(), read(&pane.join("main/lines")).as_str()), ("running", "0\n\n"));
-    assert!(read(&pane.join("status")).lines().nth(1).unwrap().starts_with("pid "));
+    assert_eq!((fact(&pane, "state").as_str(), read(&pane.join("main/lines")).as_str()), ("", "0\n\n"));
+    assert!(fact(&pane, "pid").parse::<u32>().is_ok());
     until("the refusal is logged", || read(&pane.join("log")).contains("fly: not a command"));
     send(&pane.join("ctl"), "kill \x1b]0;now\x07\n");
     until("a refused line is logged without its control codes", || read(&pane.join("log")).contains("kill ?]0;now?"));
@@ -864,7 +870,7 @@ fn a_pane_is_one_run_and_a_name_that_is_there_is_refused_whatever_is_there() {
     refused("p");
     send(&pane.join("in"), "\n");
     assert!(String::from_utf8_lossy(&session.fux().arg("wait").arg(&pane).run().stdout).contains("state exited 3"));
-    let files = || ["status", "state", "generation", "main/screen", "log"].map(|name| stamp_of(&pane, name));
+    let files = || ["pid", "state", "generation", "main/screen", "log"].map(|name| stamp_of(&pane, name));
     let was = files();
     refused("p");
     assert_eq!(files(), was);
@@ -886,11 +892,11 @@ fn a_pane_is_one_run_and_a_name_that_is_there_is_refused_whatever_is_there() {
     // Removed, the name is free, and its pane is a new one.
     fs::remove_dir_all(&pane).unwrap();
     assert_eq!(session.start("p", &["sleep", "600"]), pane);
-    assert!(fact(&pane, "state") == "running" && fact(&pane, "generation") == "2");
+    assert!(fact(&pane, "state").is_empty() && fact(&pane, "generation") == "2");
 }
 
 #[test]
-fn a_panes_run_is_written_once_after_its_fifos_and_before_its_status() {
+fn a_panes_run_is_written_once_after_its_fifos_and_its_holder() {
     use std::os::unix::fs::MetadataExt;
     let session = Session::new("runfile");
     // 128 bits as 32 hex digits and a line end (`read -r run < run`), and every start draws its own.
@@ -911,20 +917,20 @@ fn a_panes_run_is_written_once_after_its_fifos_and_before_its_status() {
     assert!(read(&pane.join("run")) == run && fs::metadata(pane.join("run")).unwrap().ino() == file);
     // A holder as `fux start` starts it, in a folder where a folder that is not empty has a name
     // the holder needs: it cannot make what is to have that name, and leaves. With no FIFOs it has
-    // written no `run` (a folder that has a `run` has had its FIFOs), and with no `run` no `status`.
+    // written no `holder` and no `run` (a folder that has a `run` has had its FIFOs and its `holder`).
     let hold = |blocked: &str| {
         let folder = session.0.join("main").join(format!("no-{blocked}"));
         fs::create_dir_all(folder.join(blocked).join("full")).unwrap();
         let mut hold = session.fux();
         let out = hold.args(["hold", ".", "true"]).current_dir(&folder).run_from(fuxix::open(&folder, false).ok());
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(!out.status.success() && said.contains("cannot make the FIFOs, the run or the status"), "{out:?}");
+        assert!(!out.status.success() && said.contains("cannot make the FIFOs, the holder or the run"), "{out:?}");
         folder
     };
     let folder = hold("ctl");
-    assert!(!folder.join("run").exists() && !folder.join("status").exists());
+    assert!(!folder.join("run").exists() && !folder.join("holder").exists());
     let folder = hold("run");
-    assert!(folder.join("run").is_dir() && !folder.join("status").exists());
+    assert!(folder.join("run").is_dir() && folder.join("holder").exists() && !folder.join("pid").exists());
 }
 
 #[test]
@@ -940,7 +946,7 @@ fn a_pane_and_a_workspace_are_named_by_a_path_as_by_a_name() {
         session.started(start.current_dir(from).arg("start").arg(pane).args(["--", "sleep", "600"]))
     };
     assert_eq!(start(&other.join("w/p"), session.root()), other.join("w/p"));
-    assert_eq!(fact(&other.join("w/p"), "state"), "running");
+    assert_eq!(fact(&other.join("w/p"), "state"), "");
     // What ends in `/` is the workspace, and the pane the first free number there. From where the
     // starter stands, with a `.` first: `./` is that folder itself.
     assert_eq!(start(&other.join("w/"), session.root()), other.join("w/1"));
@@ -1125,13 +1131,13 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     until("its end is written", || {
         stamp() != first && fact(&quiet, "generation").parse::<u64>().is_ok_and(|n| n % 2 == 0)
     });
-    assert_eq!((running.as_str(), fact(&quiet, "state").as_str()), ("running", "exited 0"));
+    assert_eq!((running.as_str(), fact(&quiet, "state").as_str()), ("", "exited 0"));
     assert_eq!(stamp_of(&quiet, "main/screen.styled"), text, "a screen that did not change is not written again");
     // `generation` is written last of all: in a pane that has ended, no file is younger than it.
     let written = |name: &str| fs::metadata(quiet.join(name)).unwrap().modified().unwrap();
     let wait = session.fux().arg("wait").arg(&quiet).run();
     assert!(String::from_utf8_lossy(&wait.stdout).ends_with("state exited 0\n"));
-    for name in ["size", "cursor", "modes", "state", "status", "main/lines", "main/screen", "main/screen.styled"] {
+    for name in ["size", "main/cursor", "modes", "state", "pid", "main/lines", "main/screen", "main/screen.styled"] {
         assert!(written(name) <= written("generation"), "{name} was written after generation");
     }
 
@@ -1139,7 +1145,7 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     let start = format!("trap '' INT HUP; exec '{}' start c -- sleep 600", env!("CARGO_BIN_EXE_fux"));
     assert!(session.command("sh").args(["-c", &start]).ended().success());
     let interrupted = session.0.join("main/c");
-    until("the program runs", || fact(&interrupted, "state") == "running");
+    until("the program runs", || runs(&interrupted));
     send(&interrupted.join("in"), "\x03");
     until("Ctrl-C ended it", || fact(&interrupted, "state") == "killed 2");
 
@@ -1424,7 +1430,7 @@ fn a_viewer_whose_panes_do_not_change_does_no_work_and_draws_the_next_change() {
     until("the pane has its tile's size and is drawn", || {
         fact(&one, "size") == "500 500" && read(&view.join("shown/screen")).starts_with("ready\n")
     });
-    let pid = read(&view.join("status")).lines().find_map(|line| Some(line.strip_prefix("pid ")?.to_string())).unwrap();
+    let pid = fact(&view, "pid");
     let worked = || {
         let told = Command::new("ps").args(["-o", "time=", "-p", &pid]).run().stdout;
         let told = String::from_utf8(told).unwrap();
@@ -1452,9 +1458,7 @@ fn a_workspace_with_no_pane_gets_a_shell_when_it_is_first_shown() {
     start.env("SHELL", "/bin/sh").args(["start", "view", "--"]).args(viewer(&inner, &keys));
     let view = outer.started(&mut start);
     let first = inner.0.join("main/1");
-    until("the first pane runs a shell", || {
-        fact(&first, "state") == "running" && read(&first.join("status")).contains(".keys/.shell")
-    });
+    until("the first pane runs a shell", || runs(&first) && command_of(&first).contains(".keys/.shell"));
     // What is typed to the viewer is the shell's, and the viewer shows it.
     until("the shell's prompt is shown", || {
         read(&view.join("shown/screen")).lines().next().is_some_and(|row| row.ends_with(['$', '#']))
@@ -1591,23 +1595,11 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
         read(&inner.0.join("main/two/shown/screen.styled")).contains(&format!("{}\u{200b} \x1b[m\n", " ".repeat(38)))
     );
     assert!(styled().lines().all(|line| line.split_once('│').is_some_and(|(_, row)| whole(row))), "{}", styled());
-    assert_eq!(fact(&inner.0.join("main/two"), "cursor").split(' ').nth(4), Some("#abcdef"));
-    let cursor = || fact(&view, "cursor").split(' ').nth(4).map(str::to_string);
-    until("the terminal's cursor has the pane's colour", || cursor() == Some("#abcdef".into()));
-    lay(&inner.0, "* row(one two) focus=one\n");
-    until("the cursor has its own colour when the keys are another pane's", || cursor().is_none());
-    lay(&inner.0, "* row(one two) focus=two\n");
-    until("and the pane's when it has them again", || cursor() == Some("#abcdef".into()));
-    send(&view.join("in"), "\x02");
-    until("its own while a menu is open", || cursor().is_none() && screen().contains("C-b …"));
-    send(&view.join("in"), "\x1b");
-    until("the pane's after it", || cursor() == Some("#abcdef".into()));
+    assert_eq!(fact(&inner.0.join("main/two"), "shown/cursor").split(' ').count(), 4);
     // Given back, the colours are the terminal's again, for what is on the screen already too.
     send(&view.join("in"), "printf '\\033]104\\007\\033]111\\007\\033]112\\007'\r");
     until_or("the pane is drawn as it was written", styled, || {
-        cursor().is_none()
-            && !styled().contains("48;2")
-            && drawn("red").is_some_and(|before| before.ends_with("\x1b[0;31m"))
+        !styled().contains("48;2") && drawn("red").is_some_and(|before| before.ends_with("\x1b[0;31m"))
     });
     // A program that asks for the mouse gets it, counted from its own tile's corner (the tile starts at column 42).
     send(&view.join("in"), "printf '\\033[?1000h\\033[?1006h'; cat -v\r");
@@ -1642,9 +1634,9 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
     // A folder with a screen of someone's own making: what it says reaches the terminal as text only.
     fs::create_dir(inner.0.join("main/odd")).unwrap();
     fs::write(inner.0.join("main/odd/state"), "x\x1b]0;T\x07\x1b[2Jy\n").unwrap();
-    fs::write(inner.0.join("main/odd/cursor"), "99 99 shown 7 #abcdef\n").unwrap();
     fs::write(inner.0.join("main/odd/size"), "5 9\n").unwrap();
     fs::create_dir(inner.0.join("main/odd/main")).unwrap();
+    fs::write(inner.0.join("main/odd/main/cursor"), "99 99 shown 7\n").unwrap();
     fs::write(inner.0.join("main/odd/main/screen.styled"), "h\x1b[1mi\x1b]0;T\x07\x1b[?1049h ho-hum\n").unwrap();
     std::os::unix::fs::symlink("main", inner.0.join("main/odd/shown")).unwrap();
     // The viewer gives the new folder a tab; a hand's edit comes after that, not across it.
@@ -1652,8 +1644,6 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
     lay(&inner.0, "* row(one odd) focus=odd\n  two focus=two\n");
     let shown = || format!("\n{}{}", read(&inner.0.join("main/layout")), screen());
     until_or("its title is drawn with the codes as marks", shown, || screen().contains(" x?]0;T??[2Jy\n"));
-    // (No program lives there: the terminal's cursor is not given the colour its file names.)
-    assert_eq!(fact(&view, "cursor").split(' ').count(), 4);
     // Its row is text and colours and nothing more, cut where it says the pane ends (5 columns).
     assert!(screen().contains("│hi?]0\n") || screen().contains("│hi?]0 "), "{}", screen());
 }
@@ -2481,7 +2471,7 @@ fn a_link_where_a_file_is_written_anew_is_not_written_through() {
     }
     // Nor is the name of a layout being written one that a pane may not have.
     assert!(session.fux().args(["start", "layout.new", "--", "sleep", "600"]).run().status.success());
-    assert!(session.fux().arg("layout").run().status.success() && session.0.join("main/layout.new/state").exists());
+    assert!(session.fux().arg("layout").run().status.success() && session.0.join("main/layout.new/pid").exists());
 }
 
 #[test]
@@ -2559,7 +2549,7 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
         fs::create_dir_all(new.join("main")).unwrap();
         std::os::unix::fs::symlink("main", new.join("shown")).unwrap();
         let screen = format!("made {count}\n");
-        for (name, text) in [("modes", "keys11\n"), ("state", "running\n"), ("main/screen.styled", screen.as_str())] {
+        for (name, text) in [("modes", "keys11\n"), ("main/screen.styled", screen.as_str())] {
             fs::write(new.join(name), text).unwrap();
         }
         assert!(Command::new("mkfifo").arg(new.join("in")).arg(new.join("ctl")).ended().success());
@@ -2579,7 +2569,7 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
     let (typed, asked, all) = make(1);
     let view = outer.start("view", &viewer(&inner, &keys));
     until("the viewer asks its terminal for the keys the pane asks", || fact(&view, "modes").contains("keys11"));
-    until("the pane is asked to take its tile's size", || got(&asked, &all).starts_with("resize 80 24 10 20\n"));
+    until("the pane is asked to take its tile's size", || got(&asked, &all).starts_with("resize 80 24\n"));
     until("its screen is drawn", || read(&view.join("shown/screen")).starts_with("made 1\n"));
     let key = |letter: u8, kind: u8| format!("\x1b[{letter};1:{kind}u");
     let all = RefCell::new(String::new());
@@ -2591,7 +2581,7 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
     send(&view.join("in"), key(98, 1));
     until("the next key is down", || got(&typed, &all).ends_with(&key(98, 1)));
     let (typed, asked, all) = make(2);
-    until("the new folder is asked its size", || got(&asked, &all).starts_with("resize 80 24 10 20\n"));
+    until("the new folder is asked its size", || got(&asked, &all).starts_with("resize 80 24\n"));
     // And what is drawn is the new folder's own screen: what was read of the one before is not its
     // (neither has a `generation` to say that its files are others).
     until("the new folder's screen is drawn", || read(&view.join("shown/screen")).starts_with("made 2\n"));
@@ -2690,9 +2680,7 @@ fn a_pane_whose_tab_is_shown_again_is_asked_its_size_once_more_and_no_more() {
     fs::create_dir_all(&keys).unwrap();
     fs::create_dir_all(made.join("main")).unwrap();
     std::os::unix::fs::symlink("main", made.join("shown")).unwrap();
-    for (name, text) in [("state", "running\n"), ("main/screen.styled", "AYE\n")] {
-        fs::write(made.join(name), text).unwrap();
-    }
+    fs::write(made.join("main/screen.styled"), "AYE\n").unwrap();
     assert!(Command::new("mkfifo").arg(made.join("in")).arg(made.join("ctl")).ended().success());
     let (_typed, mut asks) =
         (fuxix::open(made.join("in"), false).unwrap(), fuxix::open(made.join("ctl"), false).unwrap());
@@ -2736,7 +2724,6 @@ fn a_folder_given_the_number_of_the_one_before_it_is_another_pane_by_its_run() {
     fs::create_dir_all(&keys).unwrap();
     fs::create_dir_all(made.join("main")).unwrap();
     std::os::unix::fs::symlink("main", made.join("shown")).unwrap();
-    fs::write(made.join("state"), "running\n").unwrap();
     // (Each file whole at every moment, as a holder writes it.)
     let run = |number: u8, screen: &str| {
         for (name, text) in [("main/screen.styled", format!("{screen}\n")), ("run", format!("{number:032x}\n"))] {
@@ -2835,38 +2822,41 @@ fn a_shell_named_by_nothing_is_no_shell_named() {
     let session = Session::new("noshell");
     let out = session.fux().env("SHELL", "").args(["start", "e"]).run();
     assert!(out.status.success(), "start with SHELL empty: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(read(&session.0.join("main/e/status")).ends_with("command /bin/sh\n"));
+    assert!(command_of(&session.0.join("main/e")).starts_with("/bin/sh"));
 }
 
 #[test]
-fn a_panes_status_names_its_holder_before_its_program_is_started() {
-    // Who keeps a pane is in its `status` before the program's first instruction: the holder, which is
-    // the program's parent. So a program that looks at once finds the pane it is in (`keys/.here`
-    // looks so); its own number follows when it runs.
-    let session = Session::new("statusfirst");
-    let looks = "cat \"$PANE/status\" > \"$PANE/first\"; echo \"parent $PPID\" >> \"$PANE/first\"; exec sleep 600";
+fn a_pane_is_born_before_its_program_is_started_and_a_start_that_failed_reads_as_lost() {
+    // Birth: `main/`, `in`, `ctl`, `generation` 1, `holder`, `run`, then the program. So a program
+    // that looks at once finds the pane it is in (`lib/here` looks so), its holder its parent.
+    let session = Session::new("birth");
+    let looks = "ls \"$PANE\" > \"$PANE/.first\"; cat \"$PANE/holder\" >> \"$PANE/.first\"; \
+        echo \"parent $PPID\" >> \"$PANE/.first\"; exec sleep 600";
     let pane = session.start("p", &["sh", "-c", looks]);
-    // (A line of its own: the `command` line it has copied by then says `parent` too.)
-    until("the program has looked", || read(&pane.join("first")).contains("\nparent "));
-    let (first, status) = (read(&pane.join("first")), read(&pane.join("status")));
-    let lines: Vec<&str> = status.lines().collect();
-    let holder = lines[0].strip_prefix("holder ").unwrap();
-    assert!(lines.len() == 3 && lines[1].starts_with("pid ") && lines[2].starts_with("command sh -c cat "), "{status}");
-    assert!(first.starts_with(&format!("holder {holder}\n")) && first.contains("\ncommand sh -c cat "), "{first}");
-    assert!(first.ends_with(&format!("\nparent {holder}\n")), "{first}");
-    // The order, without a race: a program that cannot be started was not tried before `status` said
-    // who tries and what. That `status` stays, with no `pid` (no program ever ran here), beside the
-    // `log` that says why; the FIFOs go, as nothing reads them.
+    until("the program has looked", || read(&pane.join(".first")).contains("parent "));
+    let (first, holder) = (read(&pane.join(".first")), fact(&pane, "holder"));
+    let names: Vec<&str> = first.lines().collect();
+    for name in ["ctl", "generation", "holder", "in", "log", "main", "run"] {
+        assert!(names.contains(&name), "{name} was not there: {first}");
+    }
+    assert!(!names.contains(&"state") && first.ends_with(&format!("{holder}\nparent {holder}\n")), "{first}");
+    assert_eq!(fact(&pane, "pid"), pid_of(&pane).to_string());
+    // A program that cannot be started leaves a `run` with no `pid` and no `state`, and no FIFOs:
+    // `fux wait` reads it as lost.
     let none = session.fux().args(["start", "none", "--", "/no/such/program"]).run();
     assert!(String::from_utf8_lossy(&none.stderr).contains("cannot start /no/such/program"), "{none:?}");
-    let (none, left) = (session.0.join("main/none"), read(&session.0.join("main/none/status")));
-    let lines: Vec<&str> = left.lines().collect();
-    assert!(lines.len() == 2 && lines[0].starts_with("holder ") && lines[1] == "command /no/such/program", "{left:?}");
-    assert!(fs::symlink_metadata(none.join("in")).is_err() && fs::symlink_metadata(none.join("ctl")).is_err());
-    // It has no `state` either: `fux wait` has no end to tell of, says so and fails.
+    let none = session.0.join("main/none");
+    assert!(fux::run_of(&none).is_some() && none.join("holder").exists() && none.join("main").is_dir());
+    for name in ["pid", "state", "in", "ctl"] {
+        assert!(fs::symlink_metadata(none.join(name)).is_err(), "{name} is there");
+    }
     let waited = session.fux().arg("wait").arg(&none).run();
-    let said = String::from_utf8_lossy(&waited.stderr).into_owned();
-    assert!(waited.status.code() == Some(1) && waited.stdout.is_empty() && said.contains("/state: "), "{waited:?}");
+    assert_eq!(String::from_utf8_lossy(&waited.stdout), "pid 0\nstate lost\n", "{waited:?}");
+    // A folder with no valid `run` is no pane: `fux wait` refuses it, and waits on nothing.
+    fs::create_dir_all(session.0.join("main/made")).unwrap();
+    let refused = session.fux().arg("wait").arg(session.0.join("main/made")).run();
+    assert!(refused.status.code() == Some(1) && refused.stdout.is_empty(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not a pane"), "{refused:?}");
 }
 
 #[test]
@@ -2889,7 +2879,7 @@ fn here_says_which_pane_a_program_is_in_and_believes_only_a_folder_a_holder_keep
     until("the three have answered", || !said("job").is_empty() && !said("nested").is_empty());
     let folder = format!("{}\n", pane.display());
     assert_eq!((said("direct"), said("nested"), said("job")), (folder.clone(), folder.clone(), folder));
-    // Outside a pane it fails, and says so. A `status` is anyone's to write: a folder that names
+    // Outside a pane it fails, and says so. A `pid` is anyone's to write: a folder that names
     // the asker (here its parent, this test) and that no holder keeps is not believed.
     let outside = || session.command(here).arg(&session.0).env("PATH", &path).run();
     let none = outside();
@@ -2902,12 +2892,13 @@ fn here_says_which_pane_a_program_is_in_and_believes_only_a_folder_a_holder_keep
         "{asks:?}"
     );
     fs::create_dir_all(session.0.join("w/made")).unwrap();
-    fs::write(session.0.join("w/made/status"), format!("holder 1\npid {}\ncommand sh\n", std::process::id())).unwrap();
+    fs::write(session.0.join("w/made/holder"), "1\n").unwrap();
+    fs::write(session.0.join("w/made/pid"), format!("{}\n", std::process::id())).unwrap();
     let made = outside();
     assert!(made.status.code() == Some(1) && made.stdout.is_empty(), "{made:?}");
     // Two folders that are kept and name one process are no answer: both are named, and it fails.
     let other = session.start("w/b", &["sleep", "600"]);
-    fs::write(other.join("status"), read(&pane.join("status"))).unwrap();
+    fs::write(other.join("pid"), read(&pane.join("pid"))).unwrap();
     send(&pane.join("in"), format!("'{here}' > '{0}/twice' 2>&1; echo $? > '{0}/code'\n", out.display()));
     until("it has answered", || !said("code").is_empty());
     let twice = said("twice");
@@ -2925,7 +2916,7 @@ fn a_program_that_writes_its_cwd_as_soon_as_it_runs_keeps_it() {
     let pane = session.start("p", &["sh", "-c", says]);
     let here = format!("{}\n", std::env::current_dir().unwrap().display());
     until("the program has said where it is", || read(&pane.join("shown/screen")).contains("said"));
-    assert_eq!((fact(&pane, "state").as_str(), read(&pane.join("cwd"))), ("running", here));
+    assert_eq!((fact(&pane, "state").as_str(), read(&pane.join("cwd"))), ("", here));
 }
 
 #[test]
@@ -2977,10 +2968,8 @@ fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_wher
     let view = outer.start("view", &["sh", "-c", &views(&inner, &keys, "stty rows 0")]);
     let first = inner.0.join("main/1");
     let log = || format!(": its log says {:?}, the viewer's {:?}", read(&first.join("log")), read(&view.join("log")));
-    until_or("the first pane was started", log, || {
-        fact(&first, "state") == "running" || !read(&first.join("log")).is_empty()
-    });
-    assert_eq!((fact(&first, "state").as_str(), fact(&first, "size").as_str()), ("running", "80 24"), "{}", log());
+    until_or("the first pane was started", log, || runs(&first) || !read(&first.join("log")).is_empty());
+    assert_eq!((fact(&first, "state").as_str(), fact(&first, "size").as_str()), ("", "80 24"), "{}", log());
     assert_eq!(read(&inner.0.join(".lines")), "\n", "the script was told rows");
 }
 
@@ -2993,12 +2982,12 @@ fn what_is_typed_right_after_the_new_workspace_key_goes_to_its_shell() {
     let mut start = outer.fux();
     start.env("SHELL", "/bin/sh").args(["start", "view", "--"]).args(viewer(&inner, &keys));
     let view = outer.started(&mut start);
-    until("the first workspace has its shell", || fact(&inner.0.join("main/1"), "state") == "running");
+    until("the first workspace has its shell", || runs(&inner.0.join("main/1")));
     // (The script by itself, as the viewer runs it: `fux` is the one beside the viewer.)
     let mut script = inner.key(&keys, "C-b/w/n", "main", Some(&inner.0.join("main/1")));
     let said = script.env("SHELL", "/bin/sh").run();
     let state = fact(&inner.0.join("w1/1"), "state");
-    assert_eq!((String::from_utf8_lossy(&said.stdout).as_ref(), state.as_str()), ("workspace w1\n", "running"));
+    assert_eq!((String::from_utf8_lossy(&said.stdout).as_ref(), state.as_str()), ("workspace w1\n", ""));
     // And the key with a letter after it in one write: the letter is typed to the new shell.
     send(&view.join("in"), "\x02wnZ");
     let shell = inner.0.join("w2/1");
@@ -3114,7 +3103,7 @@ fn what_is_typed_before_a_workspace_with_no_pane_is_first_drawn_goes_to_its_shel
     let view = outer.start("view", &["sh", "-c", &views]);
     send(&view.join("in"), "gZ");
     let shell = inner.0.join("main/1");
-    until("the workspace has its shell", || fact(&shell, "state") == "running");
+    until("the workspace has its shell", || runs(&shell));
     let seen = || {
         format!(
             ": the shell shows {:?}, the viewer {:?}",
@@ -3147,7 +3136,7 @@ fn what_is_typed_after_a_key_that_shows_a_workspace_with_no_pane_goes_to_its_she
     until("the viewer shows the first workspace", || read(&view.join("shown/screen")).contains("READY"));
     send(&view.join("in"), "\x02wlZ");
     let shell = inner.0.join("other/1");
-    until("the workspace has its shell", || fact(&shell, "state") == "running");
+    until("the workspace has its shell", || runs(&shell));
     let seen = || {
         format!(
             ": the shell shows {:?}, the viewer {:?}",
@@ -3178,7 +3167,7 @@ fn what_is_typed_after_a_key_whose_script_makes_the_pane_waits_for_it_though_emp
     until("the viewer shows the first workspace", || read(&view.join("shown/screen")).contains("READY"));
     send(&view.join("in"), "\x02wlZ");
     let shell = inner.0.join("other/1");
-    until("the workspace has its pane", || fact(&shell, "state") == "running");
+    until("the workspace has its pane", || runs(&shell));
     let seen = || format!("{}, the viewer {}", read(&shell.join("shown/screen")), read(&view.join("shown/screen")));
     until_or("the letter is typed to it", seen, || read(&shell.join("shown/screen")).contains('Z'));
 }
@@ -3215,11 +3204,7 @@ fn a_new_workspace_key_that_another_got_ahead_of_takes_the_next_name() {
     script.env("PATH", format!("{}:{bin}:{}", shim.display(), std::env::var("PATH").unwrap()));
     let said = script.env("SHELL", "/bin/sh").run();
     let (out, wrong) = (String::from_utf8_lossy(&said.stdout), String::from_utf8_lossy(&said.stderr));
-    assert_eq!(
-        (out.as_ref(), fact(&session.0.join("w2/1"), "state").as_str()),
-        ("workspace w2\n", "running"),
-        "{wrong}"
-    );
+    assert_eq!((out.as_ref(), fact(&session.0.join("w2/1"), "state").as_str()), ("workspace w2\n", ""), "{wrong}");
     assert!(!session.0.join("w1/1").exists(), "the other key's workspace is the other's");
 }
 
@@ -3322,7 +3307,7 @@ fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hun
     });
     assert!(text.exists() && list.exists());
     for pane in [&edits, &picks] {
-        let holder = read(&pane.join("status")).lines().next().unwrap().trim_start_matches("holder ").to_string();
+        let holder = fact(pane, "holder");
         assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
     }
     until("the text and the list are gone", || !text.exists() && !list.exists());
@@ -3392,8 +3377,7 @@ fn a_read_of_a_pane_whose_holder_died_in_a_round_is_torn() {
     let session = Session::new("torn");
     let pane = session.start("p", &["sh", "-c", "echo r''eady; exec cat"]);
     until("the program has printed", || read(&pane.join("shown/screen")).contains("ready"));
-    let status = read(&pane.join("status"));
-    let holder = status.lines().find_map(|line| line.strip_prefix("holder ")).unwrap().to_string();
+    let holder = fact(&pane, "holder");
     assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
     until("the holder is gone", || !alive(&holder));
     // (As it had made `generation` odd for a round it never ended.)
@@ -3523,7 +3507,8 @@ fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_a
 #[test]
 fn nothing_of_a_pane_changes_under_an_even_generation_also_when_the_odd_one_cannot_be_written() {
     // A directory where `generation` is written anew: the holder cannot say that it is writing, so
-    // it writes nothing, neither the screens nor the history, which waits (over a megabyte of it).
+    // it writes nothing, neither the screens nor the history, which waits (over a megabyte of it),
+    // nor the log.
     let session = Session::new("even");
     let prints = "read x; seq 1 200000; : > \"$PANE/printed\"; echo done; sleep 600";
     let pane = session.start("p", &["sh", "-c", prints]);
@@ -3531,9 +3516,7 @@ fn nothing_of_a_pane_changes_under_an_even_generation_also_when_the_odd_one_cann
     let before = files(&pane);
     fs::create_dir(pane.join(".generation.new")).unwrap();
     send(&pane.join("in"), "\n");
-    until("the program has printed and the rounds fail", || {
-        pane.join("printed").exists() && read(&pane.join("log")).matches("cannot write the pane's files").count() >= 2
-    });
+    until("the program has printed", || pane.join("printed").exists());
     assert!(files(&pane) == before, "a file changed while `generation` said {}", before.0);
     // When it can be written again, the next round is written whole and ends even, and no line is lost.
     fs::remove_dir(pane.join(".generation.new")).unwrap();
@@ -3830,13 +3813,13 @@ fn a_kitty_graphics_command_leaves_a_pane_as_it_was_and_its_program_is_told_only
     // The image is nothing to the pane: no cell taken, the cursor where the word ends, and not a
     // line in the log.
     until("the word is on the screen", || fact(&pane, "shown/screen").contains("word"));
-    assert_eq!((fact(&pane, "shown/screen").as_str(), fact(&pane, "cursor").as_str()), ("word", "0 4 shown 0"));
+    assert_eq!((fact(&pane, "shown/screen").as_str(), fact(&pane, "shown/cursor").as_str()), ("word", "0 4 shown 0"));
     assert_eq!(read(&pane.join("log")), "");
 }
 
-/// The program's number in a pane's `status`.
+/// The program's number in a pane's `pid`.
 fn pid_of(pane: &Path) -> i32 {
-    read(&pane.join("status")).lines().find_map(|line| line.strip_prefix("pid ")?.parse().ok()).unwrap()
+    fact(pane, "pid").parse().unwrap()
 }
 
 #[test]
@@ -3872,7 +3855,7 @@ fn a_program_that_stops_has_not_ended() {
     );
     let (state, alive) = (fact(&stopped, "state"), fuxix::signal_to(pid_of(&stopped), 0));
     let said = format!("state {state}, {alive:?}, log {:?}", read(&stopped.join("log")));
-    assert!(state == "running" && alive.is_ok(), "{said}");
+    assert!(state.is_empty() && alive.is_ok(), "{said}");
     send(&stopped.join("ctl"), format!("kill {cont}\nkill 15\n"));
     until("it is told to end, and ends", || fact(&stopped, "state") == "killed 15");
 }
@@ -3903,7 +3886,6 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
     let hold_with = |name: &str, keep_blocked: bool| {
         let folder = session.0.join("main").join(name);
         fs::create_dir_all(folder.join("history/full")).unwrap();
-        fs::write(folder.join("main"), b"x").unwrap();
         let log = fs::File::create(folder.join("log")).unwrap();
         let mut hold = session.fux();
         let body = "until [ -e go ]; do sleep 0.02; done; i=1; while [ $i -le 40 ]; do echo L$i; i=$((i+1)); done; printf ok; exit 3";
@@ -3916,7 +3898,6 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
         assert!(fact(&folder, "generation") == "1" && read(&folder.join("log")).contains("cannot write"));
         if !keep_blocked {
             fs::remove_dir_all(folder.join("history")).unwrap();
-            fs::remove_file(folder.join("main")).unwrap();
         }
         fs::write(folder.join("go"), b"").unwrap();
         assert!(run.end().success());

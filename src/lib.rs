@@ -36,7 +36,7 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 fux dir                         print the default session's directory
 fux start [PANE] [-- PROGRAM…]  start a pane; PANE is NAME (in main), WORKSPACE/NAME or WORKSPACE/, and not one that is there
-fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid and the state it left
+fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid (0: none) and its state (lost: none)
 fux view [WORKSPACE [KEYS]]     show a workspace's panes in tiles and tabs (default: main), with the key scripts of KEYS
 fux layout [WORKSPACE [EDIT…]]  print the layout of a workspace (default: main), or edit it
 fux --help                      this summary and the complete guide (for people, scripts and agents)
@@ -261,7 +261,7 @@ fn launch(cwd: &Path, lock: File, program: &[OsString]) -> Result<(), Failed> {
     let mut holder = holder.spawn().map_err(|e| format!("cannot start the holder: {e}"))?;
     // The holder says a line once its program is started and its first round of writing has run:
     // it is up. With no line it has ended before that, whatever became of its folder
-    // since: its log's last line says why, and its status whether that was its program not found or not run.
+    // since: its log's last line says why, and its exit status whether that was its program not found or not run.
     if matches!(holder.stdout.take().map(|mut line| line.read(&mut [0])), Some(Ok(1))) {
         return Ok(());
     }
@@ -276,19 +276,20 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     let [dir] = args else {
         return Err("wait takes one pane directory".into());
     };
+    let fail = |e: std::io::Error| format!("{}: {e}", Path::new(dir).display());
     // The holder locks its directory for as long as it lives. The directory is entered first:
     // the lock and what is read are of that same directory, even if it is renamed meanwhile.
-    let entered = std::env::set_current_dir(dir).and_then(|()| sys::open(".", false));
-    let lock = entered.and_then(|lock| lock.lock_shared().map(|()| lock));
-    let lock = lock.map_err(|e| format!("{}: {e}", Path::new(dir).display()))?;
-    // What became of the program is in `state`, and its number in `status`: the holder wrote
-    // both, and the last screen after them, before its lock went.
-    let (state, read) = read(sys::open("state", false), 64);
-    read.map_err(|e| format!("{}/state: {e}", Path::new(dir).display()))?;
-    let status = text(Path::new("status"), 64 << 10);
+    std::env::set_current_dir(dir).map_err(fail)?;
+    run_of(Path::new(".")).ok_or(format!("{}: not a pane: it has no `run`", Path::new(dir).display()))?;
+    let lock = sys::open(".", false).and_then(|lock| lock.lock_shared().map(|()| lock)).map_err(fail)?;
+    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, and the
+    // last screen after them, before its lock went. With neither, the pane is lost.
+    let fact = |name: &str| text(Path::new(name), 64).trim_end().to_string();
+    let (pid, state) = (fact("pid"), fact("state"));
     drop(lock);
-    let pid = status.lines().find(|line| line.starts_with("pid ")).unwrap_or("pid 0");
-    say(format!("{pid}\nstate {}", String::from_utf8_lossy(&state).trim_end()).as_bytes())
+    let pid = if pid.parse::<u32>().is_ok() { pid } else { "0".into() };
+    let state = if state.is_empty() { "lost".into() } else { state };
+    say(format!("pid {pid}\nstate {state}").as_bytes())
 }
 
 fn run(args: &[OsString]) -> Result<(), Failed> {

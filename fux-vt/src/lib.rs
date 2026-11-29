@@ -581,11 +581,6 @@ impl Term {
         self.own.get(&BACKGROUND).copied()
     }
 
-    /// The cursor's colour, if the program set one (OSC 12).
-    pub fn cursor_colour(&self) -> Option<[u8; 3]> {
-        self.own.get(&CURSOR).copied()
-    }
-
     /// Monotonic revision bumped on `feed`, `resize`, and `notice`.
     pub fn version(&self) -> u64 {
         self.version

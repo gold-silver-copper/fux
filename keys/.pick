@@ -17,7 +17,7 @@ if [ "$1" = --tab ]; then
   # Wait briefly until the finder (or numbered list) has drawn its first line, so early keys
   # buffered by the viewer do not arrive before a TUI finder sets raw mode (TCSAFLUSH).
   n=0
-  while [ $n -lt 40 ] && [ "$(cat "$p/state" 2>/dev/null)" = running ]; do
+  while [ $n -lt 40 ] && [ -e "$p/run" ] && [ ! -e "$p/state" ]; do
     grep -q '[^[:space:]]' "$p/shown/screen" 2>/dev/null && break
     sleep 0.02
     n=$((n + 1))

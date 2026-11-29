@@ -445,9 +445,8 @@ fn carries(me: &Path, root: &Path) -> Result<(), String> {
     check(String::from_utf8_lossy(&out.stdout).trim_end() == name, format!("start printed {:?}", out.stdout))?;
 
     // The pane's holder is this program, with the word `hold`: there is no `fux` to be it.
-    let status = read(&pane.join("status"));
-    let holder = status.lines().find_map(|line| line.strip_prefix("holder ")?.parse::<u32>().ok());
-    let holder = holder.ok_or(format!("no holder in status: {status:?}"))?;
+    let holder = read(&pane.join("holder"));
+    let holder = holder.trim_end().parse::<u32>().map_err(|_| format!("no holder in `holder`: {holder:?}"))?;
     let mut ps = Command::new("ps");
     ps.args(["-ww", "-o", "args=", "-p", &holder.to_string()]).env_remove("COLUMNS").stdin(Stdio::null());
     let line = String::from_utf8_lossy(&ps.output().map_err(|e| format!("ps: {e}"))?.stdout).into_owned();

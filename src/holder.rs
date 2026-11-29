@@ -42,8 +42,8 @@ const DRAWING_MAX: Duration = Duration::from_millis(500);
 /// A holder looks this often whether its directory is still there.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
-const MAIN: [&str; 4] = ["main", "main/lines", "main/screen", "main/screen.styled"];
-const ALT: [&str; 4] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled"];
+const MAIN: [&str; 5] = ["main", "main/lines", "main/screen", "main/screen.styled", "main/cursor"];
+const ALT: [&str; 5] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor"];
 
 struct Holder {
     term: Term,
@@ -75,6 +75,8 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
     if !matches!(same, Ok(true)) {
         return Err("hold is started by `fux start`".into());
     }
+    // The main screen's folder is there before anything else the holder makes.
+    fs::create_dir("main").map_err(|e| format!("cannot make main/: {e}"))?;
     // The first size is COLUMNS x LINES when the starter set them (the viewer
     // does, for key scripts), and 80x24 otherwise. `resize` changes it later.
     let number = |name: &str, or: u16| {
@@ -83,7 +85,7 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         size.ok_or(format!("{name} is not a number from 1 to {SIZE_MAX}"))
     };
     let (cols, rows) = (number("COLUMNS", 80)?, number("LINES", 24)?);
-    let size = Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 };
+    let size = winsize(cols, rows);
     let mut child = Command::new(program);
     child.args(program_args).current_dir(cwd);
     // The slave stays open until this function ends, so that output a program wrote just before it
@@ -99,13 +101,10 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     child.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
     sys::new_session(&mut child, true);
-    // The command as `status` shows it: without control characters, and its first 4,096 characters.
-    let command = plain(&args.iter().skip(1).map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
-    let command: String = command.chars().take(4096).collect();
     let mut holder = Holder {
         term: Term::new(usize::from(cols), usize::from(rows)),
         pty: Some((master, Vec::new())),
-        written: HashMap::new(),
+        written: HashMap::from([("main", Some(Vec::new()))]),
         generation: 0,
         noticed: 0,
         ctl_line: Vec::new(),
@@ -113,12 +112,12 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         program: 0,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
-    // The FIFOs are there for as long as the pane is kept, and not after: not after a program
-    // that could not be started either.
-    let result = holder.start(child, &command);
-    let _ = fs::remove_file("in");
-    let _ = fs::remove_file("ctl");
-    result
+    holder.start(child)
+}
+
+/// A pty's size: in cells, and in pixels as the emulator tells a program that asks (a cell of 10 by 20).
+fn winsize(cols: u16, rows: u16) -> Winsize {
+    Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 }
 }
 
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
@@ -144,42 +143,41 @@ pub(crate) fn round_due(
 }
 
 impl Holder {
-    /// Makes the FIFOs, says in `run` which run this is and in `status` who holds the pane, starts the
-    /// program and keeps the pane until it ends.
-    fn start(&mut self, mut program: Command, command: &str) -> Result<(), Failed> {
-        // Who holds the pane and what it runs are in `status` before the program is started: the
-        // program, whose parent this is, finds from its first instruction which pane it is in. (After
-        // `generation` says the files are being written.) Its own number follows when it runs: one
-        // that could not be started leaves a `status` with none.
-        let status = |pid: Option<u32>| {
-            let pid = pid.map_or(String::new(), |pid| format!("pid {pid}\n"));
-            replace("status", format!("holder {}\n{pid}command {command}\n", std::process::id()).as_bytes())
-        };
-        // Which run this is: 128 bits that no other run has, written once and in no round. After the
-        // FIFOs, so that a folder with a `run` has had them, and before all that says who runs here.
+    /// The birth of a pane: the FIFOs, `generation` 1, `holder` and `run`, which commits it; then the program
+    /// is started, its number written to `pid`, and the pane kept until the program ends.
+    fn start(&mut self, mut program: Command) -> Result<(), Failed> {
+        // Which run this is: 128 bits that no other run has, written once and in no round.
         let run = || {
             let mut bits = [0; 16];
             sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
             replace("run", format!("{:032x}\n", u128::from_ne_bytes(bits)).as_bytes())
         };
         let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
-        let fifos = fifos.and_then(|fifos| run().map(|()| fifos));
-        let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
-        let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs, the run or the status: {e}"))?;
+        let born = fifos.and_then(|fifos| {
+            self.turn(true)?;
+            replace("holder", format!("{}\n", std::process::id()).as_bytes())?;
+            run().map(|()| fifos)
+        });
+        let (input, ctl) = born.map_err(|e| format!("cannot make the FIFOs, the holder or the run: {e}"))?;
         // The program's end arrives as a line on a pipe, so the loop waits on it
         // like on everything else.
         let (mut ended, mut end_writer) = io::pipe().map_err(|e| format!("cannot make a pipe: {e}"))?;
-        // 127 when the system says there is no such file (the program, its `#!` interpreter, its directory), else 126.
-        let mut child = program.spawn().map_err(|e| {
-            let code = if e.kind() == ErrorKind::NotFound { 127 } else { 126 };
-            Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy()))
-        })?;
-        let pid = child.id();
-        self.program = pid as i32;
+        // 127 when the system says there is no such file (the program, its `#!` interpreter, its directory), else
+        // 126. The folder keeps its `run` with no `pid` and no `state`: it reads as lost.
+        let mut child = match program.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_file("in");
+                let _ = fs::remove_file("ctl");
+                let code = if e.kind() == ErrorKind::NotFound { 127 } else { 126 };
+                return Err(Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy())));
+            }
+        };
+        self.program = child.id() as i32;
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
-        if let Err(e) = status(Some(pid)) {
-            self.log(&format!("the program runs, but its `status` could not be written: {e}"));
+        if let Err(e) = replace("pid", format!("{}\n", self.program).as_bytes()) {
+            self.log(&format!("the program runs, but its `pid` could not be written: {e}"));
         }
         let waiter = std::thread::Builder::new().spawn(move || {
             let state = match child.wait() {
@@ -234,7 +232,7 @@ impl Holder {
             } else if look.is_zero() {
                 // The directory is the pane: when it is gone, so is this.
                 looked = now;
-                if fs::symlink_metadata("in").is_err() {
+                if fs::symlink_metadata("ctl").is_err() {
                     return Ok(());
                 }
                 if !self.generation.is_multiple_of(2) {
@@ -252,8 +250,24 @@ impl Holder {
             ];
             let [ended_now, commanded, program, typed] =
                 sys::wait(wanted, wait).map_err(|e| format!("cannot wait: {e}"))?;
+            // The program's end comes before what `ctl` says in the same wake: no signal is sent after it.
+            // The last round writes `state` and removes the FIFOs.
+            if ended_now != 0 {
+                let mut state = String::new();
+                let _ = ended.read_to_string(&mut state);
+                // What the program wrote last is still in the pty: read it, up to 4 MiB.
+                self.drain(4 << 20);
+                self.pty = None;
+                // (What cannot be written of the last screen is said in the log.)
+                if let Err(e) = self.publish(Some(&state)) {
+                    self.log(&format!("cannot write the last screen (the program {state}): {e}"));
+                }
+                return Ok(());
+            }
+            // `ctl` is the sentinel: a holder that finds it gone (the pane closed, its folder removed) leaves
+            // at once, and writes no `state`.
             if commanded != 0 {
-                if fs::symlink_metadata("in").is_err() {
+                if fs::symlink_metadata("ctl").is_err() {
                     return Ok(());
                 }
                 let n = (&*ctl).read(&mut buffer).unwrap_or(0);
@@ -285,18 +299,6 @@ impl Holder {
                 let n = master.write(waiting).unwrap_or(0);
                 waiting.drain(..n.min(waiting.len()));
             }
-            if ended_now != 0 {
-                let mut state = String::new();
-                let _ = ended.read_to_string(&mut state);
-                // What the program wrote last is still in the pty: read it, up to 4 MiB.
-                self.drain(4 << 20);
-                self.pty = None;
-                // (What cannot be written of the last screen is said in the log.)
-                if let Err(e) = self.publish(Some(&state)) {
-                    self.log(&format!("cannot write the last screen (the program {state}): {e}"));
-                }
-                return Ok(());
-            }
         }
     }
 
@@ -306,6 +308,11 @@ impl Holder {
     fn log(&mut self, line: &str) {
         const FULL: &str = "the log is full: nothing more is written here";
         let line = plain(line);
+        // It is written while `generation` is odd, as every other change is (the next round makes it even);
+        // a line that cannot be is lost.
+        if self.turn(true).is_err() {
+            return;
+        }
         // Only what was written counts, so a write that fails does not close the log.
         if self.logged + line.len() + 1 + FULL.len() < LOG_MAX {
             if writeln!(io::stderr(), "{line}").is_ok() {
@@ -376,23 +383,16 @@ impl Holder {
             },
             Some("resize") => {
                 let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
-                let (cols, rows, cell) = match numbers.as_slice() {
-                    [cols @ 1..=500, rows @ 1..=500] => (*cols, *rows, None),
-                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=100, h @ 1..=100] => (*cols, *rows, Some((*w, *h))),
-                    _ => return Err("resize takes COLS ROWS, each 1 to 500, then perhaps a cell's WIDTH HEIGHT in pixels, each 1 to 100".into()),
+                let [cols @ 1..=500, rows @ 1..=500] = numbers[..] else {
+                    return Err("resize takes COLS ROWS, each 1 to 500".into());
                 };
-                let old = self.term.told().cell;
-                let old = (old.0 as u16, old.1 as u16);
-                let cell = cell.unwrap_or(old);
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
-                let size = Winsize { cols, rows, xpixel: cols * cell.0, ypixel: rows * cell.1 };
-                sys::set_winsize(master, size).map_err(|e| e.to_string())?;
-                self.term.told().cell = (usize::from(cell.0), usize::from(cell.1));
+                sys::set_winsize(master, winsize(cols, rows)).map_err(|e| e.to_string())?;
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
             _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),
@@ -434,7 +434,7 @@ impl Holder {
     /// A round of writing: `generation` is odd, what changed is written, history first, and
     /// `generation` is even, last of all (after a round that failed it stays odd until a later
     /// one ends well). `ended` is what became of the program (`exited CODE`, `killed SIGNAL`), once
-    /// it has ended: the `state` file, which until then says `running`, or `hungup` once the pty is closed.
+    /// it has ended: the `state` file, which until then is absent, or `hungup` once the pty is closed.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
         // (Nothing is changed while `generation` says the files agree.)
         self.turn(true)?;
@@ -446,27 +446,24 @@ impl Holder {
         let out = self.collect(0);
         // Every file is written when it changes.
         let words = files::modes(&mut self.term);
-        let (term, screen, at) = (&self.term, self.term.shown(), self.term.shown().cursor);
-        let shown = if screen.cursor_shown { "shown" } else { "hidden" };
-        // (The cursor's colour, if the program set one: a fifth word.)
-        let colour = term.cursor_colour().map_or(String::new(), |[r, g, b]| format!(" #{r:02x}{g:02x}{b:02x}"));
+        let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));
-        let state = ended.unwrap_or(if self.pty.is_some() { "running" } else { "hungup" });
+        // No `state` until there is an outcome: the hangup, then the program's end.
+        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n"));
         let pane = [
             ("title", title),
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
             ("size", Some(format!("{} {}\n", screen.cols, screen.rows))),
-            ("cursor", Some(format!("{} {} {shown} {}{colour}\n", at.row, at.col, screen.cursor_shape))),
             ("modes", Some(format!("{}\n", words))),
-            ("state", Some(format!("{state}\n"))),
+            ("state", state),
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 4], alt: bool| {
+        let folder = |names: [&'static str; 5], alt: bool| {
             let files = files::render(term, alt)?;
-            let texts = [String::new(), files.lines, files.screen, files.styled];
+            let texts = [String::new(), files.lines, files.screen, files.styled, files.cursor];
             Some(names.into_iter().zip(texts.map(Some)))
         };
         let (main, alt) = (folder(MAIN, false), folder(ALT, true));
@@ -526,6 +523,11 @@ impl Holder {
         if let Some(text) = &out.notice {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
+        }
+        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
+        if ended.is_some() {
+            write("in", None)?;
+            write("ctl", None)?;
         }
         Ok(())
     }
