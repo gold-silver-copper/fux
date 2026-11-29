@@ -2569,7 +2569,9 @@ fn a_start_waits_for_a_shared_lock_taken_between_its_claim_and_its_lock() {
     // it to go, and is not refused. The racer takes that lock as soon as the folder is there (where it
     // lost the race, the start is tried again under another name), and holds it until the start is
     // seen waiting for its own: on Linux, the kernel lists it as a blocked waiter in /proc/locks.
-    // Elsewhere that cannot be seen, and only its `log`, made once it has the lock, is not there.
+    // Elsewhere that cannot be seen, and only its `log`, made once it has the lock, is not there: so
+    // the barrier is Linux's alone, and off Linux (macOS has no way to see a blocked flock) a start
+    // that does not wait may pass here; CI's Linux runs are the ones that pin it.
     let session = Session::new("race");
     fs::create_dir_all(session.0.join("main")).unwrap();
     // (A line of /proc/locks for a waiter: `N: -> FLOCK ADVISORY WRITE PID MAJOR:MINOR:INODE 0 EOF`.)
@@ -3031,15 +3033,14 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
     until("next and prev go round", || screen().starts_with("i-am-b") && fact(&b, "size") == "60 15");
     send(&ctl, "pane c\n");
     until("a name that is no tab is said", || screen().contains("no tab c"));
-    // A new pane is not focused until a script names it: what is typed once it is there (the viewer
-    // looks at its tabs before it takes a key) goes to the tab that had the focus.
-    let d = inner.start("d", &["sh", "-c", &says("d")]);
-    until("the new pane has printed", || read(&d.join("shown/screen")).starts_with("i-am-d"));
+    // A new pane is not focused until a script names it: what is typed once the viewer has it among
+    // its tabs (it says the bell it rang, which it learns of only so) goes to the tab that had the focus.
+    let d = inner.start("d", &["sh", "-c", "echo i-am-d; printf '\\a'; exec cat"]);
+    until_or("the viewer has the new pane among its tabs", screen, || screen().contains("d: bell"));
     send(&view.join("in"), "marker\r");
-    until_or("what is typed goes to the tab with the focus", screen, || {
-        read(&b.join("shown/screen")).contains("\nmarker\n")
-    });
-    assert!(screen().starts_with("i-am-b") && !read(&d.join("shown/screen")).contains("marker"));
+    let marked = |pane: &Path| read(&pane.join("shown/screen")).contains("\nmarker\n");
+    until_or("what is typed reaches a tab", screen, || marked(&b) || marked(&d));
+    assert!(marked(&b) && !marked(&d) && screen().starts_with("i-am-b"), "what is typed went to the new pane");
     send(&ctl, "pane a\n");
     until("the tab named is shown", || screen().starts_with("i-am-a"));
     // The tab shown goes: the next is shown; the last goes: the last there is now.
