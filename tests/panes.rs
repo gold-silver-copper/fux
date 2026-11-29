@@ -3222,19 +3222,18 @@ fn a_text_whose_marks_cannot_be_written_fails() {
 }
 
 #[test]
-fn every_key_goes_to_a_pane_a_script_shows_and_one_shown_over_a_scripts_own_is_hung_up() {
+fn every_key_goes_to_a_pane_a_script_shows_and_the_panes_shown_are_a_stack() {
     let (outer, inner) = (Session::new("shownouter"), Session::new("showninner"));
     let keys = inner.0.join(".keys");
     key_script(&keys, "C-b", include_str!("../keys/C-b"));
     key_script(&keys, "C-b.d/C-b", include_str!("../keys/C-b.d/C-b"));
-    // A script that shows a pane of its own and then another, and waits for the first to end.
+    // A script that shows a pane of its own and then another, and waits for the first to end. Each
+    // ends at a line typed into it.
     let twice = r#"#!/bin/sh
-ui=$(mktemp -d "$(readlink session)/.ui.XXXXXX") || exit 1
-one=$(fux start "$ui/" -- sh -c 'echo f''irst; exec cat') && two=$(fux start "$ui/" -- sh -c 'echo s''econd; exec cat')
+s=$(readlink session); ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
+one=$(fux start "$ui/" -- sh -c 'echo f''irst; read x') && two=$(fux start "$ui/" -- sh -c 'echo s''econd; read x')
 echo "show $one"; echo "show $two"
-fux wait "$one" > /dev/null; s=$(readlink session); : > "$s/.first-ended"
-until [ -e "$s/.go" ]; do sleep 0.02; done
-printf 'kill\n' 1<>"$two/ctl"; fux wait "$two" > /dev/null; rm -rf "$ui"
+fux wait "$one" > "$s/.one"; fux wait "$two" > "$s/.two"; rm -rf "$ui"
 "#;
     key_script(&keys, "k", twice);
     let one = inner.start("one", &["sh", "-c", "stty -echo; echo i-am-one; exec cat -v"]);
@@ -3261,17 +3260,22 @@ printf 'kill\n' 1<>"$two/ctl"; fux wait "$two" > /dev/null; rm -rf "$ui"
         || read(&one.join("shown/screen")).contains("\n^B\n"),
     );
     assert_eq!(read(&one.join("shown/screen")).matches("^B").count(), 1);
-    // A pane shown over another a script showed of its own: that one is hung up, and the script ends.
+    // The second is shown over the first; when it ends, the first again; when that ends, the tab.
+    // Nothing is hung up: each ends as its program does.
     send(&view.join("in"), "k");
-    until_or("the second pane is shown and the first has ended", screen, || {
-        screen().starts_with("second") && inner.0.join(".first-ended").exists()
-    });
-    fs::write(inner.0.join(".go"), "").unwrap();
+    until_or("the second pane is shown", screen, || screen().starts_with("second"));
+    send(&view.join("in"), "\r");
+    until_or("the first pane is shown again", screen, || screen().starts_with("first"));
+    assert!(read(&inner.0.join(".one")).is_empty(), "the first pane ended under the second");
+    send(&view.join("in"), "\r");
     until_or(
-        "both are gone",
-        || format!("{:?}", scratch()),
+        "both are gone and the tab is shown",
+        || format!("{:?} {}", scratch(), screen()),
         || scratch().is_empty() && screen().starts_with("i-am-one"),
     );
+    for pane in [".one", ".two"] {
+        assert!(read(&inner.0.join(pane)).ends_with("\nstate exited 0\n"), "{pane}: {}", read(&inner.0.join(pane)));
+    }
 }
 
 #[test]

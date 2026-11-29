@@ -111,7 +111,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 2. Its tabs are the workspace's entries that have a valid `run`, in birth order (the mtime of `run`), then by name. It looks again whenever the workspace folder changes. Focus is kept in the viewer's memory only, so two viewers focus independently **(chosen)**. It starts on the first tab.
 3. The focused pane gets the whole terminal, and the viewer sends it `resize`. A hidden pane keeps its size **(chosen)**.
 4. A key K for which `keys/K` is a file runs that script in `N/`; every other key goes to the shown pane. The lines a script prints are read on `ctl`: `pane NAME`, `next`, `prev`, `workspace NAME`, `quit`, `show DIR`, or a message. A NAME that is not a tab is shown as a message.
-5. `show DIR` shows the pane DIR full screen, wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; then the viewer shows the focused tab again. It is how every UI of fux's own or the user's is a script: a menu, a picker, a whole other view.
+5. `show DIR` puts the pane DIR, wherever it is, on top of a stack of shown panes, and the top one is shown full screen with the keys: when it ends (its lock is free or its folder another) the one beneath it is shown if it still lives, else the focused tab, and `pane NAME` empties the stack. It is how every UI of fux's own or the user's is a script: a menu, a picker, a whole other view.
 6. A new pane is not focused until a script says `pane NAME`. If the focused pane goes, focus moves to the next tab, else to the last. If there is no tab, the viewer runs `keys/.empty`.
 
 **3.7 The default menu** (`lib/menu FOLDER`, run by `keys/C-b` on `keys/C-b.d/`)

@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -103,8 +102,9 @@ struct View {
     tabs: Vec<String>,
     listed: Option<(Stamp, bool, Instant)>,
     focus: Option<String>,
-    /// The pane a script asked to be shown, and which folder that was, until it ends.
-    shown: Option<(PathBuf, Option<Folder>)>,
+    /// The panes scripts asked to be shown, each with which folder it was, the last on top: it is
+    /// shown until it ends, and then the one beneath it if that still lives.
+    shown: Vec<(PathBuf, Folder)>,
     /// The pane drawn last, and what is known of it.
     pane: (PathBuf, Pane, Option<Folder>),
     message: String,
@@ -227,7 +227,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         tabs: Vec::new(),
         listed: None,
         focus: None,
-        shown: None,
+        shown: Vec::new(),
         pane: (PathBuf::new(), Pane::default(), None),
         message: String::new(),
         down: Vec::new(),
@@ -346,7 +346,7 @@ impl View {
     /// The pane the keys go to and the terminal shows: the one a script showed, else the focused tab.
     fn current(&self) -> Option<PathBuf> {
         let tab = || Some(self.session.join(&self.workspace).join(self.focus.as_ref()?));
-        self.shown.as_ref().map(|(dir, _)| dir.clone()).or_else(tab)
+        self.shown.last().map(|(dir, _)| dir.clone()).or_else(tab)
     }
 
     /// Looks at the workspace's tabs: its entries that are panes (a valid `run`), in birth order (the
@@ -424,7 +424,8 @@ impl View {
             ("pane", name) => {
                 self.list(true);
                 if self.tabs.iter().any(|tab| tab == name) {
-                    (self.focus, self.shown) = (Some(name.into()), None);
+                    self.focus = Some(name.into());
+                    self.shown.clear();
                 } else {
                     self.message = format!("no tab {name}");
                 }
@@ -433,19 +434,13 @@ impl View {
                 let by = if way == "next" { 1 } else { self.tabs.len().saturating_sub(1) };
                 self.focus = step(&self.tabs, &self.focus, by).or(self.focus.take());
             }
-            ("show", dir) if Path::new(dir).is_absolute() && crate::run_of(Path::new(dir)).is_some() => {
-                // A pane a script showed of its own (in a dot-named workspace) that another is shown
-                // over is hung up: the script that waits for its end is not left waiting for ever.
-                let own = |pane: &Path| {
-                    pane.parent().and_then(Path::file_name).is_some_and(|w| w.as_bytes().starts_with(b"."))
-                };
-                let before = self.shown.take().filter(|(before, folder)| {
-                    before != Path::new(dir) && own(before) && folder.is_some() && Folder::of(before) == *folder
-                });
-                if let Some((before, _)) = before {
-                    let _ = send_to(&before.join("ctl"), b"kill\n");
-                }
-                self.shown = Some((dir.into(), Folder::of(Path::new(dir))));
+            ("show", dir)
+                if let Some(folder) =
+                    Folder::of(Path::new(dir)).filter(|f| f.0.is_some() && Path::new(dir).is_absolute()) =>
+            {
+                // On top of what was shown, which is shown again once this one ends (a pane is on it once).
+                self.shown.retain(|(_, was)| *was != folder);
+                self.shown.push((dir.into(), folder));
                 // The keys are the shown pane's now: they wait for no script while it is shown.
                 for (.., since, showed) in self.scripts.iter_mut().filter(|(.., since, _)| since.is_some()) {
                     (*since, *showed) = (None, true);
@@ -604,7 +599,7 @@ impl View {
         self.message.clear();
         // While a pane a script showed is shown, every key is that pane's: the keys' files too.
         let file = self.keys.join(name);
-        if !name.is_empty() && self.shown.is_none() && fs::metadata(&file).is_ok_and(|kind| kind.is_file()) {
+        if !name.is_empty() && self.shown.is_empty() && fs::metadata(&file).is_ok_and(|kind| kind.is_file()) {
             return self.script(&file);
         }
         self.typed.extend_from_slice(raw);
@@ -729,13 +724,18 @@ impl View {
         }
     }
 
-    /// The pane a script showed is shown until it ends: its holder gone, or its folder another.
+    /// A pane a script showed is shown until it ends: its lock free (a probe that fails cannot
+    /// tell, and is no end), or its folder another. Then the one beneath it is, if it still lives.
     fn end_show(&mut self) {
-        let ended = |(dir, folder): &(PathBuf, Option<Folder>)| {
-            Folder::of(dir) != *folder || sys::open_fifo(dir.join("in")).is_err()
+        let ended = |(dir, folder): &(PathBuf, Folder)| {
+            let free = || sys::open(dir, false).is_ok_and(|lock| lock.try_lock_shared().is_ok());
+            !folder.is(dir) || free()
         };
-        if self.shown.as_ref().is_some_and(ended) {
-            self.shown = None;
+        let had = !self.shown.is_empty();
+        while self.shown.last().is_some_and(ended) {
+            self.shown.pop();
+        }
+        if had && self.shown.is_empty() {
             // (A script that showed it and still runs has the keys wait for what it does next, as at its start.)
             for (.., since, showed) in self.scripts.iter_mut().filter(|(.., showed)| *showed) {
                 (*since, *showed) = (Some(Instant::now()), false);

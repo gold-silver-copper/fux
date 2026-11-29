@@ -440,7 +440,7 @@ viewer, a line at a time (a line over 4096 bytes is dropped whole, and the corne
 | `workspace NAME` | shows another workspace (a name with no folder is shown too, empty) |
 | `pane NAME` | shows that tab (a name that is no tab is said in the corner) |
 | `next`, `prev` | shows the next or the previous tab, round |
-| `show DIR` | shows the pane DIR (a whole path), wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; then the tab with the focus again |
+| `show DIR` | shows the pane DIR (a whole path), wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; the panes shown are a stack: when one ends, the one shown before it again if it lives, else the tab with the focus (`pane` empties it) |
 | anything else | says it in the bottom right corner until the next key (its first 200 characters) |
 
 Writing the same lines to the viewer's FIFO (`ctl` in the viewer's folder, below) does the
