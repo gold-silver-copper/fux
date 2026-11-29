@@ -138,7 +138,7 @@ name as an empty pane for one frame.
 | `clipboard` | the bytes the program last put on the clipboard (OSC 52), at most 1 MiB, replaced in one step: `cat clipboard \| wl-copy`. A program that asks to read the clipboard is refused, with a line in `log` |
 | `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`keys/.here` says which that is): `pwd > "$P/cwd"` |
 | `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
-| `out` | in a pane started with `--out`, and only there (it is made before `run`): what the program wrote to its standard output and error, one file opened once to append, so both in the order written, byte for byte and without bound; the holder never reads it. There `ctl` takes one command, `kill [SIGNAL]`: the holder, the program's parent, sends the signal (1, a hangup, if none is named) to the program's process group, and removing the folder is that hangup too, and so is the program's end (what should outlive it is started with `nohup` or `setsid`, as under a terminal; what such a survivor writes still lands in `out` after `fux wait`). Killed outright, the holder leaves the program running: no terminal hangs it up. `generation` does not speak for `out`. `out` is not yours to make: a file of your own of that name in a pane with a terminal makes the viewer and `.restore` take it for one without |
+| `out` | in a pane started with `--out`, and only there (it is made before `run`): what the program wrote to its standard output and error, one file opened once to append, so both in the order written, byte for byte and without bound; the holder never reads it. There `ctl` takes one command, `kill [SIGNAL]`: the holder, the program's parent, sends the signal (1, a hangup, if none is named) to the program's process group, and removing the folder is that hangup too, and so is the program's end (what should outlive it is started with `nohup` or `setsid`, as under a terminal; what such a survivor writes still lands in `out` after `fux wait`). Killed outright, the holder leaves the program running: no terminal hangs it up. `generation` does not speak for `out`. A pane with a terminal has `main/`, and stays one with an `out` file beside it: the viewer and `.restore` take only a pane with `out` and no `main/` for one without |
 | `log` | what this holder refused or lost and why (a command it does not know, a picture that is too large, history it could not write); stops at 64 KiB |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
@@ -150,7 +150,7 @@ of. Each file is written when it changes and
 not otherwise (`clipboard`, `cwd` and `notice`: each round in which the program said one, the last it said in it), replaced in one step (written as `.NAME.new` beside it, then renamed: a name with a dot first is no fact's, and `ls` passes it over),
 so a reader sees a whole old one or a whole new one (`history` and `history.styled` are added to
 in place; a picture's file is replaced as any other, before `pictures` names it). The file put together under `.NAME.new` is made anew each time: whatever had that name goes unless it is a folder, and a link under it or under the file's own name is not written through. (A folder of that name does not go: the file cannot be replaced until it does, and `log` says so.) A file that could not be written is written in the next round, which the
-program's next output, a line on `ctl` or the program's end brings; a clipboard, a directory, a
+program's next output, a command on `ctl`, the program's end or (while `generation` is odd) the holder's look every two seconds brings; a clipboard, a directory, a
 notice or a picture that a failed round did not write is lost, as history is; `log`
 says so for each round that failed.
 
@@ -318,7 +318,11 @@ background #1c1c1c
 
 (`foreground`, `background`, `cursor`, or a palette number from 0 to 255, then `#` and
 six hex digits; of two lines for one colour the last counts, also when its value
-is none, which is no answer; any other line counts for nothing, and 16 KiB of the file are read). The
+is none, which is no answer; any other line counts for nothing, and 16 KiB of the file are read). A holder reads
+it, and `keyboard`, only if the file is yours and nobody else may write to it or to the two folders above the
+pane (a link is followed, and what it leads to is what counts): a pane started in `/tmp` is told nothing by
+another user's files. fux writes its files so that nobody else may read or write them, whatever the umask. (One you write yourself
+under a umask of 002 is your group's to write too, and so is not read: `chmod g-w` it.) The
 viewer asks its terminal once when it starts and, when the terminal has
 answered (or ten seconds have gone by, on a slow line), writes the file with what it was told, in place of the one that was
 there, yours too; a terminal that tells of no colour leaves the file as it
@@ -547,7 +551,7 @@ writes the default scripts there if it does not exist (and only then: after
 an upgrade, remove the folder, or copy `keys/` from the source over it, to
 get the new defaults; a copy over it leaves the keys this version no longer has). Before you use `--out` in a
 session that `.restore` restores, bring that one up to date (`cp keys/.restore` from the source into the folder), or
-add its one line to your own: `[ -s "$p/command" ] && [ ! -e "$p/out" ] || continue`; an older one starts such a pane anew and removes its `out`. A key that has a file
+add its one line to your own: `[ -s "$p/command" ] && { [ -d "$p/main" ] || [ ! -e "$p/out" ]; } || continue`; an older one starts such a pane anew and removes its `out`. A key that has a file
 of its name runs it (a file that cannot be run says so in the corner). A key that has a directory opens it as a
 menu (each script's second line, `# what it does`, is its entry) and the next
 key is looked up there. Any other key, with no menu open, goes to the program. So the prefix is
@@ -642,8 +646,10 @@ close key or `rm -r` takes it: saying `killed` after `kill` in `ctl` or a
 `.shell` killed outright, and `lost` when the holder was killed. The `a k`
 key hangs up the pane's program (`kill` on its `ctl`, as closing its terminal
 would); a signal of your choice is one line (`kill -TERM` and the `pid` of `status`). The close key moves the folder out of the
-workspace (the tile goes at once), removes its `in`, and removes the folder
-when `fux wait` says the holder has left (a holder looks for its `in` every two seconds).
+workspace (the tile goes at once), removes its `in` and its `ctl` and wakes the holder through the
+`ctl` it still has open, so the holder hangs up the program (a pane's terminal, or a job's process group)
+and leaves at once; the folder goes when `fux wait` says it has. (A program that ignores the hangup
+runs on, as it would after its terminal closed.)
 
 In a menu's directory, a file `.about` holds the words shown for it in the
 menu above, and a file `.repeat` keeps the menu open after each key (until a

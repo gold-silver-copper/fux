@@ -979,7 +979,7 @@ impl View {
             Ok(n) => self.message = format!("{name}: only {n} of {} typed bytes were queued", typed.len()),
             // A FIFO nobody reads, or none at all: the pane has ended, or has no terminal.
             Err(e) if sys::no_reader(&e) || e.kind() == io::ErrorKind::NotFound => {
-                let why = if path.with_file_name("out").exists() { "has no terminal" } else { "has ended" };
+                let why = if path.parent().is_some_and(has_no_terminal) { "has no terminal" } else { "has ended" };
                 self.message = format!("{name} {why}: nothing reads what you type");
             }
             // (Something else than a FIFO has the name: `open_fifo` wrote nothing into it.)
@@ -1074,7 +1074,7 @@ impl View {
             .map(|(name, _)| {
                 // (Whether its holder lives is whether anything reads its `in`, or the `ctl` of one with
                 // no terminal. While it is in the middle of writing, a pane is as it was last read.)
-                let fifo = if directory.join(name).join("out").exists() { "ctl" } else { "in" };
+                let fifo = if has_no_terminal(&directory.join(name)) { "ctl" } else { "in" };
                 let held = sys::open_fifo(directory.join(name).join(fifo)).is_ok();
                 let pane = self.panes.entry(name.clone()).or_insert_with(unread);
                 // (Another folder under the name, or one that was no tile a moment ago: it is known from
@@ -1136,7 +1136,7 @@ impl View {
             // Each pane is asked once to take the tile's size, and told the size of a cell in pixels.
             let asked = Some((body.w, body.h, cell_size));
             // (One with no terminal has no size to take.)
-            if pane.asked != asked && !pane_directory.join("out").exists() {
+            if pane.asked != asked && !has_no_terminal(&pane_directory) {
                 let cell =
                     if cell_size.0 > 0 { format!(" {} {}", cell_size.0, cell_size.1.max(1)) } else { String::new() };
                 if pane.size != (body.w, body.h) || !cell.is_empty() {
@@ -1593,6 +1593,11 @@ fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
     let stamp = fs::metadata(directory.join("generation")).ok().filter(fs::Metadata::is_file).map(stamp);
     let odd = || text(&directory.join("generation"), 32).trim().parse::<u64>().is_ok_and(|number| number % 2 == 1);
     (stamp, if stamp == known.0 { known.1 } else { odd() })
+}
+
+/// Whether a pane is one started with `--out`: its `out` file, and no `main` screen beside it.
+fn has_no_terminal(pane: &Path) -> bool {
+    !pane.join("main").is_dir() && pane.join("out").is_file()
 }
 
 impl Pane {

@@ -260,6 +260,7 @@ impl Holder {
                 let words = line.as_deref().map(str::split_whitespace).map(|mut w| [w.next(), w.next(), w.next()]);
                 let signal = match words {
                     None => Err(format!("a line over {CTL_LINE_MAX} bytes was dropped")),
+                    Some([None, ..]) => continue,
                     Some([Some("kill"), None, _]) => Ok(1),
                     Some([Some("kill"), Some(number), None]) => {
                         number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1".into())
@@ -300,7 +301,8 @@ impl Holder {
             let wait = round.into_iter().chain(refill).fold(look, Duration::min).as_nanos().div_ceil(1_000_000) as i32;
             if round == Some(Duration::ZERO) {
                 // What could not be written waits, or is still changed: the next round writes it,
-                // which the program's next output, a command or its end brings; no timer does.
+                // which the program's next output, a command, its end or an odd generation on the
+                // look tick brings.
                 if let Err(e) = self.publish(None) {
                     self.log(&format!("cannot write the pane's files: {e}"));
                 }
@@ -313,6 +315,9 @@ impl Holder {
                 looked = now;
                 if fs::symlink_metadata("in").is_err() {
                     return Ok(());
+                }
+                if !self.generation.is_multiple_of(2) {
+                    dirty.get_or_insert(now);
                 }
             }
             let waiting = self.pty.as_ref().map_or(0, |(_, waiting)| waiting.len());
@@ -327,13 +332,22 @@ impl Holder {
             let [ended_now, commanded, program, typed] =
                 sys::wait(wanted, wait).map_err(|e| format!("cannot wait: {e}"))?;
             if commanded != 0 {
+                if fs::symlink_metadata("in").is_err() {
+                    return Ok(());
+                }
                 let n = (&*ctl).read(&mut buffer).unwrap_or(0);
                 let lines = crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), CTL_LINE_MAX);
-                dirty = dirty.or(lines.first().map(|_| Instant::now()));
                 for line in lines {
                     match line {
-                        None => self.log(&format!("ctl: a line over {CTL_LINE_MAX} bytes was dropped")),
-                        Some(line) => self.command(&line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}"))),
+                        None => {
+                            dirty.get_or_insert_with(Instant::now);
+                            self.log(&format!("ctl: a line over {CTL_LINE_MAX} bytes was dropped"));
+                        }
+                        Some(line) if line.trim().is_empty() => {}
+                        Some(line) => {
+                            dirty.get_or_insert_with(Instant::now);
+                            self.command(&line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
+                        }
                     }
                 }
             }
@@ -386,12 +400,23 @@ impl Holder {
     /// the kitty protocol that terminal takes, a number). 16 KiB of each at most. The session is
     /// the folder two above the pane's, which is where the holder stands, wherever it is moved.
     fn told(&mut self) {
+        let own =
+            |path: &str| fs::metadata(path).is_ok_and(|d| d.is_dir() && d.uid() == sys::uid() && d.mode() & 0o022 == 0);
+        let trusted = own("..") && own("../..");
         for (name, known) in [("colours", &mut self.told.0), ("keyboard", &mut self.told.1)] {
-            // (A file, not something that only has a file's name.)
-            let file = Path::new("../..").join(name);
-            let stamp = fs::metadata(&file).ok().filter(|file| file.is_file()).map(crate::stamp);
+            // (A file of this user's that nobody else writes to, in folders nobody else writes to,
+            // read from the descriptor checked: a pane started in `/tmp` is not told by another
+            // user's files.)
+            let file = trusted.then(|| sys::open(Path::new("../..").join(name), false).ok()).flatten().and_then(|f| {
+                let meta = f.metadata().ok()?;
+                let own = meta.is_file() && meta.uid() == sys::uid() && meta.mode() & 0o022 == 0;
+                own.then_some((f, crate::stamp(meta)))
+            });
+            let stamp = file.as_ref().map(|(_, stamp)| *stamp);
             if stamp != *known {
-                let text = stamp.map_or_else(String::new, |_| crate::text(&file, 16 << 10));
+                let text = file.map_or_else(String::new, |(file, _)| {
+                    String::from_utf8_lossy(&crate::read(Ok(file), 16 << 10).0).into_owned()
+                });
                 *known = stamp;
                 match name {
                     "colours" => files::parse_colours(&text, self.term.told()),
