@@ -70,16 +70,11 @@ screen's text, which is text and nothing else, in its folder), then `generation`
 program that takes the alternate screen has `alt/` filled before `shown` is turned to it, and
 one that leaves it has `shown` turned back before `alt/` is removed. When the program ends the holder writes `state` and its last screen
 (once: a failure is a line in `log`), removes its FIFOs and leaves: `fux wait` returns after that. `kill` closes the pty's master: that
-is a hangup, and the rest is the kernel's and the program's business. If the
+is a hangup, and the rest is the kernel's and the program's business. `kill SIGNAL`
+is a signal the holder sends the program's group, until it has seen the program end:
+the waiting thread has reaped the leader by then, and while any member of the group
+lives the group's number is not given out again. If the
 folder is gone, the pane is gone: the holder leaves, which hangs up too.
-A program started with `--out` has no terminal: its output and errors are one
-file, `out`, whose bytes the holder never touches; the loop waits on `ctl` and
-the pipe alone, and writes `state` as a round. There `kill` is a signal the
-holder sends the program's group (a hangup, unless another is named), until it
-has seen the program end; the folder gone is that hangup too, and so is the
-program's end. The waiting thread has reaped the leader by then: while any member
-of the group lives the group's number is not given out again, and with none left
-the signal as a rule reaches nobody.
 
 **Viewing.** The viewer has no channel to holders but each pane's `in` and `ctl`. It looks at files (often just after something happened, seldom at rest), reads a pane's
 facts and the `screen.styled` that `shown` leads to when the pane's `generation` is another file

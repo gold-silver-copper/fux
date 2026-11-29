@@ -3833,93 +3833,35 @@ fn a_kitty_graphics_command_leaves_a_pane_as_it_was_and_its_program_is_told_only
     assert_eq!(read(&pane.join("log")), "");
 }
 
-/// Starts a pane whose program has no terminal (`fux start --out`), as `Session::start` starts one that has.
-fn start_out(session: &Session, name: &str, script: &str) -> PathBuf {
-    session.started(session.fux().args(["start", "--out", name, "--", "sh", "-c", script]))
-}
-
 /// The program's number in a pane's `status`.
 fn pid_of(pane: &Path) -> i32 {
     read(&pane.join("status")).lines().find_map(|line| line.strip_prefix("pid ")?.parse().ok()).unwrap()
 }
 
 #[test]
-fn a_pane_started_with_out_has_no_terminal_and_out_has_what_its_program_wrote_byte_for_byte() {
-    let session = Session::new("out");
-    // Its output and its errors are one file, in the order they were written: bytes that are no
-    // text among them, and no line end the program did not write.
-    let job = start_out(&session, "job", "printf 'a\\377b'; echo e >&2; printf f; exit 3");
-    let waited = session.fux().arg("wait").arg(&job).run();
-    assert_eq!(String::from_utf8_lossy(&waited.stdout), format!("pid {}\nstate exited 3\n", pid_of(&job)));
-    assert_eq!(fs::read(job.join("out")).unwrap(), b"a\xffbe\nf");
-    // The folder has the facts of a run and `out`, and none of a terminal's: nothing to type to, no screen.
-    assert!(["run", "state", "status"].iter().all(|name| job.join(name).exists()));
-    assert!(!job.join("in").exists() && !job.join("main").exists());
-    assert_eq!(read(&job.join("log")), "");
-    // None of its three streams is a terminal, and it has none it could open.
-    let alone =
-        "for n in 0 1 2; do test -t $n && echo terminal $n; done; (: < /dev/tty) 2> /dev/null && echo tty; exit 0";
-    // (Nor is the size it is given any terminal's: that is the program's to read.)
-    let alone = session
-        .started(session.fux().env("COLUMNS", "wide").args(["start", "--out", "alone", "--", "sh", "-c", alone]));
-    assert!(String::from_utf8_lossy(&session.fux().arg("wait").arg(&alone).run().stdout).ends_with("state exited 0\n"));
-    assert_eq!(read(&alone.join("out")), "");
-    // A program that cannot be started is a start that failed, as in any pane; a name is a number when none is given.
-    let none = session.fux().args(["start", "--out", "none", "--", "/no/such/program"]).run();
-    assert!(
-        none.status.code() == Some(127)
-            && String::from_utf8_lossy(&none.stderr).contains("cannot start /no/such/program")
-    );
-    assert_eq!(session.fux().args(["start", "--out", "root", "--", "/"]).run().status.code(), Some(126));
-    assert_eq!(session.started(session.fux().args(["start", "--out", "--", "true"])), session.0.join("main/1"));
-}
-
-#[test]
-fn kill_on_the_ctl_of_a_pane_with_no_terminal_is_a_signal_to_its_program_and_its_group() {
-    let session = Session::new("outkill");
-    // `kill` alone is a hangup, as on a terminal. The holder holds the folder's lock until it is gone.
-    let plain = start_out(&session, "plain", "exec sleep 600");
-    let lock = fuxix::open(&plain, false).unwrap();
-    assert!(lock.try_lock_shared().is_err(), "the holder holds its folder");
-    let generation = || fact(&plain, "generation").parse::<u64>().unwrap();
-    let up = generation();
-    send(&plain.join("ctl"), "kill\n");
-    assert!(String::from_utf8_lossy(&session.fux().arg("wait").arg(&plain).run().stdout).ends_with("state killed 1\n"));
-    assert!(lock.try_lock_shared().is_ok(), "its lock went with it");
-    // (`generation` numbers the writings of `state`: even when the files agree.)
-    assert!(generation() > up && generation() % 2 == 0, "{up} {}", generation());
-    // Its program ended, what it left in its group is hung up, as a terminal's is by the kernel.
-    let left = session.0.join("left");
-    let leader = start_out(&session, "leader", &format!("sleep 600 & echo $! > '{}'; exit 0", left.display()));
-    assert!(session.fux().arg("wait").arg(&leader).ended().success());
-    let left = fact(&session.0, "left").parse::<i32>().unwrap();
-    until("what the program left running is hung up", || fuxix::signal_to(left, 0).is_err());
-    // A program that ignores it is sent the signal asked for, and so is what it started. What a pane
-    // with no terminal cannot do is refused.
-    let stubborn = start_out(&session, "stubborn", "trap '' HUP; sleep 600 & echo ready; wait");
-    until("the program is ready", || read(&stubborn.join("out")) == "ready\n");
-    send(&stubborn.join("ctl"), "kill\nresize 80 24\nkill 0\n");
-    until("what cannot be done is logged", || read(&stubborn.join("log")).lines().count() == 2);
-    assert!(read(&stubborn.join("log")).starts_with("ctl: resize 80 24: ") && fact(&stubborn, "state") == "running");
+fn kill_on_ctl_alone_hangs_up_and_with_a_number_signals_the_programs_group() {
+    let session = Session::new("kill");
+    // A program that ignores the hangup is sent the signal asked for, and so is what it started.
+    let stubborn = session.start("stubborn", &["sh", "-c", "trap '' HUP; sleep 600 & echo ready; wait"]);
+    until("the program is ready", || read(&stubborn.join("shown/screen")).contains("ready"));
+    send(&stubborn.join("ctl"), "kill\nkill 0\n");
+    until("what cannot be done is logged", || read(&stubborn.join("log")).lines().count() == 1);
+    assert!(read(&stubborn.join("log")).starts_with("ctl: kill 0: "), "{}", read(&stubborn.join("log")));
+    until("it is hung up", || fact(&stubborn, "state") == "hungup");
     send(&stubborn.join("ctl"), "kill 15\n");
     let waited = session.fux().arg("wait").arg(&stubborn).run();
     assert!(String::from_utf8_lossy(&waited.stdout).ends_with("state killed 15\n"), "{waited:?}");
     let group = -pid_of(&stubborn);
     until("nothing of its group is left", || fuxix::signal_to(group, 0).is_err());
-    // Its folder removed, the pane is over: its holder hangs up the program's group, and leaves.
-    let gone = start_out(&session, "gone", "exec sleep 600");
-    let group = -pid_of(&gone);
-    fs::remove_dir_all(&gone).unwrap();
-    until("the program is hung up", || fuxix::signal_to(group, 0).is_err());
 }
 
 #[test]
-fn a_program_with_no_terminal_that_stops_has_not_ended() {
+fn a_program_that_stops_has_not_ended() {
     // Stopped through `ctl`, it is still held, and told what comes. (A wait that took a stop for an end
     // ended such a pane on macOS: D131.)
-    let session = Session::new("outstop");
+    let session = Session::new("stop");
     let (stop, cont) = if cfg!(target_os = "macos") { (17, 19) } else { (19, 18) };
-    let stopped = start_out(&session, "stopped", "exec sleep 600");
+    let stopped = session.start("stopped", &["sleep", "600"]);
     send(&stopped.join("ctl"), format!("kill {stop}\n"));
     let ps = || Command::new("ps").args(["-o", "stat=", "-p", &pid_of(&stopped).to_string()]).run().stdout;
     until_or(
@@ -3932,40 +3874,6 @@ fn a_program_with_no_terminal_that_stops_has_not_ended() {
     assert!(state == "running" && alive.is_ok(), "{said}");
     send(&stopped.join("ctl"), format!("kill {cont}\nkill 15\n"));
     until("it is told to end, and ends", || fact(&stopped, "state") == "killed 15");
-}
-
-#[test]
-fn a_viewer_draws_a_pane_with_no_terminal_as_an_empty_tile_and_not_as_lost() {
-    let session = Session::new("outview");
-    let job = start_out(&session, "w/job", "exec sleep 600");
-    let t = session.start("w/t", &["sh", "-c", "echo ready; exec sleep 600"]);
-    assert!(session.fux().args(["layout", "w", "split", "row", "t", "beside", "job"]).ended().success());
-    let mut start = session.fux();
-    start.env("COLUMNS", "60").env("LINES", "10").args([
-        "start",
-        "v/view",
-        "--",
-        env!("CARGO_BIN_EXE_fux"),
-        "view",
-        "w",
-    ]);
-    let view = session.started(&mut start);
-    until("both tiles are drawn", || read(&view.join("shown/screen")).contains("ready"));
-    assert!(!read(&view.join("shown/screen")).contains("lost"), "{}", read(&view.join("shown/screen")));
-    // A pane with a terminal is alive while something reads its `in`, as one kept elsewhere is.
-    let kept = fuxix::open(t.join("in"), false).unwrap();
-    let holder = read(&t.join("status")).lines().find_map(|line| line.strip_prefix("holder ")?.parse().ok()).unwrap();
-    fuxix::signal_to(holder, 9).unwrap();
-    send(&job.join("ctl"), "kill\n");
-    until("its end is drawn", || read(&view.join("shown/screen")).contains(" killed 1 "));
-    assert!(!read(&view.join("shown/screen")).contains("lost"), "{}", read(&view.join("shown/screen")));
-    drop(kept);
-    // What is typed at it is taken by nothing, and the viewer says why.
-    assert!(session.fux().args(["layout", "w", "pane", "job"]).ended().success());
-    send(&view.join("in"), "x");
-    until("the viewer says it", || read(&view.join("shown/screen")).contains("job has no terminal"));
-    // It was asked no size: it has no terminal to take one.
-    assert_eq!(read(&job.join("log")), "");
 }
 
 #[test]
@@ -4031,14 +3939,11 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
 }
 
 #[test]
-fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
-    let session = Session::new("closeboth");
-    let pty_pane = session.start("one", &["sh", "-c", "printf ONE_READY; exec sleep 600"]);
-    let out_pane = start_out(&session, "main/two", "printf TWO_READY; exec sleep 600");
-    until("both panes are ready", || {
-        read(&pty_pane.join("shown/screen")).contains("ONE_READY") && read(&out_pane.join("out")).contains("TWO_READY")
-    });
-    // `C-b x y` as a viewer runs it: in a folder whose `pane` and `session` lead to the two.
+fn closing_a_pane_ends_it_at_once() {
+    let session = Session::new("close");
+    let pane = session.start("one", &["sh", "-c", "printf ONE_READY; exec sleep 600"]);
+    until("the pane is ready", || read(&pane.join("shown/screen")).contains("ONE_READY"));
+    // `C-b x y` as a viewer runs it: in a folder whose `pane` and `session` lead to the pane and its session.
     let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
     let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
     let closed_gone = || {
@@ -4047,19 +3952,15 @@ fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
             .filter_map(Result::ok)
             .all(|e| !e.file_name().to_string_lossy().starts_with(".closed."))
     };
-    for (name, pane) in [("one", &pty_pane), ("two", &out_pane)] {
-        let here = session.0.join(format!(".close-{name}"));
-        fs::create_dir_all(&here).unwrap();
-        std::os::unix::fs::symlink(pane, here.join("pane")).unwrap();
-        std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
-        let program = pid_of(pane).to_string();
-        let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
-        assert!(closed.status.success(), "{closed:?}");
-        // The program is hung up, a job with no terminal too (before, it ran on with its folder
-        // gone), and the folder goes.
-        until("the program was hung up", || !alive(&program));
-        until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
-        fs::remove_dir_all(&here).unwrap();
-    }
+    let here = session.0.join(".close");
+    fs::create_dir_all(&here).unwrap();
+    std::os::unix::fs::symlink(&pane, here.join("pane")).unwrap();
+    std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
+    let program = pid_of(&pane).to_string();
+    let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
+    assert!(closed.status.success(), "{closed:?}");
+    // The program is hung up, and the folder goes.
+    until("the program was hung up", || !alive(&program));
+    until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
 }

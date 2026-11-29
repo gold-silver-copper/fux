@@ -36,7 +36,6 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 fux dir                         print the default session's directory
 fux start [PANE] [-- PROGRAM…]  start a pane; PANE is NAME (in main), WORKSPACE/NAME or WORKSPACE/, and not one that is there
-fux start --out [PANE] [-- …]   the same with no terminal: the program's output and errors go to the pane's file `out`
 fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid and the state it left
 fux view [WORKSPACE [KEYS]]     show a workspace's panes in tiles and tabs (default: main), with the key scripts of KEYS
 fux layout [WORKSPACE [EDIT…]]  print the layout of a workspace (default: main), or edit it
@@ -204,11 +203,7 @@ fn text(path: &Path, most: u64) -> String {
 
 fn start(args: &[OsString]) -> Result<(), Failed> {
     let mut sections = args.splitn(2, |arg| arg == "--");
-    let (out, given) = match sections.next().unwrap_or_default() {
-        [first, given @ ..] if first == "--out" => (true, given),
-        given => (false, given),
-    };
-    let name = match given {
+    let name = match sections.next().unwrap_or_default() {
         [] => String::new(),
         [name] => name.to_str().ok_or("start takes a PANE that is text")?.to_string(),
         _ => return Err("start takes one PANE, then -- and the program".into()),
@@ -249,18 +244,17 @@ fn start(args: &[OsString]) -> Result<(), Failed> {
     // (Blocking: whoever looked at the folder in the moment since it was made holds a shared lock for a moment.)
     let entered = std::env::set_current_dir(&dir).and_then(|()| sys::open(".", false));
     let lock = entered.and_then(|lock| lock.lock().map(|()| lock)).map_err(|e| fail(&dir, e))?;
-    let started = launch(&cwd, lock, out, sections.next().unwrap_or_default());
+    let started = launch(&cwd, lock, sections.next().unwrap_or_default());
     started.map_err(|Failed(code, why)| Failed(code, format!("{}: {why}", dir.display())))?;
     Ok(say(dir.as_os_str().as_bytes())?)
 }
 
 /// Starts the holder of a pane we hold the lock of and are in, and waits until it is up. `cwd` is where we were.
-fn launch(cwd: &Path, lock: File, out: bool, program: &[OsString]) -> Result<(), Failed> {
+fn launch(cwd: &Path, lock: File, program: &[OsString]) -> Result<(), Failed> {
     let log = File::create("log").map_err(|e| format!("cannot make the log: {e}"))?;
     let me = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
     let mut holder = Command::new(me);
-    // (`--out` before the working directory, which is a whole path and so never that word.)
-    holder.arg("hold").args(out.then_some("--out")).arg(cwd).args(program);
+    holder.arg("hold").arg(cwd).args(program);
     holder.args(program.is_empty().then(|| var("SHELL").unwrap_or_else(|| "/bin/sh".into())));
     holder.stdin(Stdio::from(lock)).stdout(Stdio::piped()).stderr(log);
     sys::new_session(&mut holder, false);

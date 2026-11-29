@@ -17,8 +17,7 @@ START A PANE
     P=$(fux start agent-demo/job -- sh)       # workspace agent-demo, pane job: prints $D/agent-demo/job
     ls "$D" "$D/agent-demo"                   # workspaces; the panes of one
 NAME is WORKSPACE/PANE (or PANE alone: the workspace main, ALSO WHEN YOU TYPE IT IN A PANE OF
-ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not - or layout; a PANE given as --out alone is the option: write main/--out for a pane of
-that name. (A workspace may be a directory's path instead, one that begins with / or
+ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not - or layout. (A workspace may be a directory's path instead, one that begins with / or
 . : `fux start /some/where/job` puts the pane in /some/where, a session or not, and
 `fux start ./job` MAKES THE PANE'S FOLDER IN THE DIRECTORY YOU ARE IN. What is printed is the
 folder's own path, links followed.) No program after -- means $SHELL, else /bin/sh. The program gets the
@@ -31,17 +30,6 @@ program: 127 if it said there is no such file (the program, the interpreter its 
 directory that is gone), 126 for any other error (not executable, a directory, no permission to
 enter the working directory); the folder stays and its log says why. 1 for any other failure of
 start (a name taken, a bad name, the directory could not be printed).
-With --out the program has no terminal: its input is /dev/null, it leads a session of its own,
-and what it writes to its output and its errors goes as it is written, byte for byte, to one file
-of the pane, `out`. Such a pane has `out` and none of a terminal's files (in, main/, shown, size,
-cursor, modes, history, marks...): only `ctl` and the facts of its run (state, status, run, command,
-generation, log). Its environment is passed on as it is, COLUMNS and LINES too. When its program
-ends, its holder hangs up what is left of its group, as a terminal's end does (what should outlive
-it is started with nohup or setsid, as under a terminal; what such a survivor writes still lands
-in `out` after fux wait). Killed outright, its holder leaves the program running: no terminal
-hangs it up. A pane with a terminal has main/, and stays one with an `out` file beside it.
-    O=$(fux start --out agent-demo/out -- sh -c 'printf "a\377b"; echo e >&2; exit 3')
-    fux wait "$O" | tail -n 1; od -c "$O/out"           # state exited 3; a 377 b e \n, nothing more
 
 WAIT FOR WHAT YOU EXPECT
 `shown/screen` is what the pane shows now, as plain text (`shown` is a link to the folder of
@@ -148,8 +136,6 @@ marks   `LINE AT KIND`, a line for each prompt mark of a shell that makes them (
         last thousand
 marks.dropped   a number: how many marks were dropped from the front of `marks` (`0` until
         there were more than a thousand). Line n of `marks` is mark number that + n (below)
-out     (a pane started with --out, and only such a pane: it is made before `run`) what its
-        program wrote to its output and errors, as it wrote it, without bound
 log     what the holder refused or lost. (Also: clipboard.)
 One file read by itself is always whole. Two files read one after the other may be of two
 writings of the files (a `lines` one scroll behind its `screen`). Where they must agree,
@@ -162,11 +148,9 @@ times it was the same even number; else read again, with a limit:
 each time: one that writes a file writes it anew, `> file` inside it and not after `together`.
 It keeps what it knows in `d`, `g` and `tries`: the command must leave those names alone, and
 not call `together` itself. DIR must name the same pane throughout. The number speaks for what
-the holder alone writes: not for `cwd` (the program's to write too), `out` (the program's
-alone), `log`, the FIFOs or files of your own. A pane whose holder was killed
+the holder alone writes: not for `cwd` (the program's to write too), `log`, the FIFOs or files of your own. A pane whose holder was killed
 while it wrote stays odd: the limit runs out, and you take the files as they are.)
-The text a pane with a terminal keeps, oldest first, wrapped rows joined into lines (of one
-started with --out it is `cat "$O/out"`):
+The text a pane keeps, oldest first, wrapped rows joined into lines:
     whole() { cat "$1/history.1" "$1/history" 2>/dev/null || :; awk -v w="$(sed -n 2p "$1/main/lines")" 'BEGIN { n = split(w, a, " "); for (i = 1; i <= n; i++) j[a[i] + 1] = 1 } { r[NR] = $0; if ($0 != "") last = NR } END { for (i = 1; i <= last; i++) printf "%s%s", (i > 1 && !j[i] ? "\n" : ""), r[i]; if (last) print "" }' "$1/main/screen"; }
     whole "$P" | tail -n 5
     f=$(mktemp); snap() { whole "$P" > "$f"; }; together "$P" snap && tail -n 1 "$f"; rm -f "$f"
@@ -184,7 +168,7 @@ terminal its last screen, first; one that was killed did not, and `state running
 get. The pane stays.
     J=$(fux start agent-demo/ls -- sh -c 'ls /; exit 3')
     code=$(fux wait "$J" | sed -n 's/^state exited //p'); echo "exit code $code"
-    whole "$J"                                # all it printed (cat "$J/out", started with --out)
+    whole "$J"                                # all it printed
 fux wait has no limit: it waits as long as the program runs. To bound it, wait for the
 holder to go (here for up to 50 tries), and then ask:
     ended "$J" 50 && fux wait "$J" | tail -n 1
@@ -254,14 +238,10 @@ own number, and what it started is in it as a rule (a job-control shell's jobs a
     while kill -0 -"$p" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 50 ] || break; sleep 0.1; done
     kill -0 -"$p" 2>/dev/null || echo "nothing of it is left"
 Removing a pane's directory ends the pane too (its holder sees it within 2 seconds).
-In a pane with no terminal (--out) `ctl` has one command, kill [SIGNAL]: its holder, the program's
-parent, sends the program's process group the signal (1, the hangup, if none is named), until
-it has seen the program end. Its waiting thread has reaped the leader by then: while any member
-of the group lives the group's number is not given out again, and with none left the signal as
-a rule reaches nobody; no number read from a file is signalled. Removing the folder is that
-hangup too, and so is the program's end.
+`kill SIGNAL` (a number) has the holder, the program's parent, send the program's process group
+that signal, until it has seen the program end; no number read from a file is signalled.
 Ended with SIGTERM:
-    K=$(fux start --out agent-demo/sleeper -- sleep 600); echo 'kill 15' > "$K/ctl"; fux wait "$K" | tail -n 1
+    K=$(fux start agent-demo/sleeper -- sleep 600); echo 'kill 15' > "$K/ctl"; fux wait "$K" | tail -n 1
 
 MANY PANES
     for i in 1 2 3; do fux start "agent-demo/w$i" -- sh -c "sleep 0.$i; echo done $i; exit $i" > /dev/null; done

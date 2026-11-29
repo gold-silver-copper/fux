@@ -58,16 +58,14 @@ struct Holder {
     noticed: u32,
     ctl_line: Vec<u8>,
     logged: usize,
+    /// The program's number, which leads its own process group: what `kill SIGNAL` is sent to.
+    program: i32,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
 /// ends. `fux start` locked the directory and handed the lock over as this
 /// process's standard input: it is held for exactly as long as the holder lives.
 pub fn hold(args: &[OsString]) -> Result<(), Failed> {
-    let (out, args) = match args {
-        [first, args @ ..] if first == "--out" => (true, args),
-        args => (false, args),
-    };
     let [cwd, program, program_args @ ..] = args else { return Err("hold is started by `fux start`".into()) };
     // Refuse bare invocations whose stdin is not the pane directory handed over by `fux start`.
     let lock = io::stdin().as_fd().try_clone_to_owned().map(File::from).and_then(|file| file.metadata());
@@ -84,46 +82,35 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         let size = value.to_str().and_then(|n| n.parse().ok()).filter(|n| (1..=SIZE_MAX).contains(&usize::from(*n)));
         size.ok_or(format!("{name} is not a number from 1 to {SIZE_MAX}"))
     };
-    // (With no terminal they are the program's to read, and no size of the holder's.)
-    let (cols, rows) = if out { (80, 24) } else { (number("COLUMNS", 80)?, number("LINES", 24)?) };
+    let (cols, rows) = (number("COLUMNS", 80)?, number("LINES", 24)?);
     let size = Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 };
     let mut child = Command::new(program);
     child.args(program_args).current_dir(cwd);
     // The slave stays open until this function ends, so that output a program wrote just before it
     // ended is not thrown away (macOS drops it when the last slave closes).
-    let pty = if out {
-        // Output and errors are one descriptor, so in `out` they are in the order written. Made
-        // before `run`: what a folder that has a `run` has an `out` of, has had no terminal.
-        let file = OpenOptions::new().append(true).create_new(true).open("out");
-        let file = file.and_then(|file| Ok((file.try_clone()?, file))).map_err(|e| format!("cannot make out: {e}"))?;
-        child.stdin(Stdio::null()).stdout(file.0).stderr(file.1);
-        None
-    } else {
-        let (master, slave) = sys::pty(size).map_err(|e| format!("cannot open a pty: {e}"))?;
-        let stdio = || slave.try_clone().map(Stdio::from).map_err(|e| format!("cannot copy the pty: {e}"));
-        // The program is told what terminal it is in, and no size but the terminal's own. (Which
-        // pane it is in, it finds in the files: `keys/.here`.)
-        child.env("TERM", TERM).env_remove("COLUMNS").env_remove("LINES");
-        child
-            .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", crate::TERM_PROGRAM)
-            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        child.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
-        Some((master, slave))
-    };
-    sys::new_session(&mut child, pty.is_some());
-    let (master, _slave) = pty.unzip();
+    let (master, slave) = sys::pty(size).map_err(|e| format!("cannot open a pty: {e}"))?;
+    let stdio = || slave.try_clone().map(Stdio::from).map_err(|e| format!("cannot copy the pty: {e}"));
+    // The program is told what terminal it is in, and no size but the terminal's own. (Which
+    // pane it is in, it finds in the files: `lib/here`.)
+    child.env("TERM", TERM).env_remove("COLUMNS").env_remove("LINES");
+    child
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", crate::TERM_PROGRAM)
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    child.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
+    sys::new_session(&mut child, true);
     // The command as `status` shows it: without control characters, and its first 4,096 characters.
     let command = plain(&args.iter().skip(1).map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     let command: String = command.chars().take(4096).collect();
     let mut holder = Holder {
         term: Term::new(usize::from(cols), usize::from(rows)),
-        pty: master.map(|master| (master, Vec::new())),
+        pty: Some((master, Vec::new())),
         written: HashMap::new(),
         generation: 0,
         noticed: 0,
         ctl_line: Vec::new(),
         logged: 0,
+        program: 0,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
     // The FIFOs are there for as long as the pane is kept, and not after: not after a program
@@ -175,8 +162,7 @@ impl Holder {
             sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
             replace("run", format!("{:032x}\n", u128::from_ne_bytes(bits)).as_bytes())
         };
-        let input = if self.pty.is_some() { sys::fifo("in").map(Some) } else { Ok(None) };
-        let fifos = input.and_then(|input| Ok((input, sys::fifo("ctl")?)));
+        let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
         let fifos = fifos.and_then(|fifos| run().map(|()| fifos));
         let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
         let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs, the run or the status: {e}"))?;
@@ -189,6 +175,7 @@ impl Holder {
             Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy()))
         })?;
         let pid = child.id();
+        self.program = pid as i32;
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
         if let Err(e) = status(Some(pid)) {
@@ -205,59 +192,7 @@ impl Holder {
             let _ = end_writer.write_all(state.as_bytes());
         });
         waiter.map_err(|e| format!("cannot start a thread: {e}"))?;
-        Ok(match &input {
-            Some(input) => self.run(input, &ctl, &mut ended),
-            None => self.keep(pid as i32, &ctl, &mut ended),
-        }?)
-    }
-
-    /// Keeps a pane whose program has no terminal until the program ends; a round of writing is `state`.
-    /// `kill [SIGNAL]` on `ctl` is sent to the group the program leads, until the holder has seen it end.
-    /// The waiting thread has reaped the leader by then: while any member of the group lives the group's
-    /// number is not given out again, and with none left the signal as a rule reaches nobody.
-    fn keep(&mut self, pid: i32, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
-        let state = |holder: &mut Self, state: &str| {
-            let round = holder.turn(true).and_then(|()| replace("state", format!("{state}\n").as_bytes()));
-            let round = round.and_then(|()| holder.turn(false));
-            round.unwrap_or_else(|e| holder.log(&format!("cannot write the state (the program {state}): {e}")));
-        };
-        state(self, "running");
-        let _ = crate::say(b"");
-        let mut buffer = [0; CTL_LINE_MAX];
-        loop {
-            let wanted = [(Some(ended.as_fd()), sys::POLLIN), (Some(ctl.as_fd()), sys::POLLIN)];
-            let [over, commanded] =
-                sys::wait(wanted, LOOK_EVERY.as_millis() as i32).map_err(|e| format!("cannot wait: {e}"))?;
-            if over != 0 {
-                let mut end = String::new();
-                let _ = ended.read_to_string(&mut end);
-                // What it left in its group is hung up, as a terminal's is when its program ends.
-                let _ = sys::signal_to(-pid, 1);
-                state(self, &end);
-                return Ok(());
-            }
-            // The directory is the pane: when it is gone, its program is hung up, as a terminal's is.
-            if fs::symlink_metadata("ctl").is_err() {
-                let _ = sys::signal_to(-pid, 1);
-                return Ok(());
-            }
-            let n = if commanded != 0 { (&*ctl).read(&mut buffer).unwrap_or(0) } else { 0 };
-            for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), CTL_LINE_MAX) {
-                let words = line.as_deref().map(str::split_whitespace).map(|mut w| [w.next(), w.next(), w.next()]);
-                let signal = match words {
-                    None => Err(format!("a line over {CTL_LINE_MAX} bytes was dropped")),
-                    Some([None, ..]) => continue,
-                    Some([Some("kill"), None, _]) => Ok(1),
-                    Some([Some("kill"), Some(number), None]) => {
-                        number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1".into())
-                    }
-                    Some(_) => Err("the program has no terminal: the one command is kill [SIGNAL]".into()),
-                };
-                if let Err(e) = signal.and_then(|signal| sys::signal_to(-pid, signal).map_err(|e| e.to_string())) {
-                    self.log(&format!("ctl: {}{e}", line.map_or(String::new(), |line| format!("{line}: "))));
-                }
-            }
-        }
+        Ok(self.run(&input, &ctl, &mut ended)?)
     }
 
     fn run(&mut self, input: &File, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
@@ -424,12 +359,21 @@ impl Holder {
         match words.next() {
             // Anyone may have something noticed: the words after `notify`, as a program's own notice.
             Some("notify") => self.term.notice(line.trim_start().strip_prefix("notify").unwrap_or_default().trim()),
-            Some("kill") if words.next().is_none() => {
+            Some("kill") => match (words.next(), words.next()) {
                 // Closing the master is the hangup. What the program and its
                 // children do about it is theirs to decide.
-                self.pty = None;
-                return Ok(());
-            }
+                (None, _) => {
+                    self.pty = None;
+                    return Ok(());
+                }
+                // A signal goes to the group the program leads. (The holder has not seen it end: while any
+                // member of the group lives its number is not given out again.)
+                (Some(number), None) => {
+                    let signal = number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?;
+                    return sys::signal_to(-self.program, signal).map_err(|e| e.to_string());
+                }
+                _ => return Err("kill takes one SIGNAL, a number, or none".into()),
+            },
             Some("resize") => {
                 let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
                 let (cols, rows, cell) = match numbers.as_slice() {
@@ -451,7 +395,7 @@ impl Holder {
                 self.term.told().cell = (usize::from(cell.0), usize::from(cell.1));
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
-            _ => return Err("not a command (kill, resize COLS ROWS, notify TEXT)".into()),
+            _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),
         }
         self.collect(READ_BUDGET);
         Ok(())
