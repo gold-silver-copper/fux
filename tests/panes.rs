@@ -111,6 +111,67 @@ fn end(session: &Path, started: &[Started], by: Instant) -> Vec<String> {
     wrong
 }
 
+/// The closed world of FORMAT.md §2: every name in a session, its workspaces and their panes that has
+/// no dot first is a row there. A session holds workspaces and a workspace panes, folders both; a
+/// pane's names, and those in its `main/` and `alt/`, are the rows' names. What is wrong is given back.
+fn closed_world(session: &Path) -> Vec<String> {
+    let rows = format_rows();
+    let entries = |dir: &Path| -> Vec<(String, PathBuf, bool)> {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        let entries = entries.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path(), e.path().is_dir()));
+        entries.filter(|(name, ..)| !name.starts_with('.')).collect()
+    };
+    let mut wrong = Vec::new();
+    let mut stranger =
+        |path: &Path, what: &str| wrong.push(format!("{}: {what}, not a row of FORMAT.md §2", path.display()));
+    for (_, workspace, folder) in entries(session) {
+        if !folder {
+            stranger(&workspace, "a file in the session");
+            continue;
+        }
+        for (_, pane, folder) in entries(&workspace) {
+            if !folder {
+                stranger(&pane, "a file in a workspace");
+                continue;
+            }
+            for (name, path, folder) in entries(&pane) {
+                if !rows.contains(&name) {
+                    stranger(&path, "a name in a pane");
+                } else if folder && (name == "main" || name == "alt") {
+                    for (inner, path, _) in entries(&path) {
+                        if !rows.contains(&format!("main/{inner}")) {
+                            stranger(&path, "a name in a screen's folder");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// The names of FORMAT.md §2's rows, as its first column has them: each word in backquotes, with
+/// `{a,b}` spelt out and a folder's `/` taken off. (`alt/`'s four files are `main/`'s, as its row says.)
+fn format_rows() -> Vec<String> {
+    let table = include_str!("../FORMAT.md").split("## 2.").nth(1).unwrap().split("## 3.").next().unwrap();
+    let mut rows = Vec::new();
+    for line in table.lines().filter(|line| line.starts_with("| `")) {
+        let first = line.split(" | ").next().unwrap();
+        for word in first.split('`').skip(1).step_by(2).flat_map(str::split_whitespace) {
+            match word.split_once('{') {
+                Some((stem, rest)) => {
+                    rows.extend(rest.trim_end_matches('}').split(',').map(|part| format!("{stem}{part}")));
+                }
+                None => rows.push(word.trim_end_matches('/').to_string()),
+            }
+        }
+    }
+    assert!(
+        ["run", "holder", "main/cursor", "history.1", "shown"].iter().all(|name| rows.iter().any(|row| row == name))
+    );
+    rows
+}
+
 /// A process as `ps` tells of it: its number, its parent's, its process group's, and the whole line
 /// (which ends in its command line).
 struct Process {
@@ -148,7 +209,10 @@ fn processes(pids: &[u32], by: Instant) -> Result<Vec<Process>, String> {
 struct Session(PathBuf);
 impl Drop for Session {
     fn drop(&mut self) {
-        let wrong = self.end();
+        // (Looked at before the end takes the folder away; a test that is failing says that, not this.)
+        let strangers = if std::thread::panicking() { Vec::new() } else { closed_world(&self.0) };
+        let mut wrong = self.end();
+        wrong.extend(strangers);
         sessions().retain(|session| session.0 != self.root());
         // (The test's last session: its watcher is told that it is over.)
         SCENARIO.with(|scenario| {
@@ -500,7 +564,7 @@ fn what_a_test_runs_and_writes_to_ends_at_the_tests_one_deadline() {
     assert!(after.elapsed() < Duration::from_secs(3), "{:?}", after.elapsed());
     // A FIFO nobody reads holds no test: writing to it fails, and reading it finds nothing.
     fs::create_dir_all(&session.0).unwrap();
-    let fifo = session.0.join("fifo");
+    let fifo = session.0.join(".fifo");
     // (This test's deadline is over: the command has a moment of its own.)
     let made = Command::new("mkfifo").arg(&fifo).begin().end_by(Instant::now() + Duration::from_secs(10));
     assert!(made.is_ok_and(|made| made.success()));
@@ -586,10 +650,10 @@ fn the_tests_stop_also_when_what_ends_their_sessions_does_not_return() {
     // the sessions has a time of its own, the tests stop when it is over, and what was not done is said.
     let shim = Session::new("shim");
     fs::create_dir_all(&shim.0).unwrap();
-    fs::write(shim.0.join("ps"), "#!/bin/sh\nexec cat \"$0.fifo\"\n").unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(shim.0.join("ps")).ended().success());
-    assert!(Command::new("mkfifo").arg(shim.0.join("ps.fifo")).ended().success());
-    let path = format!("{}:{}", shim.0.display(), std::env::var("PATH").unwrap());
+    fs::write(shim.root().join("ps"), "#!/bin/sh\nexec cat \"$0.fifo\"\n").unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(shim.root().join("ps")).ended().success());
+    assert!(Command::new("mkfifo").arg(shim.root().join("ps.fifo")).ended().success());
+    let path = format!("{}:{}", shim.root().display(), std::env::var("PATH").unwrap());
     let began = Instant::now();
     let set = [("TEST_LIMIT", "2"), ("TEST_HELD", "1"), ("PATH", path.as_str())];
     let out = tests(&["a_test_that_opens_a_fifo_nobody_writes"], &set);
@@ -650,7 +714,7 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
     // time, the program waits until the test has seen that one.)
     let session = Session::new("turns");
     let prints = "awk 'BEGIN { pad = sprintf(\"%245s\", \"\"); gsub(/ /, \"x\", pad); \
-        for (i = 0; i < 36000; i++) { if (i == 18000) { fflush(); while (system(\"[ -e \\\"$PANE/go\\\" ]\")) system(\"sleep 0.05\") } printf \"\\033[3%dm%06d\\033[m%s\\n\", i % 8, i, pad; if (i % 700 == 699) { fflush(); system(\"sleep 0.01\") } } }'";
+        for (i = 0; i < 36000; i++) { if (i == 18000) { fflush(); while (system(\"[ -e \\\"$PANE/.go\\\" ]\")) system(\"sleep 0.05\") } printf \"\\033[3%dm%06d\\033[m%s\\n\", i % 8, i, pad; if (i % 700 == 699) { fflush(); system(\"sleep 0.01\") } } }'";
     let mut start = session.fux();
     start.env("COLUMNS", "120").env("LINES", "36").env("PANE", session.0.join("main/lines"));
     start.args(["start", "lines", "--", "sh", "-c", prints]);
@@ -664,7 +728,7 @@ fn history_is_put_aside_where_a_line_ends_however_the_lines_come() {
         let first = aside.get(..6).map(<[u8]>::to_vec);
         if aside.len() > 252 && turns.last().map(|(_, _, first)| first) != Some(&first) {
             turns.push((aside.len(), aside.ends_with(b"\n") && aside.len().is_multiple_of(252), first));
-            fs::write(pane.join("go"), "").unwrap();
+            fs::write(pane.join(".go"), "").unwrap();
         }
         over
     });
@@ -722,14 +786,14 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
     assert_eq!(folder("alt"), folder("main"), "the same names in each screen's folder");
     // The pane's text, as the keys make it, is the program's screen while the program is open, and no
     // more; for a key that goes by the marks it is the shell's, whose lines they number.
-    let text = session.0.join("text");
+    let text = session.0.join(".text");
     let made = |words: &[&str]| {
         let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
         assert!(script.arg(&pane).arg(&text).args(words).ended().success());
         read(&text)
     };
     assert_eq!(made(&[]).trim_end_matches('\n'), file("alt/screen").trim_end_matches('\n'));
-    let marked = made(&[&session.0.join("marks").to_string_lossy()]);
+    let marked = made(&[&session.0.join(".marks").to_string_lossy()]);
     assert!(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
@@ -1045,21 +1109,21 @@ fn fux_has_no_variable_of_its_own_and_a_command_typed_in_a_pane_means_what_it_me
     // and no workspace named is `main`, not the pane's own (the binary does not know its pane).
     let me = env!("CARGO_BIN_EXE_fux");
     let typed = format!(
-        "env | grep -E '^(FUX_|TERM=|TERM_PROGRAM|COLORTERM|COLUMNS|LINES)' | LC_ALL=C sort > '{0}/env'; \
-         '{me}' start q -- sleep 600 > '{0}/started'; '{me}' dir > '{0}/dir'\n",
+        "env | grep -E '^(FUX_|TERM=|TERM_PROGRAM|COLORTERM|COLUMNS|LINES)' | LC_ALL=C sort > '{0}/.env'; \
+         '{me}' start q -- sleep 600 > '{0}/.started'; '{me}' dir > '{0}/.dir'\n",
         pane.display()
     );
     send(&pane.join("in"), typed);
-    until("the commands typed in the pane have answered", || read(&pane.join("dir")).ends_with('\n'));
-    assert_eq!(read(&pane.join("started")), format!("{}\n", session.0.join("main/q").display()));
-    assert_eq!(read(&pane.join("dir")), format!("{}\n", session.0.display()));
+    until("the commands typed in the pane have answered", || read(&pane.join(".dir")).ends_with('\n'));
+    assert_eq!(read(&pane.join(".started")), format!("{}\n", session.0.join("main/q").display()));
+    assert_eq!(read(&pane.join(".dir")), format!("{}\n", session.0.display()));
     assert!(!elsewhere.exists(), "something was made where a variable said");
     let expected = format!(
         "COLORTERM=truecolor\nFUX_COL=80x12\nFUX_DIR={0}\nFUX_EDIT=ed\nFUX_KEYS={0}/keys\nFUX_PANE={0}/w9/p\nFUX_ROW=40x24\nFUX_SOCKET=/another\nFUX_VIEW=/a/viewer\nFUX_WS=w9\nTERM=xterm-256color\nTERM_PROGRAM=fux\nTERM_PROGRAM_VERSION={1}\n",
         elsewhere.display(),
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(read(&pane.join("env")), expected);
+    assert_eq!(read(&pane.join(".env")), expected);
     assert_eq!(fact(&pane, "size"), "90 24");
     // The viewer reads none of them either. Told no workspace and no keys, it is the default session's,
     // shows `main` and writes the keys into the config directory: not what the three variables name.
@@ -1099,19 +1163,19 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     let session = Session::new("end");
     let pane = session.start(
         "a",
-        &["sh", "-c", "trap 'echo hup > \"$PANE/saw\"; exit 0' HUP; echo r''eady; while :; do sleep 1; done"],
+        &["sh", "-c", "trap 'echo hup > \"$PANE/.saw\"; exit 0' HUP; echo r''eady; while :; do sleep 1; done"],
     );
     until("the program has set its trap", || read(&pane.join("shown/screen")).contains("ready"));
     send(&pane.join("ctl"), "kill\n");
-    until("the program saw the hangup", || read(&pane.join("saw")) == "hup\n");
+    until("the program saw the hangup", || read(&pane.join(".saw")) == "hup\n");
     until("its end is in `state`", || fact(&pane, "state") == "exited 0");
 
     // A program that ends without a word: `state` changes and the text does not. `generation` is
     // written again all the same, an even number, after the fact: who watches that one file finds the end.
-    let quiet = session.start("q", &["sh", "-c", "until [ -e \"$PANE/go\" ]; do sleep 0.05; done"]);
+    let quiet = session.start("q", &["sh", "-c", "until [ -e \"$PANE/.go\" ]; do sleep 0.05; done"]);
     let stamp = || stamp_of(&quiet, "generation");
     let (running, first, text) = (fact(&quiet, "state"), stamp(), stamp_of(&quiet, "main/screen.styled"));
-    fs::write(quiet.join("go"), "").unwrap();
+    fs::write(quiet.join(".go"), "").unwrap();
     until("its end is written", || {
         stamp() != first && fact(&quiet, "generation").parse::<u64>().is_ok_and(|n| n % 2 == 0)
     });
@@ -1189,13 +1253,13 @@ fn a_pane_made_narrow_and_wide_again_loses_no_text_and_history_only_grows() {
 fn a_flood_is_published_a_bounded_number_of_times_and_loses_no_line() {
     let session = Session::new("flood");
     // (~2.25 MB, `y\r\n` with ONLCR: more than four times what is read between two rounds, 512 KiB.)
-    let floods = "until [ -e \"$PANE/go\" ]; do sleep 0.05; done; yes | head -n 750000; echo done; sleep 600";
+    let floods = "until [ -e \"$PANE/.go\" ]; do sleep 0.05; done; yes | head -n 750000; echo done; sleep 600";
     let pane = session.start("yes", &["sh", "-c", floods]);
     // Each round of writing ends with the next even number in `generation`: how many there were is
     // read from the numbers, however often the file was looked at.
     let rounds = || fact(&pane, "generation").parse::<f64>().map_or(0.0, |n| (n / 2.0).floor());
     let (start, first, screen) = (Instant::now(), rounds(), || read(&pane.join("shown/screen")));
-    fs::write(pane.join("go"), "").unwrap();
+    fs::write(pane.join(".go"), "").unwrap();
     until("the flood has ended", || of_one_round(&pane, || screen().contains("\ndone\n")) == Some(true));
     let (publishes, seconds) = (rounds() - first, start.elapsed().as_secs_f64() + 0.1);
     // A round waits 8 ms after the one before, however the program and the holder are scheduled.
@@ -1500,24 +1564,24 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     // An editor for the test: it is called `vim`, so it is given a line number; it notes that
     // and copies the file it was to open. (The copy has its name only when it is whole, and the
     // note is written before it: a result that is there is all there, and of this key.)
-    let out = session.0.join("out");
+    let out = session.0.join(".out");
     let fake = |words: &str| {
         format!(
             "#!/bin/sh\nfor a; do f=$a; done\npwd -P > \"$OUT.in\"\necho \"{words}\" > \"$OUT.at\"\ncp \"$f\" \"$OUT.new\" && mv \"$OUT.new\" \"$OUT\"\n"
         )
     };
-    fs::write(session.0.join("vim"), fake("$1")).unwrap();
-    Command::new("chmod").arg("+x").arg(session.0.join("vim")).ended();
+    fs::write(session.root().join("vim"), fake("$1")).unwrap();
+    Command::new("chmod").arg("+x").arg(session.root().join("vim")).ended();
     let clear = || {
         let _ = fs::remove_file(&out);
-        let _ = fs::remove_file(session.0.join("out.at"));
+        let _ = fs::remove_file(session.0.join(".out.at"));
     };
     let key = |name: &str| {
         clear();
         let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(&pane));
-        assert!(script.env("EDITOR", session.0.join("vim")).env("OUT", &out).ended().success());
-        until("the editor was given the file", || out.exists() && session.0.join("out.at").exists());
-        (read(&out), read(&session.0.join("out.at")).trim().trim_start_matches('+').parse::<usize>().unwrap())
+        assert!(script.env("EDITOR", session.root().join("vim")).env("OUT", &out).ended().success());
+        until("the editor was given the file", || out.exists() && session.0.join(".out.at").exists());
+        (read(&out), read(&session.0.join(".out.at")).trim().trim_start_matches('+').parse::<usize>().unwrap())
     };
     // The last command's output, and nothing else.
     assert_eq!(key("S-c"), ("alpha\nbeta\n".to_string(), 1));
@@ -1534,14 +1598,14 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     // viewer was started, not from the folder of the key's script, which is gone by now.
     let (text, line) = key("[");
     assert_eq!((text.lines().count(), text.lines().last()), (line, Some("$")));
-    assert_eq!(read(&session.0.join("out.in")), format!("{}\n", session.root().join("home").display()));
+    assert_eq!(read(&session.0.join(".out.in")), format!("{}\n", session.root().join("home").display()));
     assert_eq!(fs::read_dir(session.0.join(".view.0")).unwrap().count(), 1, "a key's folder was left");
     // A command that prints nothing has no output to open, and the key says so; one whose
     // output does not end its line has that output, every character of it whole, without the
     // prompt that follows on the line. (And the editor is run as `.editor` in the keys' directory says.)
     let quiet = "m() { printf '\\033]133;%s\\007' \"$1\"; }; \
         m A; printf '$ '; m B; echo printf; m C; printf 'e\\314\\201\\347\\225\\214'; m 'D;0'; \
-        m A; printf '$ '; m B; until [ -e \"$PANE/go\" ]; do sleep 0.05; done; echo true; m C; m 'D;0'; m A; printf '$ '; m B; sleep 600";
+        m A; printf '$ '; m B; until [ -e \"$PANE/.go\" ]; do sleep 0.05; done; echo true; m C; m 'D;0'; m A; printf '$ '; m B; sleep 600";
     let pane = session.start("quiet", &["sh", "-c", quiet]);
     until("the first command is done", || read(&pane.join("marks")).lines().count() == 6);
     let run_in = |name: &str, pane: &Path, edit: String| {
@@ -1549,13 +1613,13 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
         let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(pane));
         String::from_utf8(script.env("OUT", &out).run().stdout).unwrap()
     };
-    let run = |name: &str| run_in(name, &pane, format!("{} \"line-$2\" \"$1\"", session.0.join("vim").display()));
+    let run = |name: &str| run_in(name, &pane, format!("{} \"line-$2\" \"$1\"", session.root().join("vim").display()));
     clear();
     // (The editor's tab is shown: `.edit` says so to the viewer.)
     assert!(run("S-c").starts_with("pane "));
     until("the editor was given the output", || read(&out) == "e\u{301}界\n");
-    assert_eq!(read(&session.0.join("out.at")), "line-1\n");
-    fs::write(pane.join("go"), "").unwrap();
+    assert_eq!(read(&session.0.join(".out.at")), "line-1\n");
+    fs::write(pane.join(".go"), "").unwrap();
     until("the second command is done", || read(&pane.join("marks")).lines().count() == 10);
     assert_eq!(
         run("S-c"),
@@ -1592,12 +1656,12 @@ fn a_shell_that_ends_with_127_closes_its_pane_and_a_command_that_cannot_be_run_s
     let session = Session::new("could");
     fs::create_dir_all(&session.0).unwrap();
     let wrapper = concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.shell");
-    fs::write(session.0.join("sh127"), "#!/bin/sh\nexit 127\n").unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(session.0.join("sh127")).ended().success());
+    fs::write(session.0.join(".sh127"), "#!/bin/sh\nexit 127\n").unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(session.0.join(".sh127")).ended().success());
     // (`.shell` is told the session, where it finds its pane's folder when the shell has ended.)
     let here = session.0.to_str().unwrap();
     let mut start = session.fux();
-    start.env("SHELL", session.0.join("sh127")).args(["start", "ran", "--", wrapper, here]);
+    start.env("SHELL", session.0.join(".sh127")).args(["start", "ran", "--", wrapper, here]);
     let ran = session.started(&mut start);
     let seen = || format!(": its screen is {:?}", read(&ran.join("shown/screen")).trim());
     until_or("the pane of a shell that ended with 127 is gone", seen, || !ran.exists());
@@ -1786,6 +1850,8 @@ fn a_fifo_where_a_named_pane_would_be_is_refused_at_once() {
     let refused = session.fux().args(["start", "p", "--", "sleep", "600"]).run();
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success() && said.contains("main/p: the name is taken"), "{refused:?}");
+    // (Nothing of fux's is a FIFO there: the test takes its own away.)
+    fs::remove_file(session.0.join("main/p")).unwrap();
 }
 
 #[test]
@@ -1799,6 +1865,7 @@ fn a_fifo_where_a_workspace_would_be_is_refused_at_once() {
     let said = String::from_utf8_lossy(&refused.stderr);
     let named = said.starts_with(&format!("fux: {}: ", session.0.join("main").display()));
     assert!(!refused.status.success() && named, "{refused:?}");
+    fs::remove_file(session.0.join("main")).unwrap();
 }
 
 #[test]
@@ -1810,7 +1877,7 @@ fn a_link_where_a_file_is_written_anew_is_not_written_through() {
     let draws = "trap '' HUP; echo r''eady; read x; printf '\\033]0;drawn\\007'; sleep 600";
     let pane = session.start("p", &["sh", "-c", draws]);
     until("the program is there", || read(&pane.join("shown/screen")).contains("ready"));
-    let kept = |name: &str| session.0.join(name);
+    let kept = |name: &str| session.root().join(name);
     for (link, file) in [(".state.new", "state-kept"), ("title", "title-kept"), (".title.new", "new-kept")] {
         fs::write(kept(file), "not the pane's\n").unwrap();
         std::os::unix::fs::symlink(kept(file), pane.join(link)).unwrap();
@@ -1844,6 +1911,8 @@ fn a_link_where_a_file_is_written_anew_is_not_written_through() {
             read(&pane.join("main/screen")).contains("shown") != stops
                 && read(&pane.join("log")).contains("cannot write the pane's files") == stops
         });
+        // (The test's own folder goes: it is no name of the pane's.)
+        fs::remove_dir(pane.join(folder)).unwrap();
     }
 }
 
@@ -1878,7 +1947,7 @@ fn the_viewer_writes_to_a_fifo_under_a_panes_name_and_to_nothing_a_link_there_le
     fs::create_dir_all(&pane).unwrap();
     // (A folder is a pane, and a tab, by its `run`: anyone may write one.)
     fs::write(pane.join("run"), "0123456789abcdef0123456789abcdef\n").unwrap();
-    let kept = [("in", inner.0.join("typed-kept")), ("ctl", inner.0.join("asked-kept"))];
+    let kept = [("in", inner.0.join(".typed-kept")), ("ctl", inner.0.join(".asked-kept"))];
     assert!(Command::new("mkfifo").args(kept.iter().map(|(_, fifo)| fifo)).ended().success());
     for (name, fifo) in &kept {
         std::os::unix::fs::symlink(fifo, pane.join(name)).unwrap();
@@ -1975,7 +2044,7 @@ fn the_windows_focus_is_not_told_to_a_program_that_asks_no_more() {
     let (outer, inner) = (Session::new("focusout"), Session::new("focusin"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
-    let asks_then_stops = "stty raw -echo; printf '\\033[?1004h'; until [ -e \"$PANE/go\" ]; do sleep 0.05; done; printf '\\033[?1004l'; exec cat -vt";
+    let asks_then_stops = "stty raw -echo; printf '\\033[?1004h'; until [ -e \"$PANE/.go\" ]; do sleep 0.05; done; printf '\\033[?1004l'; exec cat -vt";
     let one = inner.start("one", &["sh", "-c", asks_then_stops]);
     until("it asks", || fact(&one, "modes") == "focus");
     let view = outer.start("view", &viewer(&inner, &keys));
@@ -1983,7 +2052,7 @@ fn the_windows_focus_is_not_told_to_a_program_that_asks_no_more() {
     std::thread::sleep(Duration::from_millis(500));
     let pid = fact(&view, "pid");
     assert!(Command::new("kill").args(["-STOP", &pid]).ended().success());
-    fs::write(one.join("go"), "").unwrap();
+    fs::write(one.join(".go"), "").unwrap();
     until("it asks no more", || fact(&one, "modes").is_empty());
     send(&view.join("in"), "\x1b[O");
     std::thread::sleep(Duration::from_millis(300));
@@ -2026,11 +2095,11 @@ fn a_name_that_is_a_number_of_no_line_is_chosen_without_a_word_of_complaint() {
     let folder = Session::new("pickzero");
     let (path, list) = (finderless(&folder.0), folder.0.join("list"));
     fs::write(&list, "one\tthe first\n0\tnought\n").unwrap();
-    fs::write(folder.0.join("typed"), "0\n").unwrap();
+    fs::write(folder.0.join(".typed"), "0\n").unwrap();
     let mut pick = folder.command("/bin/sh");
     pick.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.pick")).arg(&list).args(["echo", "chose"]);
     pick.env("PATH", path);
-    let out = pick.run_from(Some(fs::File::open(folder.0.join("typed")).unwrap()));
+    let out = pick.run_from(Some(fs::File::open(folder.0.join(".typed")).unwrap()));
     let (said, wrong) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(said.ends_with("chose 0\n") && wrong.is_empty(), "{said:?} {wrong:?}");
 }
@@ -2161,7 +2230,7 @@ fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_wher
     let (outer, inner) = (Session::new("souter"), Session::new("sinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
-    fs::write(keys.join("x"), "#!/bin/sh\necho \"$COLUMNS $LINES\" > session/told\n").unwrap();
+    fs::write(keys.join("x"), "#!/bin/sh\necho \"$COLUMNS $LINES\" > session/.told\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("x")).ended();
     inner.start("one", &["sleep", "600"]);
     let views = |session: &Session, keys: &Path, first: &str| {
@@ -2171,8 +2240,8 @@ fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_wher
     let view =
         outer.start("view", &["sh", "-c", &views(&inner, &keys, "stty raw -echo; dd bs=1 count=1 >/dev/null 2>&1")]);
     send(&view.join("in"), "gx");
-    until("the key's script ran", || read(&inner.0.join("told")).ends_with('\n'));
-    assert_eq!(read(&inner.0.join("told")), "80 24\n");
+    until("the key's script ran", || read(&inner.0.join(".told")).ends_with('\n'));
+    assert_eq!(read(&inner.0.join(".told")), "80 24\n");
     // A terminal that says it has no rows (a pty whose size nobody set) has told no size: the workspace's
     // first shell is started all the same, at 80 by 24, as `fux start` has it when it is told none.
     // (Its `.empty` notes whether it was told any rows.)
@@ -2228,7 +2297,7 @@ fn a_paste_ends_marked_as_it_began_whatever_the_program_asks_by_then() {
     let (outer, inner) = (Session::new("p2outer"), Session::new("p2inner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
-    let reads = "stty raw -echo; printf '\\033[?2004h'; dd bs=1 count=7 2>/dev/null > \"$PANE/began\"; printf '\\033[?2004l'; exec cat -v";
+    let reads = "stty raw -echo; printf '\\033[?2004h'; dd bs=1 count=7 2>/dev/null > \"$PANE/.began\"; printf '\\033[?2004l'; exec cat -v";
     let pane = inner.start("a", &["sh", "-c", reads]);
     until("the program asks for pastes marked", || fact(&pane, "modes").contains("paste"));
     let view = outer.start("view", &viewer(&inner, &keys));
@@ -2238,7 +2307,7 @@ fn a_paste_ends_marked_as_it_began_whatever_the_program_asks_by_then() {
     until("the program asks for them no more", || !fact(&pane, "modes").contains("paste"));
     send(&view.join("in"), "b\x1b[201~Z");
     until("the rest arrives", || read(&pane.join("shown/screen")).contains('Z'));
-    assert_eq!(read(&pane.join("began")), "\x1b[200~a", "a paste that was asked marked did not begin marked");
+    assert_eq!(read(&pane.join(".began")), "\x1b[200~a", "a paste that was asked marked did not begin marked");
     assert_eq!(
         read(&pane.join("shown/screen")).trim_end(),
         "b^[[201~Z",
@@ -2254,23 +2323,23 @@ fn a_paste_larger_than_a_pane_takes_at_once_is_cut_and_said_and_holds_no_key() {
     let (outer, inner) = (Session::new("p3outer"), Session::new("p3inner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
-    fs::write(keys.join("C-t"), "#!/bin/sh\necho ran > session/ran\n").unwrap();
+    fs::write(keys.join("C-t"), "#!/bin/sh\necho ran > session/.ran\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-t")).ended();
-    let reads = "stty raw -echo && : > \"$PANE/ready\"; until [ -e \"$PANE/go\" ]; do sleep 0.05; done; exec cat > \"$PANE/got\"";
+    let reads = "stty raw -echo && : > \"$PANE/.ready\"; until [ -e \"$PANE/.go\" ]; do sleep 0.05; done; exec cat > \"$PANE/.got\"";
     let pane = inner.start("a", &["sh", "-c", reads]);
-    until("the program is raw", || pane.join("ready").exists());
+    until("the program is raw", || pane.join(".ready").exists());
     let view = outer.start("view", &viewer(&inner, &keys));
     until("the terminal has said what it is like", || fact(&view, "modes").contains("paste"));
     let pasted: String = (0..1 << 17).map(|n| format!("{n:07}\n")).collect();
     send(&view.join("in"), format!("\x1b[200~{pasted}\x1b[201~"));
     until("the corner says what was not typed", || read(&view.join("shown/screen")).contains("typed"));
     send(&view.join("in"), "\x14");
-    until("the key's script ran", || inner.0.join("ran").exists());
+    until("the key's script ran", || inner.0.join(".ran").exists());
     // What the program reads, up to the first whole `\nEND\n` typed after it, is the start of what was
     // pasted (512 B fit the first write on any FIFO), not all of it, and in order: writes that do not
     // fit the FIFO are dropped whole, so a line with no neighbour one apart is where a gap was.
-    fs::write(pane.join("go"), "").unwrap();
-    let got = || fs::read(pane.join("got")).unwrap_or_default();
+    fs::write(pane.join(".go"), "").unwrap();
+    let got = || fs::read(pane.join(".got")).unwrap_or_default();
     until("the program has read what was typed", || {
         send(&view.join("in"), "\nEND\n");
         got().ends_with(b"\nEND\n")
@@ -2297,7 +2366,7 @@ fn a_key_script_is_told_the_size_the_terminal_has_when_the_key_is_typed() {
     let (outer, inner) = (Session::new("szouter"), Session::new("szinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
-    let tells = "#!/bin/sh\necho \"$COLUMNS $LINES\" > session/told\n";
+    let tells = "#!/bin/sh\necho \"$COLUMNS $LINES\" > session/.told\n";
     fs::write(keys.join("x"), tells).unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("x")).ended();
     inner.start("one", &["sleep", "600"]);
@@ -2306,8 +2375,8 @@ fn a_key_script_is_told_the_size_the_terminal_has_when_the_key_is_typed() {
     std::thread::sleep(Duration::from_millis(3200));
     send(&view.join("ctl"), "resize 83 27\n");
     send(&view.join("in"), "x");
-    until("the key's script ran", || read(&inner.0.join("told")).ends_with('\n'));
-    assert_eq!(read(&inner.0.join("told")), "83 27\n");
+    until("the key's script ran", || read(&inner.0.join(".told")).ends_with('\n'));
+    assert_eq!(read(&inner.0.join(".told")), "83 27\n");
 }
 
 #[test]
@@ -2427,9 +2496,9 @@ fn the_blank_lines_a_command_ended_with_are_in_its_output() {
     until("the marks and the output are there", || {
         read(&pane.join("marks")).lines().count() == 2 && read(&pane.join("shown/screen")).starts_with('A')
     });
-    let out = session.0.join("out");
+    let out = session.0.join(".out");
     // (An editor of the test's own, which `.edit` gives the file and no line: it is none it knows.)
-    let ed = session.0.join("ed");
+    let ed = session.root().join("ed");
     fs::write(&ed, "#!/bin/sh\ncat \"$1\" > \"$OUT.new\" && mv \"$OUT.new\" \"$OUT\"\n").unwrap();
     assert!(Command::new("chmod").arg("+x").arg(&ed).ended().success());
     let mut script = session.key(Path::new(keys), "C-b.d/S-c", "main", Some(&pane));
@@ -2453,7 +2522,7 @@ fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hun
         session.0.join(name)
     };
     let (text, list, typed) =
-        (file(".text.case", "a transcript\n"), file(".pick.case", "a\tpane a\n"), file("typed", "a\n"));
+        (file(".text.case", "a transcript\n"), file(".pick.case", "a\tpane a\n"), file(".typed", "a\n"));
     for (name, args) in [
         (".edit", vec!["--in", text.to_str().unwrap(), "1", "cat"]),
         (".pick", vec![list.to_str().unwrap(), "echo", "chose"]),
@@ -2475,7 +2544,7 @@ fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hun
     edits.args(["start", "w/edits", "--", "sh", &script(".shell"), here]);
     let edits = session.started(edits.args(["sh", &script(".edit"), "--in", text.to_str().unwrap(), "1"]).args(edit));
     // (No finder on the list's PATH: it asks, and waits for a line.)
-    let bin = session.0.join("bin");
+    let bin = session.0.join(".bin");
     fs::create_dir_all(&bin).unwrap();
     let links = "for tool in sh ls rm awk; do ln -s \"$(command -v $tool)\" \"$0/$tool\"; done";
     assert!(Command::new("sh").arg("-c").arg(links).arg(&bin).ended().success());
@@ -2667,7 +2736,7 @@ fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_a
     // (The line was ended where history was put aside, and `log` says so each time.)
     assert!(pane.join("history.1").exists() && read(&pane.join("log")).matches("was ended in history").count() == 2);
     // The pane's text as the keys make it, and the marks' places in it.
-    let text = session.0.join("text");
+    let text = session.0.join(".text");
     let mut script = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
     let add = script.arg(&pane).arg(&text).run().stdout;
     let add: i64 = String::from_utf8(add).unwrap().trim().parse().unwrap();
@@ -2691,13 +2760,13 @@ fn nothing_of_a_pane_changes_under_an_even_generation_also_when_the_odd_one_cann
     // it writes nothing, neither the screens nor the history, which waits (over a megabyte of it),
     // nor the log.
     let session = Session::new("even");
-    let prints = "read x; seq 1 200000; : > \"$PANE/printed\"; echo done; sleep 600";
+    let prints = "read x; seq 1 200000; : > \"$PANE/.printed\"; echo done; sleep 600";
     let pane = session.start("p", &["sh", "-c", prints]);
     let files = |pane: &Path| (fact(pane, "generation"), read(&pane.join("history")), read(&pane.join("main/screen")));
     let before = files(&pane);
     fs::create_dir(pane.join(".generation.new")).unwrap();
     send(&pane.join("in"), "\n");
-    until("the program has printed", || pane.join("printed").exists());
+    until("the program has printed", || pane.join(".printed").exists());
     assert!(files(&pane) == before, "a file changed while `generation` said {}", before.0);
     // When it can be written again, the next round is written whole and ends even, and no line is lost.
     fs::remove_dir(pane.join(".generation.new")).unwrap();
@@ -2806,7 +2875,7 @@ fn a_kitty_graphics_command_leaves_a_pane_as_it_was_and_its_program_is_told_only
     // come first, sends an image to be shown where the cursor is, and prints a word.
     let session = Session::new("nokitty");
     fs::create_dir_all(&session.0).unwrap();
-    let answer = session.0.join("answer");
+    let answer = session.0.join(".answer");
     let asks = format!(
         "stty raw -echo; printf '\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\\033\\\\\\033[c'; \
          dd bs=1 count=9 2>/dev/null > '{}'; \
@@ -2895,7 +2964,7 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
         fs::create_dir_all(folder.join("history/full")).unwrap();
         let log = fs::File::create(folder.join("log")).unwrap();
         let mut hold = session.fux();
-        let body = "until [ -e go ]; do sleep 0.02; done; i=1; while [ $i -le 40 ]; do echo L$i; i=$((i+1)); done; printf ok; exit 3";
+        let body = "until [ -e .go ]; do sleep 0.02; done; i=1; while [ $i -le 40 ]; do echo L$i; i=$((i+1)); done; printf ok; exit 3";
         hold.args(["hold", ".", "sh", "-c", body]);
         hold.current_dir(&folder).stdin(fuxix::open(&folder, false).unwrap()).stdout(Stdio::piped()).stderr(log);
         let run = hold.begin();
@@ -2906,7 +2975,7 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
         if !keep_blocked {
             fs::remove_dir_all(folder.join("history")).unwrap();
         }
-        fs::write(folder.join("go"), b"").unwrap();
+        fs::write(folder.join(".go"), b"").unwrap();
         assert!(run.end().success());
         folder
     };
