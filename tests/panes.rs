@@ -2216,7 +2216,9 @@ fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_wher
     let view = outer.start("view", &["sh", "-c", &views(&inner, &keys, "stty rows 0")]);
     let first = inner.0.join("main/1");
     let log = || format!(": its log says {:?}, the viewer's {:?}", read(&first.join("log")), read(&view.join("log")));
-    until_or("the first pane was started", log, || runs(&first) || !read(&first.join("log")).is_empty());
+    until_or("the first pane was started", log, || {
+        (runs(&first) && first.join("size").exists()) || !read(&first.join("log")).is_empty()
+    });
     assert_eq!((fact(&first, "state").as_str(), fact(&first, "size").as_str()), ("", "80 24"), "{}", log());
     assert_eq!(read(&inner.0.join(".lines")), "\n", "the script was told rows");
 }
@@ -2971,7 +2973,7 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
     let (a, b) = (inner.start("a", &["sh", "-c", &says("a")]), inner.start("b", &["sh", "-c", &says("b")]));
     // A pane's birth is its `run`'s time: b's is made the older, so b is the first tab. A folder
     // with no `run` is no pane, and no tab.
-    assert!(Command::new("touch").args(["-d", "2001-01-01"]).arg(b.join("run")).ended().success());
+    assert!(Command::new("touch").args(["-t", "200101010000"]).arg(b.join("run")).ended().success());
     fs::create_dir_all(inner.0.join("main/c")).unwrap();
     let mut start = outer.fux();
     start.env("COLUMNS", "70").env("LINES", "20").args(["start", "view", "--"]).args(viewer(&inner, &keys));
