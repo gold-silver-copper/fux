@@ -1,6 +1,8 @@
 # Design
 
 fux is a view over the filesystem and pane daemons. Everything else follows.
+The files themselves, name by name, and the protocols over them (birth, a round, a committed read,
+close, death, tabs, the menu, `fux lib`) are [FORMAT.md](FORMAT.md), the signed contract.
 
 ## The model
 

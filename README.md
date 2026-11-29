@@ -13,6 +13,8 @@ A terminal multiplexer that is a view over directories.
   the menu is one more script, that shows a pane of its own.
 
 fux runs on Linux and macOS with no external dependencies. Run `./sizes.sh` for the current line counts.
+Every name fux writes, who writes it and what it means is in [FORMAT.md](FORMAT.md), the signed
+contract; where this page and it disagree, FORMAT.md is right.
 
 ```sh
 cargo build --release                       # fux builds entirely from this tree (three crates, no others)
