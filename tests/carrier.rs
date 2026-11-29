@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod world;
+
 /// A variable of the test's own: set, this program was run by the test (or by the fux in it), and its
 /// words are a program's. (Not set, `cargo test hold` has given it a filter and no word of fux's.)
 const CARRIED: &str = "CARRIED";
@@ -174,6 +176,10 @@ fn carries(me: &Path, root: &Path) -> Result<(), String> {
     let ended = String::from_utf8_lossy(&out.stdout).into_owned();
     check(out.status.success() && ended.ends_with("state killed 1\n"), format!("wait: {ended:?} {}", said(&out)))?;
     check(folder.try_lock_shared().is_ok(), "the lock is still held after the holder has gone".into())?;
+
+    // What the pane left, in its workspace of the test's folder, is fux's: every name in its place.
+    let wrong = world::closed_world(root, None);
+    check(wrong.is_empty(), wrong.join("\n"))?;
 
     // The usage names fux, whatever the program is: after the program's own word it reads as it is typed.
     let out = carried(&["nothing"])?;

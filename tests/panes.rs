@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod world;
+
 /// How long a test has, all of it: two minutes (the whole of them takes a third of one), or the
 /// seconds `TEST_LIMIT` says. The helpers below end their waits at the one moment a test's first
 /// session set (`deadline`): a command that has not ended by then is killed and named, and a FIFO
@@ -111,67 +113,6 @@ fn end(session: &Path, started: &[Started], by: Instant) -> Vec<String> {
     wrong
 }
 
-/// The closed world of FORMAT.md §2: every name in a session, its workspaces and their panes that has
-/// no dot first is a row there. A session holds workspaces and a workspace panes, folders both; a
-/// pane's names, and those in its `main/` and `alt/`, are the rows' names. What is wrong is given back.
-fn closed_world(session: &Path) -> Vec<String> {
-    let rows = format_rows();
-    let entries = |dir: &Path| -> Vec<(String, PathBuf, bool)> {
-        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-        let entries = entries.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path(), e.path().is_dir()));
-        entries.filter(|(name, ..)| !name.starts_with('.')).collect()
-    };
-    let mut wrong = Vec::new();
-    let mut stranger =
-        |path: &Path, what: &str| wrong.push(format!("{}: {what}, not a row of FORMAT.md §2", path.display()));
-    for (_, workspace, folder) in entries(session) {
-        if !folder {
-            stranger(&workspace, "a file in the session");
-            continue;
-        }
-        for (_, pane, folder) in entries(&workspace) {
-            if !folder {
-                stranger(&pane, "a file in a workspace");
-                continue;
-            }
-            for (name, path, folder) in entries(&pane) {
-                if !rows.contains(&name) {
-                    stranger(&path, "a name in a pane");
-                } else if folder && (name == "main" || name == "alt") {
-                    for (inner, path, _) in entries(&path) {
-                        if !rows.contains(&format!("main/{inner}")) {
-                            stranger(&path, "a name in a screen's folder");
-                        }
-                    }
-                }
-            }
-        }
-    }
-    wrong
-}
-
-/// The names of FORMAT.md §2's rows, as its first column has them: each word in backquotes, with
-/// `{a,b}` spelt out and a folder's `/` taken off. (`alt/`'s four files are `main/`'s, as its row says.)
-fn format_rows() -> Vec<String> {
-    let table = include_str!("../FORMAT.md").split("## 2.").nth(1).unwrap().split("## 3.").next().unwrap();
-    let mut rows = Vec::new();
-    for line in table.lines().filter(|line| line.starts_with("| `")) {
-        let first = line.split(" | ").next().unwrap();
-        for word in first.split('`').skip(1).step_by(2).flat_map(str::split_whitespace) {
-            match word.split_once('{') {
-                Some((stem, rest)) => {
-                    rows.extend(rest.trim_end_matches('}').split(',').map(|part| format!("{stem}{part}")));
-                }
-                None => rows.push(word.trim_end_matches('/').to_string()),
-            }
-        }
-    }
-    assert!(
-        ["run", "holder", "main/cursor", "history.1", "shown"].iter().all(|name| rows.iter().any(|row| row == name))
-    );
-    rows
-}
-
 /// A process as `ps` tells of it: its number, its parent's, its process group's, and the whole line
 /// (which ends in its command line).
 struct Process {
@@ -210,7 +151,8 @@ struct Session(PathBuf);
 impl Drop for Session {
     fn drop(&mut self) {
         // (Looked at before the end takes the folder away; a test that is failing says that, not this.)
-        let strangers = if std::thread::panicking() { Vec::new() } else { closed_world(&self.0) };
+        let config = self.root().join("config/fux");
+        let strangers = if std::thread::panicking() { Vec::new() } else { world::closed_world(&self.0, Some(&config)) };
         let mut wrong = self.end();
         wrong.extend(strangers);
         sessions().retain(|session| session.0 != self.root());
@@ -283,13 +225,13 @@ impl Session {
         command
     }
     /// A key's script (its path in the keys' directory), to be run as a viewer runs it: in a folder of
-    /// its own in the folder of a viewer of this session that is not there (`.view.0`), which tells it
+    /// its own in the folder of a viewer of this session that is not there (`.view.tests0`), which tells it
     /// of the workspace, of the pane that has the keys if one is given, of the session, the keys and
     /// the viewer's FIFO; with this `fux` first in `PATH`, and no size of a terminal.
     /// The folder goes when the script has ended, as a viewer removes it: what the script started
     /// or left running has it no more.
     fn key(&self, keys: &Path, script: &str, workspace: &str, pane: Option<&Path>) -> Command {
-        let own = self.0.join(".view.0");
+        let own = self.0.join(".view.tests0");
         let folder = (1..).map(|n| own.join(n.to_string())).find(|folder| !folder.exists()).unwrap();
         fs::create_dir_all(&folder).unwrap();
         fs::write(own.join("cwd"), format!("{}\n", self.root().join("home").display())).unwrap();
@@ -1617,7 +1559,7 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     let (text, line) = key("[");
     assert_eq!((text.lines().count(), text.lines().last()), (line, Some("$")));
     assert_eq!(read(&session.0.join(".out.in")), format!("{}\n", session.root().join("home").display()));
-    assert_eq!(fs::read_dir(session.0.join(".view.0")).unwrap().count(), 1, "a key's folder was left");
+    assert_eq!(fs::read_dir(session.0.join(".view.tests0")).unwrap().count(), 1, "a key's folder was left");
     // A command that prints nothing has no output to open, and the key says so; one whose
     // output does not end its line has that output, every character of it whole, without the
     // prompt that follows on the line. (And the editor is run as `.editor` in the keys' directory says.)
@@ -1713,12 +1655,12 @@ fn the_workspace_chosen_is_told_to_the_viewer_that_is_there_and_no_file_is_made_
     );
     // (The key's script is told the viewer's FIFO by a link in its folder, which is gone when the
     // choice is made: the picker's pane was given the FIFO's own path.)
-    let view = session.0.join(".view.0/ctl");
+    let view = session.0.join(".view.tests0/ctl");
     fs::create_dir_all(view.parent().unwrap()).unwrap();
     let path = finderless(&session.0);
     let choose = || {
         assert!(session.key(&keys, "C-b.d/w/g", "main", None).env("PATH", &path).ended().success());
-        let _ = fs::remove_dir_all(session.0.join(".view.0/1"));
+        let _ = fs::remove_dir_all(session.0.join(".view.tests0/1"));
         let pane = session.0.join("main/1");
         until("the list is shown", || read(&pane.join("shown/screen")).contains("which (its number or its name)?"));
         send(&pane.join("in"), "main\r");
@@ -2596,39 +2538,45 @@ fn a_start_from_a_directory_that_is_gone_claims_no_name() {
 #[test]
 fn a_start_waits_for_a_shared_lock_taken_between_its_claim_and_its_lock() {
     // A reader that probes a folder the moment it is made holds a shared lock: `fux start` waits for
-    // it to go, and is not refused. A racer takes that lock as soon as the folder is there; where it
-    // lost the race the start is tried again under another name.
+    // it to go, and is not refused. The racer takes that lock as soon as the folder is there (where it
+    // lost the race, the start is tried again under another name), and holds it until the start is
+    // seen waiting for its own: on Linux, the kernel lists it as a blocked waiter in /proc/locks.
+    // Elsewhere that cannot be seen, and only its `log`, made once it has the lock, is not there.
     let session = Session::new("race");
     fs::create_dir_all(session.0.join("main")).unwrap();
+    // (A line of /proc/locks for a waiter: `N: -> FLOCK ADVISORY WRITE PID MAJOR:MINOR:INODE 0 EOF`.)
+    let waits = |inode: u64| {
+        let waiter = |line: &str| {
+            line.contains("->") && line.split_whitespace().any(|field| field.ends_with(&format!(":{inode}")))
+        };
+        read(Path::new("/proc/locks")).lines().any(waiter)
+    };
     for n in 0..500 {
         let dir = session.0.join(format!("main/r{n}"));
-        let (said, heard) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let end = deadline();
-        let racer = std::thread::spawn(move || {
-            while Instant::now() < end {
-                if let Ok(folder) = fs::File::open(&dir) {
-                    let won = folder.try_lock_shared().is_ok();
-                    said.send(Some(won)).unwrap();
-                    if won {
-                        let _ = released.recv();
-                    }
-                    return;
-                }
-            }
-            said.send(None).unwrap();
-        });
         let mut start = session.fux();
         start.args(["start", &format!("r{n}"), "--", "cat"]);
         let start = std::thread::spawn(move || start.run());
-        let won = heard.recv().unwrap().expect("the folder was never made");
-        let _ = release.send(());
-        racer.join().unwrap();
-        let out = start.join().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        if won {
+        let folder = loop {
+            if let Ok(folder) = fs::File::open(&dir) {
+                break folder;
+            }
+            assert!(!start.is_finished() && Instant::now() < deadline(), "the folder was never made");
+        };
+        if folder.try_lock_shared().is_ok() {
+            use std::os::unix::fs::MetadataExt;
+            if cfg!(target_os = "linux") {
+                let inode = folder.metadata().unwrap().ino();
+                until("the start waits for its lock, or has ended", || waits(inode) || start.is_finished());
+                assert!(!start.is_finished(), "the start did not wait for the lock: {:?}", start.join().unwrap());
+            }
+            assert!(!dir.join("log").exists(), "the start went on while the lock was held");
+            drop(folder);
+            let out = start.join().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             return;
         }
+        let out = start.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
     panic!("the racer never took the lock first");
 }
@@ -3055,11 +3003,17 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
     until("next and prev go round", || screen().starts_with("i-am-b") && fact(&b, "size") == "60 15");
     send(&ctl, "pane c\n");
     until("a name that is no tab is said", || screen().contains("no tab c"));
-    // A new pane is not focused until a script names it.
+    // A new pane is not focused until a script names it: what is typed once it is there (the viewer
+    // looks at its tabs before it takes a key) goes to the tab that had the focus.
     let d = inner.start("d", &["sh", "-c", &says("d")]);
+    until("the new pane has printed", || read(&d.join("shown/screen")).starts_with("i-am-d"));
+    send(&view.join("in"), "marker\r");
+    until_or("what is typed goes to the tab with the focus", screen, || {
+        read(&b.join("shown/screen")).contains("\nmarker\n")
+    });
+    assert!(screen().starts_with("i-am-b") && !read(&d.join("shown/screen")).contains("marker"));
     send(&ctl, "pane a\n");
     until("the tab named is shown", || screen().starts_with("i-am-a"));
-    assert!(screen().starts_with("i-am-a") && read(&d.join("shown/screen")).starts_with("i-am-d"));
     // The tab shown goes: the next is shown; the last goes: the last there is now.
     fs::rename(&a, inner.0.join(".a")).unwrap();
     until_or("the next tab is shown", screen, || screen().starts_with("i-am-d"));
@@ -3195,7 +3149,7 @@ fn a_menu_left_by_a_key_with_no_name_in_a_session_whose_path_has_a_blank_removes
     fs::create_dir_all(spaced.join("main")).unwrap();
     let keys = spaced.join(".keys");
     key_script(&keys, "C-b.d/n", "#!/bin/sh\n# next tab\necho next\n");
-    let folder = spaced.join(".view.0/1");
+    let folder = spaced.join(".view.tests0/1");
     fs::create_dir_all(&folder).unwrap();
     for (name, to) in [("session", spaced.clone()), ("keys", keys.clone()), ("workspace", spaced.join("main"))] {
         std::os::unix::fs::symlink(to, folder.join(name)).unwrap();
@@ -3331,4 +3285,41 @@ fn wait_on_a_pane_whose_holder_died_in_a_round_says_its_state_is_lost() {
     fs::write(pane.join("state"), "exited 0\n").unwrap();
     let waited = session.fux().arg("wait").arg(&pane).run();
     assert_eq!(String::from_utf8_lossy(&waited.stdout), format!("pid {}\nstate lost\n", fact(&pane, "pid")));
+}
+
+#[test]
+fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
+    // FORMAT.md §6's `kill -9` loop: panes are started, and each holder is killed with SIGKILL at
+    // another moment (as it is born, after its first round, in a flood of rounds and history, at
+    // rest). What is left is fux's, every name in its place, and each is lost to `fux wait`.
+    let session = Session::new("crash");
+    let mut panes = Vec::new();
+    for n in 0..16u64 {
+        let (name, pane) = (format!("c{n}"), session.0.join(format!("main/c{n}")));
+        let mut start = session.fux();
+        start.args(["start", &name, "--", "sh", "-c", "seq 1 100000; echo f''looded; exec cat"]);
+        let start = start.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).begin();
+        until("the holder is there", || fact(&pane, "holder").parse::<u32>().is_ok());
+        let generation = || fact(&pane, "generation").parse::<u64>().unwrap_or(0);
+        match n % 4 {
+            0 => {}
+            1 => until("the first round is written", || generation() >= 2),
+            2 => until("rounds of the flood are written", || generation() >= 2 + 2 * n),
+            _ => until("the flood is over", || read(&pane.join("main/screen")).contains("flooded")),
+        }
+        let holder = fact(&pane, "holder");
+        assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
+        until("the holder is gone", || !alive(&holder));
+        start.end();
+        panes.push(pane);
+    }
+    let wrong = world::closed_world(&session.0, Some(&session.root().join("config/fux")));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for pane in panes {
+        let waited = session.fux().arg("wait").arg(&pane).run();
+        let said = String::from_utf8_lossy(&waited.stdout).into_owned();
+        // (One killed before its `run` was written is no pane, and refused.)
+        let refused = !waited.status.success() && !pane.join("run").exists();
+        assert!(said.ends_with("\nstate lost\n") || refused, "{}: {said}", pane.display());
+    }
 }
