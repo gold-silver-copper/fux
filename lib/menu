@@ -81,7 +81,7 @@ f=${1%/} keys=$(readlink keys 2>/dev/null)
 title() { printf '%s\n' "${f#"$keys"/}" | sed 's|\.d/| |; s|\.d$||; s|/| |g'; }
 s=$(readlink session) || { echo "menu: run it from a key's script" >&2; exit 1; }
 ui= pick= rest=
-trap 'rm -rf "$ui" $pick $rest' EXIT
+trap 'rm -rf "$ui" "$pick" "$rest"' EXIT
 trap 'exit 1' HUP INT TERM
 while :; do
   # (Each pane is given a workspace and a file of its own for its answer, both gone before an entry

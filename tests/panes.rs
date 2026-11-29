@@ -3166,3 +3166,39 @@ fn closing_a_pane_ends_it_at_once() {
     until("the program was hung up", || !alive(&program));
     until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
 }
+
+#[test]
+fn a_menu_left_by_a_key_with_no_name_in_a_session_whose_path_has_a_blank_removes_only_its_own() {
+    // The session is `work sessions`, beside a folder `work`: what the menu removes as it leaves
+    // is its own scratch, whole paths, and never the sibling a path cut at its blank would name.
+    let session = Session::new("menublank");
+    let (spaced, sibling) = (session.root().join("work sessions"), session.root().join("work"));
+    fs::create_dir_all(sibling.join("kept")).unwrap();
+    fs::create_dir_all(spaced.join("main")).unwrap();
+    let keys = spaced.join(".keys");
+    key_script(&keys, "C-b.d/n", "#!/bin/sh\n# next tab\necho next\n");
+    let folder = spaced.join(".view.0/1");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, to) in [("session", spaced.clone()), ("keys", keys.clone()), ("workspace", spaced.join("main"))] {
+        std::os::unix::fs::symlink(to, folder.join(name)).unwrap();
+    }
+    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
+    let mut menu = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/menu"));
+    menu.arg(keys.join("C-b.d")).current_dir(&folder).env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap()));
+    let menu = menu.stdin(Stdio::null()).stdout(Stdio::piped()).begin();
+    let mut said = String::new();
+    let mut out = locked(&menu.child).stdout.take().unwrap();
+    while !said.ends_with('\n') {
+        let mut byte = [0; 1];
+        assert_eq!(out.read(&mut byte).unwrap(), 1, "the menu ended before it said what to show: {said:?}");
+        said.push(char::from(byte[0]));
+    }
+    let pane = PathBuf::from(said.trim_end().strip_prefix("show ").unwrap_or_else(|| panic!("{said:?}")));
+    until("the menu is drawn", || read(&pane.join("shown/screen")).contains("next tab"));
+    // (An arrow in the old form: a sequence that is no entry's key, and no name.)
+    send(&pane.join("in"), "\x1b[A");
+    assert!(menu.end().success());
+    assert!(sibling.join("kept").is_dir(), "the menu removed a folder that is not its own");
+    let left: Vec<_> = fs::read_dir(&spaced).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    assert!(left.iter().all(|name| !name.starts_with(".ui.") && !name.starts_with(".pick.")), "{left:?}");
+}
