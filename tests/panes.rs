@@ -4828,3 +4828,92 @@ fn a_program_that_removes_its_own_pane_at_once_was_started_and_so_is_its_pane() 
         });
     }
 }
+
+#[test]
+fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
+    let session = Session::new("closeboth");
+    let pty_pane = session.start("one", &["sh", "-c", "printf ONE_READY; exec sleep 600"]);
+    let out_pane = start_out(&session, "main/two", "printf TWO_READY; exec sleep 600");
+    until("both panes are ready", || {
+        read(&pty_pane.join("shown/screen")).contains("ONE_READY") && read(&out_pane.join("out")).contains("TWO_READY")
+    });
+    // `C-b x y` as a viewer runs it: in a folder whose `pane` and `session` lead to the two.
+    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
+    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+    let closed_gone = || {
+        fs::read_dir(&session.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".closed."))
+    };
+    for (name, pane) in [("one", &pty_pane), ("two", &out_pane)] {
+        let here = session.0.join(format!(".close-{name}"));
+        fs::create_dir_all(&here).unwrap();
+        std::os::unix::fs::symlink(pane, here.join("pane")).unwrap();
+        std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
+        let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
+        assert!(closed.status.success(), "{closed:?}");
+        // (A job with no terminal is ended too: before, it ran on with its folder gone.)
+        until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
+        fs::remove_dir_all(&here).unwrap();
+    }
+}
+
+#[test]
+fn a_pane_takes_colours_only_from_folders_nobody_else_writes_and_keeps_its_terminal_with_an_out_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let session = Session::new("trust");
+    fs::create_dir_all(&session.0).unwrap();
+    fs::set_permissions(&session.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = session.0.join("shared");
+    fs::create_dir_all(shared.join("work")).unwrap();
+    for folder in [&session.0, &shared] {
+        fs::write(folder.join("colours"), "background #112233\n").unwrap();
+    }
+    // (The answer to what the background is, and then to which keyboard flags are set.)
+    let asks = "stty raw -echo; printf '\\033]11;?\\033\\\\\\033[?u'; exec cat -vt";
+    let answered = |pane: &Path| {
+        until("the answers arrived", || read(&pane.join("shown/screen")).contains("u"));
+        read(&pane.join("shown/screen")).contains("1111/2222/3333")
+    };
+    // Under a folder another user may write to, or with a file another may write, the file is not read.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut cmd = session.fux();
+    cmd.args(["start", shared.join("work/job").to_str().unwrap(), "--", "sh", "-c", asks]);
+    let untrusted = session.started(&mut cmd);
+    assert!(!answered(&untrusted), "{}", read(&untrusted.join("shown/screen")));
+    send(&untrusted.join("ctl"), "kill\n");
+    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o660)).unwrap();
+    let grouped = session.start("grouped", &["sh", "-c", asks]);
+    assert!(!answered(&grouped), "{}", read(&grouped.join("shown/screen")));
+    send(&grouped.join("ctl"), "kill\n");
+    // The user's own file, in their own folders, is.
+    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o600)).unwrap();
+    let pane = session.start("linked_check", &["sh", "-c", asks]);
+    assert!(answered(&pane), "{}", read(&pane.join("shown/screen")));
+    // A stray `out` file inside a terminal pane: `.restore` still treats it as a terminal pane.
+    fs::write(pane.join("out"), "stray\n").unwrap();
+    send(&pane.join("ctl"), "kill\n");
+    assert!(session.fux().arg("wait").arg(&pane).ended().success());
+    let restored = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/.restore"))
+        .arg(&session.0)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .run();
+    assert!(
+        restored.status.success()
+            && String::from_utf8_lossy(&restored.stdout).contains("started main/linked_check again"),
+        "{:?}",
+        restored
+    );
+    send(&pane.join("ctl"), "kill\n");
+}

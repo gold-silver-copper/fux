@@ -35,7 +35,7 @@ printed() { for f in .before history.1 history main/screen; do [ ! -e "$1/$f" ] 
 left=0
 for p in "$D"/*/*/; do
   p=${p%/} name=${p#"$D"/}
-  [ -s "$p/command" ] && [ ! -e "$p/out" ] || continue
+  [ -s "$p/command" ] && { [ -d "$p/main" ] || [ ! -e "$p/out" ]; } || continue
   # (A viewer's own pane and a holder's: by its first argument as it was given, whole (the second of
   # the fields that a zero byte ends in `command`), whatever the program is called. So
   # any program whose first argument is the word `view` or `hold` is passed over too, and a viewer

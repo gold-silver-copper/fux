@@ -318,7 +318,10 @@ background #1c1c1c
 
 (`foreground`, `background`, `cursor`, or a palette number from 0 to 255, then `#` and
 six hex digits; of two lines for one colour the last counts, also when its value
-is none, which is no answer; any other line counts for nothing, and 16 KiB of the file are read). The
+is none, which is no answer; any other line counts for nothing, and 16 KiB of the file are read). A holder reads
+it, and `keyboard`, only if the file is yours and nobody else may write to it or to the two folders above the
+pane (a link is followed, and what it leads to is what counts): a pane started in `/tmp` is told nothing by
+another user's files. fux writes its files so, whatever the umask. The
 viewer asks its terminal once when it starts and, when the terminal has
 answered (or ten seconds have gone by, on a slow line), writes the file with what it was told, in place of the one that was
 there, yours too; a terminal that tells of no colour leaves the file as it
