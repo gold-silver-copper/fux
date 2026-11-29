@@ -248,8 +248,10 @@ Ended with SIGTERM:
 MANY PANES
     for i in 1 2 3; do fux start "agent-demo/w$i" -- sh -c "sleep 0.$i; echo done $i; exit $i" > /dev/null; done
     for i in 1 2 3; do fux wait "$D/agent-demo/w$i" | tail -n 1; done
-Every workspace and pane of the session, with its state (`runs` while it has none):
-    for q in "$D"/*/*/; do [ ! -f "$q/run" ] || echo "${q#"$D"/} $(cat "$q/state" 2>/dev/null || echo runs)"; done
+Every workspace and pane of the session, with its state. Whether a pane runs is its lock's to say, not
+its files': "$(fux lib)"/held DIR exits 0 held (it runs), 1 free (then `state` is how it ended, and
+none, or `hungup`, is a pane that was lost), 2 cannot tell (also where held cannot probe the lock):
+    L=$(fux lib); for q in "$D"/*/*/; do [ ! -f "$q/run" ] || { "$L/held" "$q" && s=runs || case $? in 1) s=$(cat "$q/state" 2>/dev/null || :); [ -n "$s" ] && [ "$s" != hungup ] || s=lost ;; *) s="cannot tell" ;; esac; echo "${q#"$D"/} $s"; }; done
 
 WHAT A PERSON SEES
 `fux view WORKSPACE` shows a workspace in a terminal (C-b d leaves it). Panes run the same
@@ -280,7 +282,7 @@ A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
 else ~/.config/fux/keys (or the directory named: fux view WORKSPACE KEYS), and while it runs a folder
 `.view.XXXXXX` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
 
-IF YOU HAVE PERL (optional: nothing else on this page needs it)
+IF YOU HAVE PERL (optional: nothing else on this page needs it, but fux's held, which cannot tell without it)
 The sh forms above can lose a write to a dead pane without a word, wait under a program that
 stopped reading, and take a long-dead pane for alive. With perl (Linux and macOS ship it) there are surer
 forms. A write that never waits and fails at once, saying why (512 bytes at most: of more, a part may go):

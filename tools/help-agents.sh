@@ -48,13 +48,13 @@ if [ -e "$work/timed_out" ] || [ "$result" -ne 0 ]; then
   exit 1
 fi
 # What the page says its commands print, they print; and what it started, it removed.
-for said in '^alt$' '^main$' "the main screen's first row is line [0-9][0-9]* of the pane's text" '^exit code 3$' '^state exited 3$' '^agent-demo/ls/ exited 3$' '^<<t1:[1-9][0-9]*>>$' ' end 1$' '^/$' '^state killed 15$' '^state exited 2$' \
+for said in '^alt$' '^main$' "the main screen's first row is line [0-9][0-9]* of the pane's text" '^exit code 3$' '^state exited 3$' '^<<t1:[1-9][0-9]*>>$' ' end 1$' '^/$' '^state killed 15$' '^state exited 2$' \
   'crash is dead, though it has no state: state lost' '^the write to the dead pane came back$' \
   'something of pane stubborn still runs' '^nothing of it is left$' '^bash --norc -i$'; do
   grep -q -- "$said" "$work/out" || { cat "$work/out" >&2; echo "help-agents: no '$said'" >&2; exit 1; }
 done
 if [ -n "$perl" ]; then
-  grep -q '^refused at once$' "$work/out" && grep -q '^crash holds no lock$' "$work/out" || { cat "$work/out" >&2; echo "help-agents: the perl forms" >&2; exit 1; }
+  grep -q '^refused at once$' "$work/out" && grep -q '^crash holds no lock$' "$work/out" && grep -q '^agent-demo/ls/ exited 3$' "$work/out" || { cat "$work/out" >&2; echo "help-agents: the perl forms" >&2; exit 1; }
 fi
 [ -d "$work/fux" ]
 [ ! -e "$work/fux/agent-demo" ]
