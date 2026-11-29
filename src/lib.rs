@@ -33,8 +33,8 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 fux dir                         print the default session's directory
 fux start [PANE] [-- PROGRAM…]  start a pane; PANE is NAME (in main), WORKSPACE/NAME or WORKSPACE/, and not one that is there
-fux start --out [PANE] [-- …]   the same with no terminal: the program's output and errors go to the pane's file `out`
-fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid and the state it left
+fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid (0: none) and its state (lost: none)
+fux lib                         install fux's scripts (here, text, close, held, …) if they are not there; print their directory
 fux view [WORKSPACE [KEYS]]     show a workspace's panes as tabs (default: main), with the key scripts of KEYS
 fux --help                      this summary and the complete guide (for people, scripts and agents)
 WORKSPACE (and what PANE has before its last /) is a name in the default session, or a directory's path if it begins with / or .";
@@ -58,6 +58,72 @@ impl From<&str> for Failed {
 /// A variable of the environment that is set and not empty, as a path.
 fn var(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The folder of the keys and of fux's scripts: `$XDG_CONFIG_HOME/fux`, else `~/.config/fux`.
+fn config() -> Option<PathBuf> {
+    var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config"))).map(|config| config.join(FOLDER))
+}
+
+/// fux's own scripts, every file of `lib/` by its name: what `fux lib` installs.
+const LIB: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/lib.rs"));
+
+/// Which scripts these are: the crate's version, `-`, and 8 hex digits of a hash (FNV-1a) of their names and bytes.
+fn lib_version() -> String {
+    let bytes = LIB.iter().flat_map(|(name, script)| name.bytes().chain([0]).chain(script.iter().copied()).chain([0]));
+    let hash = bytes.fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    format!("{}-{hash:08x}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Installs this build's scripts as `CONFIG/lib/V`, unless that is there (it is never compared or rewritten),
+/// and prints that folder. They are written into a folder of their own beside it, `.V.XXXXXX`, given the name in
+/// one rename: whoever finds the name finds them all. Where another got there first, that one stays.
+fn lib() -> Result<(), String> {
+    let config = config().ok_or("no config directory: neither XDG_CONFIG_HOME nor HOME is set")?;
+    let lib = std::path::absolute(config.join("lib")).map_err(|e| format!("{}: {e}", config.display()))?;
+    let (version, fail) = (lib_version(), |path: &Path, e: std::io::Error| format!("{}: {e}", path.display()));
+    let installed = lib.join(&version);
+    if fs::symlink_metadata(&installed).is_err() {
+        DirBuilder::new().mode(0o700).recursive(true).create(&lib).map_err(|e| fail(&lib, e))?;
+        let staged = unique(&lib, &format!(".{version}.")).map_err(|e| fail(&lib, e))?;
+        let write = |(name, script): &(&str, &[u8])| {
+            let file = staged.join(name);
+            fs::OpenOptions::new().write(true).create_new(true).open(&file)?.write_all(script)?;
+            fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        };
+        let written = LIB.iter().try_for_each(write).and_then(|()| fs::rename(&staged, &installed));
+        if written.is_err() {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        match written {
+            Err(e)
+                if !matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty) =>
+            {
+                return Err(fail(&installed, e));
+            }
+            _ => {}
+        }
+    }
+    say(installed.as_os_str().as_bytes())
+}
+
+/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir`.
+fn unique(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut random = sys::open("/dev/urandom", false)?;
+    loop {
+        let mut bits = [0; 6];
+        random.read_exact(&mut bits)?;
+        let name: String = bits
+            .iter()
+            .map(|bit| char::from(SIGNS.get(usize::from(*bit) % SIGNS.len()).copied().unwrap_or(b'x')))
+            .collect();
+        let folder = dir.join(format!("{prefix}{name}"));
+        match DirBuilder::new().mode(0o700).create(&folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => return made.map(|()| folder),
+        }
+    }
 }
 
 /// The default session's directory, the one a name is a name in: `$XDG_RUNTIME_DIR/fux`; else
@@ -200,11 +266,7 @@ fn text(path: &Path, most: u64) -> String {
 
 fn start(args: &[OsString]) -> Result<(), Failed> {
     let mut sections = args.splitn(2, |arg| arg == "--");
-    let (out, given) = match sections.next().unwrap_or_default() {
-        [first, given @ ..] if first == "--out" => (true, given),
-        given => (false, given),
-    };
-    let name = match given {
+    let name = match sections.next().unwrap_or_default() {
         [] => String::new(),
         [name] => name.to_str().ok_or("start takes a PANE that is text")?.to_string(),
         _ => return Err("start takes one PANE, then -- and the program".into()),
@@ -242,30 +304,27 @@ fn start(args: &[OsString]) -> Result<(), Failed> {
     // The lock on the pane's directory is the proof that a holder lives: the kernel drops it when the holder is
     // gone, however it went. We take it here and the holder inherits it, and the directory with it: entered
     // first, it is the one that is locked and the one the holder works in, even if it is renamed meanwhile.
-    let lock = std::env::set_current_dir(&dir).and_then(|()| sys::open(".", false)).map_err(|e| fail(&dir, e))?;
-    let started = match lock.try_lock() {
-        Ok(()) => launch(&cwd, lock, out, sections.next().unwrap_or_default()),
-        // (Of a folder made a moment ago: whoever looked at it in that moment has its lock.)
-        Err(_) => Err("its folder is locked by another".into()),
-    };
+    // (Blocking: whoever looked at the folder in the moment since it was made holds a shared lock for a moment.)
+    let entered = std::env::set_current_dir(&dir).and_then(|()| sys::open(".", false));
+    let lock = entered.and_then(|lock| lock.lock().map(|()| lock)).map_err(|e| fail(&dir, e))?;
+    let started = launch(&cwd, lock, sections.next().unwrap_or_default());
     started.map_err(|Failed(code, why)| Failed(code, format!("{}: {why}", dir.display())))?;
     Ok(say(dir.as_os_str().as_bytes())?)
 }
 
 /// Starts the holder of a pane we hold the lock of and are in, and waits until it is up. `cwd` is where we were.
-fn launch(cwd: &Path, lock: File, out: bool, program: &[OsString]) -> Result<(), Failed> {
+fn launch(cwd: &Path, lock: File, program: &[OsString]) -> Result<(), Failed> {
     let log = File::create("log").map_err(|e| format!("cannot make the log: {e}"))?;
     let me = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
     let mut holder = Command::new(me);
-    // (`--out` before the working directory, which is a whole path and so never that word.)
-    holder.arg("hold").args(out.then_some("--out")).arg(cwd).args(program);
+    holder.arg("hold").arg(cwd).args(program);
     holder.args(program.is_empty().then(|| var("SHELL").unwrap_or_else(|| "/bin/sh".into())));
     holder.stdin(Stdio::from(lock)).stdout(Stdio::piped()).stderr(log);
     sys::new_session(&mut holder, false);
     let mut holder = holder.spawn().map_err(|e| format!("cannot start the holder: {e}"))?;
     // The holder says a line once its program is started and its first round of writing has run:
     // it is up. With no line it has ended before that, whatever became of its folder
-    // since: its log's last line says why, and its status whether that was its program not found or not run.
+    // since: its log's last line says why, and its exit status whether that was its program not found or not run.
     if matches!(holder.stdout.take().map(|mut line| line.read(&mut [0])), Some(Ok(1))) {
         return Ok(());
     }
@@ -280,19 +339,20 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     let [dir] = args else {
         return Err("wait takes one pane directory".into());
     };
+    let fail = |e: std::io::Error| format!("{}: {e}", Path::new(dir).display());
     // The holder locks its directory for as long as it lives. The directory is entered first:
     // the lock and what is read are of that same directory, even if it is renamed meanwhile.
-    let entered = std::env::set_current_dir(dir).and_then(|()| sys::open(".", false));
-    let lock = entered.and_then(|lock| lock.lock_shared().map(|()| lock));
-    let lock = lock.map_err(|e| format!("{}: {e}", Path::new(dir).display()))?;
-    // What became of the program is in `state`, and its number in `status`: the holder wrote
-    // both, and the last screen after them, before its lock went.
-    let (state, read) = read(sys::open("state", false), 64);
-    read.map_err(|e| format!("{}/state: {e}", Path::new(dir).display()))?;
-    let status = text(Path::new("status"), 64 << 10);
+    std::env::set_current_dir(dir).map_err(fail)?;
+    run_of(Path::new(".")).ok_or(format!("{}: not a pane: it has no `run`", Path::new(dir).display()))?;
+    let lock = sys::open(".", false).and_then(|lock| lock.lock_shared().map(|()| lock)).map_err(fail)?;
+    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, and the
+    // last screen after them, before its lock went. With neither, the pane is lost.
+    let fact = |name: &str| text(Path::new(name), 64).trim_end().to_string();
+    let (pid, state) = (fact("pid"), fact("state"));
     drop(lock);
-    let pid = status.lines().find(|line| line.starts_with("pid ")).unwrap_or("pid 0");
-    say(format!("{pid}\nstate {}", String::from_utf8_lossy(&state).trim_end()).as_bytes())
+    let pid = if pid.parse::<u32>().is_ok() { pid } else { "0".into() };
+    let state = if state.is_empty() { "lost".into() } else { state };
+    say(format!("pid {pid}\nstate {state}").as_bytes())
 }
 
 fn run(args: &[OsString]) -> Result<(), Failed> {
@@ -301,6 +361,7 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
         Some("dir") => say(session()?.as_os_str().as_bytes()),
         Some("start") => return start(rest),
         Some("wait") => wait(rest),
+        Some("lib") if rest.is_empty() => lib(),
         Some("view") => {
             let wrong = "view takes a workspace, by its name or its directory, and then perhaps the keys' directory";
             let ([] | [_] | [_, _]) = rest else { return Err(wrong.into()) };
@@ -311,8 +372,7 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
             std::io::stdin().is_terminal().then_some(()).ok_or(view::NO_TERMINAL)?;
             let workspace = if named.starts_with(['/', '.']) { made(&workspace)? } else { workspace };
             let name = workspace.file_name().and_then(|name| name.to_str()).filter(|name| is_name(name));
-            let config = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")));
-            let keys = rest.get(1).map(PathBuf::from).or_else(|| config.map(|config| config.join(FOLDER).join("keys")));
+            let keys = rest.get(1).map(PathBuf::from).or_else(|| config().map(|config| config.join("keys")));
             let keys = keys.map(|keys| std::path::absolute(&keys).unwrap_or(keys));
             let (Some(session), Some(name), Some(keys)) = (workspace.parent(), name, keys) else {
                 return Err(format!("{}: {wrong}", workspace.display()).into());

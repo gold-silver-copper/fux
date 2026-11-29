@@ -822,11 +822,12 @@ impl View {
                     }
                 }
             }
-            // A pane whose holder is gone says how its program ended, in its last row's corner.
+            // A pane whose program ended, or whose holder is gone, says so in its last row's corner.
+            // (No `state` is a program that runs; with no holder, and no final word, the pane is lost.)
             let state = match (held, pane.state.as_str()) {
-                (true, _) => String::new(),
-                (false, "") => " lost ".into(),
-                (false, state) => format!(" {state} "),
+                (true, "") => String::new(),
+                (false, "" | "hungup") => " lost ".into(),
+                (_, state) => format!(" {state} "),
             };
             let state = cells(&state, colour(11, Some(236), 0));
             let room = state.len().min(w);

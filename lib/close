@@ -1,0 +1,22 @@
+#!/bin/sh
+# close PANE: closes the pane whose folder is PANE. Its folder leaves its workspace at once, into
+# a dot-named folder of its session (`.closed.XXXXXX/pane`), so no viewer shows it any more; its
+# `in` goes, and its `ctl` too, after it was opened, and a line end is written there: the holder
+# wakes, finds no `ctl`, and leaves without a `state`, and the kernel hangs up the program. What
+# waits for the holder to be gone (`fux wait`) and then removes the folder is detached from the
+# pane's session, so the hangup cannot stop it: the pane's own program may run this. Needs perl,
+# for that, and `fux` on PATH.
+# (This, too, may be the pane's own program: from the moment the holder is woken, a hangup may come.)
+trap '' HUP
+p=${1%/}
+[ -n "$p" ] || { echo "close: close PANE" >&2; exit 1; }
+g=$(mktemp -d "$(dirname "$(dirname "$p")")/.closed.XXXXXX") || exit 1
+mv "$p" "$g/pane" || { rmdir "$g"; exit 1; }
+rm -f "$g/pane/in"
+# (Opened to read and write, a FIFO never makes its opener wait: also where no holder reads it.)
+if [ -p "$g/pane/ctl" ]; then
+  { exec 3<>"$g/pane/ctl" && rm -f "$g/pane/ctl" && printf '\n' >&3; } 2>/dev/null
+  exec 3>&-
+fi
+perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' \
+  sh -c 'fux wait "$1"; rm -rf "$2"' sh "$g/pane" "$g" < /dev/null > /dev/null 2>&1

@@ -8,7 +8,7 @@ macro_rules! scripts {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../keys/", $name)))),*] };
 }
 pub const DEFAULT: &[(&str, &str)] = scripts!(
-    ".new-shell" ".shell" ".empty" ".pick" ".text" ".edit" ".here" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b" "C-b.d/d"
+    ".new-shell" ".shell" ".empty" ".pick" ".edit" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b" "C-b.d/d"
     "C-b.d/k" "C-b.d/n" "C-b.d/p" "C-b.d/S-c" "C-b.d/S-p" "C-b.d/w/.about" "C-b.d/w/g" "C-b.d/w/h" "C-b.d/w/l"
     "C-b.d/w/n" "C-b.d/x/.about" "C-b.d/x/y"
 );

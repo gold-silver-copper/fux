@@ -4,8 +4,7 @@ A terminal multiplexer that is a view over directories.
 
 - **A pane is a directory kept by one small process** (its *holder*). The
   holder owns the program's terminal and writes what it shows into files; it
-  takes typed bytes and commands from two FIFOs. (A program is, as a rule, on a
-  terminal: started with `--out` it has none, and what it writes is a file.) There is no server and no
+  takes typed bytes and commands from two FIFOs. There is no server and no
   socket: `cat`, `ls`, `printf`, `rm` are the clients.
 - **A workspace is a folder; panes are folders in it.**
 - **The viewer is one more client.** It shows a workspace's panes as tabs,
@@ -38,13 +37,13 @@ scripts" says where that is).
 | | |
 |---|---|
 | `fux dir` | prints the default session's directory: `$XDG_RUNTIME_DIR/fux`, else `~/.cache/fux` |
-| `fux start [PANE] [-- PROGRAM…]` | starts a pane and prints its directory, by the folder's own whole path. PANE is `NAME`, `WORKSPACE/NAME`, or `WORKSPACE/` or nothing for the first free number, 1 to 9999 (no workspace named: below); the workspace is a name or a directory's path (below). No program: `$SHELL`, else `/bin/sh`. A pane is one run: a name that is there is refused, whether its pane runs, has ended or never came up, and nothing of it is touched (`rm -r` the folder to start the name anew; a number is the first that is not there). When the system refused to start the program, `fux start` exits 127 if it said there is no such file (the program, the interpreter its `#!` names, a working directory that is gone) and 126 for any other error (not executable, a directory, no permission to enter the working directory); the folder stays, with a `log` that says why. Any other failure of `start` (a name taken, a bad name, the directory could not be printed) exits 1. `fux start --out [PANE] [-- PROGRAM…]`: the program has no terminal (its input is `/dev/null`, it leads a session of its own) and its output and errors are the file `out`; the folder has none of a terminal's files (`in`, the screens, `size`, `cursor`, `modes`, `history`, `marks`, `title`), and `ctl` takes `kill [SIGNAL]` alone |
-| `fux wait PANE-DIRECTORY` | waits until the pane's holder is gone, then prints `pid N` and `state …` as `status` and `state` have them. A holder that ended by itself wrote `state`, and for a pane with a terminal its last screen, first (`log` says if it could not); one that was killed leaves the files as they were, `state running` too. A pane whose holder ended before it wrote `state` has no `state`: `fux wait` says so and fails (`log` says why the holder ended). Wait with this, not by watching `state`, before you read a program's last screen |
+| `fux start [PANE] [-- PROGRAM…]` | starts a pane and prints its directory, by the folder's own whole path. PANE is `NAME`, `WORKSPACE/NAME`, or `WORKSPACE/` or nothing for the first free number, 1 to 9999 (no workspace named: below); the workspace is a name or a directory's path (below). No program: `$SHELL`, else `/bin/sh`. A pane is one run: a name that is there is refused, whether its pane runs, has ended or never came up, and nothing of it is touched (`rm -r` the folder to start the name anew; a number is the first that is not there). When the system refused to start the program, `fux start` exits 127 if it said there is no such file (the program, the interpreter its `#!` names, a working directory that is gone) and 126 for any other error (not executable, a directory, no permission to enter the working directory); the folder stays, with a `log` that says why. Any other failure of `start` (a name taken, a bad name, the directory could not be printed) exits 1. |
+| `fux wait PANE-DIRECTORY` | refuses a folder with no valid `run` (no pane). Otherwise waits until the pane's holder is gone (a shared lock on the folder), then prints `pid N` (`0` if there is no `pid`) and `state S` (`lost` if there is no `state`). A holder that ended by itself wrote `state`, and its last screen, first (`log` says if it could not); one that was killed, or left through a close, or whose program could not be started, wrote none: `state lost`. Wait with this, not by watching `state`, before you read a program's last screen |
 | `fux view [WORKSPACE [KEYS]]` | the viewer of a workspace, with the key scripts of the directory KEYS ("Keys are scripts" says which it is if none is named) |
 | `fux --help` | prints the command summary and the complete one-page guide (for people, scripts and agents): how to start a pane, type, read, wait, get a command's exit code, tell a live pane from a dead one and clean up, in plain sh, with the hazards said. It is `src/help.txt`, in the binary; its indented lines are run, in order, as one sh session by `tools/help-agents.sh` (CI, both systems; the perl section where perl is) |
 
 Names are ASCII letters, digits, `.`, `_` and `-`, at most 64, not starting
-with a dot, and not `-` alone or `layout`. A PANE given to `fux start` as `--out` alone is the option: write `main/--out` for a pane of that name.
+with a dot, and not `-` alone or `layout`.
 
 **A name or a path.** A workspace is named by its name, which means the
 folder of that name in the session `fux dir` prints, or by a directory's
@@ -73,50 +72,66 @@ which pane a command is typed in. So the example above, typed in a pane of
 another workspace or of another session, still starts `build` in `main` of
 the default session, without a word of warning. To mean another place, name it by its path.
 
-**Which pane am I in** is a script's to say, from the files: `keys/.here` (it
-comes with the keys; `sh ~/.config/fux/keys/.here`) prints the folder of the
-pane it is run in, and fails, saying why, in none. It asks `ps` for its
-ancestors, nearest first, and looks in the session for the `status` that
-names one of them (`holder N`, `pid N`), believing only a folder a holder
-keeps (its lock is held: a `status` alone is anyone's to write). So it finds
+**fux's own scripts** are in `CONFIG/lib/V/` (`CONFIG` is `$XDG_CONFIG_HOME/fux`, else
+`~/.config/fux`; V is the crate's version, `-`, and 8 hex digits of a hash of the scripts):
+`fux lib` writes them there if that folder is not there (into `lib/.V.XXXXXX` beside it, then
+renamed in one step; it is never compared, rewritten or swept) and prints the folder, so a
+script calls one as `"$(fux lib)"/NAME`. They are `here [SESSION]` (below), `text PANE FILE
+[MARKS]` (the pane's text, below; exits 0 when its read is whole, 2 when it is torn but written,
+1 when it failed), `close PANE` (below) and `held DIR` (exits 0 when a holder holds the folder's
+lock, 1 when it is free, 2 when that cannot be told). To change one, copy it into `keys/` and
+bind the copy. They need perl.
+
+**Which pane am I in** is a script's to say, from the files: `"$(fux lib)"/here` prints the
+folder of the pane it is run in, and fails, saying why, in none. It asks `ps` for its
+ancestors, nearest first, and looks in the session for the `holder` or `pid` that
+names one of them, believing only a folder a holder
+keeps (its lock is held: a file alone is anyone's to write). So it finds
 the pane from a program's first instruction, after the pane was renamed, and
 whatever environment the program was started with: nothing in a program's
 environment says which pane it is in. The session is the one `fux dir` prints, or the directory
-given: `.here SESSION`. A program in a pane of a session that is not the
+given: `here SESSION`. A program in a pane of a session that is not the
 default one must give it (nothing in a pane says which session it is in);
 without it the answer there is "not in a pane". Its own workspace is the
-folder above: `fux start "$(dirname "$(sh ~/.config/fux/keys/.here)")/build" -- make`. It needs `ps` and perl, and `fux` on `PATH` where no session is given (it says so if `fux dir` names none). Not found: a program
+folder above: `fux start "$(dirname "$("$(fux lib)"/here)")/build" -- make`. It needs `ps` and perl, and `fux` on `PATH` where no session is given (it says so if `fux dir` names none). Not found: a program
 whose ancestors have all gone (a daemon, `(job &)`), and one in a container or
-behind ssh. Two kept folders whose `status` name one process are no answer:
+behind ssh. Two kept folders that name one process are no answer:
 it names both and fails.
+
+**Closing a pane** is `"$(fux lib)"/close PANE`: it makes `SESSION/.closed.XXXXXX/`, moves the
+pane's folder into it as `pane` (so no viewer shows it any more), removes its `in`, opens its
+`ctl`, removes it and writes a line end there: the holder wakes, finds no `ctl`, and leaves
+without writing `state`, and the kernel hangs up the program. Detached from the pane's session
+(the pane's own program may be what runs it), it then waits with `fux wait` and removes the
+folder.
 
 ## A pane's files
 
 | File | What it is |
 |---|---|
-| `in` | FIFO. Bytes written here are typed to the program |
-| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`): `kill` (hang up the program), `resize COLS ROWS [CELL-WIDTH CELL-HEIGHT]`, `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`) |
-| `main/`, `alt/` | a folder for each of the terminal's two screens, the same three names in each: `screen`, `screen.styled`, `lines` (below). `main/` is there always in a pane with a terminal: the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
+| `in` | FIFO. Bytes written here are typed to the program (and dropped after a hangup). Made before `run`; removed in the holder's last round, after the program's end, or by a close |
+| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`; a blank line is ignored): `kill` (hang up the program), `kill SIGNAL` (send the program's process group that signal, a number, until the holder has seen the program end), `resize COLS ROWS`, `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`). It is the sentinel: a holder that finds it gone leaves, at once if woken (a line written to it), else within 2 seconds, and writes no `state`. Removed with `in` |
+| `main/`, `alt/` | a folder for each of the terminal's two screens, the same four names in each: `screen`, `screen.styled`, `lines`, `cursor` (below). `main/` is there always, made before anything else of the holder's (empty: no frame yet): the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
 | `shown` | a link to `main` or to `alt` (relative, so it holds in a copy of the folder): the screen that is drawn. `cat shown/screen` is what the pane shows, `readlink shown` says which screen that is. Replaced in one step, as a file is: when a program takes the alternate screen, `alt/` is filled first and `shown` turned to it after; when it leaves, `shown` is turned back first and `alt/` removed after, with all that is in it (a reader standing in `alt/` then is told: "No such file or directory") |
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
 | `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
 | `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 0, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
 | `size` | `COLS ROWS` (`read cols rows < size`) |
-| `cursor` | `ROW COL shown\|hidden SHAPE`: the cursor of the screen shown (a terminal has one), row and column from 0, and the shape's number as a program sets it (0 to 6); then, if the program gave the cursor a colour (OSC 12), a fifth word, `#` and six hex digits |
+| `cursor` (in a screen's folder) | `ROW COL shown\|hidden SHAPE`: that screen's cursor, row and column from 0, and the shape's number as a program sets it (0 to 6). Behind the alternate screen, `main/cursor` is the cursor saved for the main screen to come back to |
 | `modes` | one line of words, empty when none: how input is to be sent to the program. `appcursor`, `keypad`, `paste`, `focus` (it asked to be told when its pane gains and loses the keys), `mouse9`, `mouse1000`, `mouse1002` or `mouse1003` (the mouse reports the program asked for), `mousesgr` (their newer form), `keysN` (the keyboard flags in force for it, below) |
-| `state` | what became of the program: `running`, `hungup`, `exited CODE` or `killed SIGNAL` (`lost ERROR` if the holder could not wait for it) |
-| `run` | which run of a program this folder is: 128 random bits, as 32 hex digits (`0` to `9`, `a` to `f`) and a line end (`read -r run < run`). Written once, when the FIFOs have been made and before `status`, in no round of writing, and never again: a name removed and started anew has another, also where the new folder is given the number (the inode) the old one had, and where its holder is given the same process number. A rename keeps it. It tells two runs apart, and proves nothing: whoever copies the file has copied it. A folder without it, or with anything else under the name (a link, other bytes, one more or fewer), is no run that says which it is: made by hand, written by another program, or kept by a holder from before there was this file. |
-| `status` | `holder N`, `pid N` (the program's number) and `command …` (its first 4,096 characters), a line each. Written before the program is started, without the `pid` line: a program finds its holder there from its first instruction (the holder is its parent; `keys/.here` asks so). Written once more, with all three, when the program runs. A program that could not be started leaves the first, with no `pid` |
+| `state` | absent while the program runs; then what became of it: `hungup` (after `kill`; it may run on), then `exited CODE` or `killed SIGNAL` (`lost ERROR` if the holder could not wait for it). Probe the lock first: free and a final word is how it ended; free and no `state`, or `hungup`, is a pane that was lost (its holder killed, or closed, or its program never started) |
+| `run` | which run of a program this folder is: 128 random bits, as 32 hex digits (`0` to `9`, `a` to `f`) and a line end (`read -r run < run`). Written once, after the FIFOs, `generation` and `holder`, in no round of writing, and never again: it commits the pane's birth (a folder is a pane only once its `run` is valid), and its time is the pane's birth; a name removed and started anew has another, also where the new folder is given the number (the inode) the old one had, and where its holder is given the same process number. A rename keeps it. It tells two runs apart, and proves nothing: whoever copies the file has copied it. A folder without it, or with anything else under the name (a link, other bytes, one more or fewer), is no run that says which it is: made by hand, written by another program, or kept by a holder from before there was this file. |
+| `holder` | the holder's number, then a line end: written once, before `run`, so a program finds its holder from its first instruction (the holder is its parent; `lib/here` asks so). Never signal it |
+| `pid` | the program's number, then a line end: written once, when the program runs. Absent: it could not be started (`log` says why). The program leads its own session and process group: signal it through `ctl` |
 | `lines` (in a screen's folder) | how that screen's rows are lines, a fact a line (`{ read -r top; read -r wraps; } < main/lines`, or `sed -n 2p main/lines`). The first line: how many lines are before the screen's first row, which is the number, from 0, of the line that row is part of. In `main/lines` they are lines of the pane's text, counted since the pane began (after `history` has become `history.1` twice, the oldest of them are in neither file). In `alt/lines` it is `0`: the alternate screen is in no text, nothing of it goes to `history`, and its lines are counted from its own first row (a number and not a sign, so that one rule reads both folders: a row's line is this number plus how many of the rows from 1 to that row do not go on). The second: the screen's rows, numbered from 0, that go on from the row above (the text wrapped into them; in `main/lines` row 0 too, from the last line of `history`), as numbers with a blank between, empty when none. Written when either line changes. A row that goes on in the next keeps the blanks at its end in `screen` and in `screen.styled`, so joining the two gives the line as it was printed (of `screen.styled`, once the U+200B and the blank of a cell a wide character left empty are taken from the row's end; a line feed onto a row that goes on does not end the line above, as in tmux: a shell moves down a wrapped command with one. A program that writes two lines over a wrapped one without erasing it leaves them one line): with it a script can copy a wrapped line whole |
-| `marks` | where a shell that marks its prompts (OSC 133) put its marks, a line each: `LINE AT KIND`, KIND being `prompt`, `command` (where what is typed begins), `output` or `end` (with the command's exit code after it, if the shell gave one from 0 to 255). LINE is counted from the pane's first line, as the first line of `main/lines` is, a line being what was printed up to its line break however many rows it takes: the line of that number is the screen's first, a smaller number is in `history`, in `history.1` or older than both. AT is how many bytes of the line's text are before the mark, as `history` and `main/screen` (its rows joined as `main/lines` says) have that text (and the blanks `screen` cuts from a row's end, for a mark that stands past them): `cut -b` and `LC_ALL=C awk` cut there, and never inside a character. In a file made of `history.1`, `history` and the main screen, one after the other (rows that go on joined), the line LINE is line LINE + 1 + N - T, sed's count: N the line ends `history.1` and `history` have, T the first line of `main/lines` (`keys/.text` makes that file and prints 1 + N - T); below 1, it is older than the files. A mark stays on its text: when lines are scrolled, inserted, deleted or wrapped anew its numbers follow. What is erased takes its marks to where the erased part begins, in their order (so does a prompt drawn again higher up, for the marks after it): an output that was cleared away is a pair of marks at one place, and nothing. The marks are in the pane's text, so they are at the pane's root and not in a screen's folder: the alternate screen has none, and `marks` are the shell's while it is shown. Where a line that never ends was ended in `history` (below), the marks after that count from there, in the next line. The last thousand (`marks.dropped` says how many were before them); empty when the shell marks nothing |
+| `marks` | where a shell that marks its prompts (OSC 133) put its marks, a line each: `LINE AT KIND`, KIND being `prompt`, `command` (where what is typed begins), `output` or `end` (with the command's exit code after it, if the shell gave one from 0 to 255). LINE is counted from the pane's first line, as the first line of `main/lines` is, a line being what was printed up to its line break however many rows it takes: the line of that number is the screen's first, a smaller number is in `history`, in `history.1` or older than both. AT is how many bytes of the line's text are before the mark, as `history` and `main/screen` (its rows joined as `main/lines` says) have that text (and the blanks `screen` cuts from a row's end, for a mark that stands past them): `cut -b` and `LC_ALL=C awk` cut there, and never inside a character. In a file made of `history.1`, `history` and the main screen, one after the other (rows that go on joined), the line LINE is line LINE + 1 + N - T, sed's count: N the line ends `history.1` and `history` have, T the first line of `main/lines` (`"$(fux lib)"/text` makes that file and prints 1 + N - T); below 1, it is older than the files. A mark stays on its text: when lines are scrolled, inserted, deleted or wrapped anew its numbers follow. What is erased takes its marks to where the erased part begins, in their order (so does a prompt drawn again higher up, for the marks after it): an output that was cleared away is a pair of marks at one place, and nothing. The marks are in the pane's text, so they are at the pane's root and not in a screen's folder: the alternate screen has none, and `marks` are the shell's while it is shown. Where a line that never ends was ended in `history` (below), the marks after that count from there, in the next line. The last thousand (`marks.dropped` says how many were before them); empty when the shell marks nothing |
 | `marks.dropped` | one number: how many marks were dropped from the front of `marks`, which keeps the last thousand (`0` until a pane has had more, and in one whose shell marks nothing). So the mark in line n of `marks`, counted from 1 (awk's `NR`), is the pane's mark number N + n, and that is its number for as long as it is listed: nothing that moves a mark gives it another (a scroll, a line inserted or deleted, a clear, a reset, a resize, its line older than the files). N never goes back while the pane lives. It is written in the round `marks` is: read the two as files that agree (below), and two such readings say exactly what was marked between them, which neither the file's count (a thousand, once it is full) nor the marks' places (they move, and after a clear many are at one place) can. With E the number of the last `end` read before (N of then, if none was listed): the `end`s now numbered above E are the commands that ended since, each once and in their order; and when N is by now above the number of the last mark read before (N of then and its lines), over a thousand marks were made between the two readings and that many came and went unread: the reader knows that it missed some, and how many marks. Count a kind from the last of that kind, not from the file's last mark: a prompt drawn again in its place is one prompt, so a `prompt` and the `command` after it, where they end the file, are taken back, and what is marked next has their numbers (an `output` and an `end` are never taken back, nor any mark before one). A pane kept by a fux from before there was this file has none, and its marks cannot be numbered |
-| `history` | plain text of the lines that scrolled off the top: whole lines, however the screen had wrapped them (the last may be unfinished: its rest is on the screen still). Past 4 MiB it becomes `history.1` and a new one starts, where a line ends. A line that never ends is ended when `history` is past 8 MiB: the text gets a line's end there that the program did not print (with a line in `log`), what follows is the next line, and `main/lines` and `marks` count so: the files hold whole lines whatever a program prints, and a mark points at text that is there. That is looked at when lines are written, so a file gets longer than that (Bounds says by how much), and not while its last rows are those a resize sent there and may take back. When what the last line went on in is erased from the screen, the line is ended in `history` too |
+| `history` | plain text of the lines that scrolled off the top: whole lines, however the screen had wrapped them (the last may be unfinished: its rest is on the screen still). Past 4 MiB it becomes `history.1` and a new one starts, where a line ends. A line that never ends is ended when `history` is past 8 MiB: the text gets a line's end there that the program did not print (with a line in `log`), what follows is the next line, and `main/lines` and `marks` count so: the files hold whole lines whatever a program prints, and a mark points at text that is there. That is looked at when lines are written, so a file gets longer than that (Bounds says by how much). `history` only grows: a resize never takes rows back from it. When what the last line went on in is erased from the screen, the line is ended in `history` too |
 | `title` | the window title the program set (OSC 0 or 2), one line, at most 256 characters, control characters taken out; rewritten only when it changes, and not there while the program has set none, or an empty one |
 | `clipboard` | the bytes the program last put on the clipboard (OSC 52), at most 1 MiB, replaced in one step: `cat clipboard \| wl-copy`. A program that asks to read the clipboard is refused, with a line in `log` |
-| `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`keys/.here` says which that is): `pwd > "$P/cwd"` |
+| `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`"$(fux lib)"/here` says which that is): `pwd > "$P/cwd"` |
 | `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
-| `out` | in a pane started with `--out`, and only there (it is made before `run`): what the program wrote to its standard output and error, one file opened once to append, so both in the order written, byte for byte and without bound; the holder never reads it. There `ctl` takes one command, `kill [SIGNAL]`: the holder, the program's parent, sends the signal (1, a hangup, if none is named) to the program's process group, and removing the folder is that hangup too, and so is the program's end (what should outlive it is started with `nohup` or `setsid`, as under a terminal; what such a survivor writes still lands in `out` after `fux wait`). Killed outright, the holder leaves the program running: no terminal hangs it up. `generation` does not speak for `out`. A pane with a terminal has `main/`, and stays one with an `out` file beside it |
-| `log` | what this holder refused or lost and why (a command it does not know, history it could not write); stops at 64 KiB |
+| `log` | what this holder refused or lost and why (a command it does not know, history it could not write), appended only while `generation` is odd (a line that cannot be is lost); stops at 64 KiB |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
 else about a pane is a small file of its own. The files are flat, but for a
@@ -136,7 +151,7 @@ says so for each round that failed.
 **Files that agree.** One file read by itself needs nothing more: it is
 whole, and of one moment. Two files read one after the other may be of two
 rounds of writing: a `main/lines` one scroll behind its `main/screen`, a
-`cursor` of the frame before. `generation` is for that. The holder makes it
+`main/cursor` of the frame before. `generation` is for that. The holder makes it
 odd before it changes anything in a round (history it adds to between two
 rounds too), and even, the next number, after everything else, when the
 round ended well. So read it, read your files, read it again, and keep what
@@ -164,7 +179,11 @@ history waits meanwhile, up to the 4 MiB of "Bounds". After a round that
 failed once it had begun the number stays odd until a later round puts it
 right, and after a holder was killed in the middle of one it stays odd for
 good: so a reader gives up after some tries and takes
-the files as they are, as `keys/.text` does. A folder copied while its pane
+the files as they are, as `lib/text` does: it reads `run`, `generation`, the files, `generation`
+and `run` again, and calls the read whole only when both `run`s are one and both `generation`s are
+one even number; else, while the lock is held, it reads again 10 ms later, 50 times at most, and
+a free lock or the last try makes the read torn for good (a holder killed at an odd number never
+makes one whole). A folder copied while its pane
 was busy has no such promise (copy it under the same check). The viewer
 reads a pane when its `generation` is another file than at the last look,
 keeps what it read only if it is still that file afterwards, and does not
@@ -185,10 +204,9 @@ cells. A program that says it is in the middle of drawing (mode 2026) is not
 written out until it says it is done, or what is not yet written (output, or a line on `ctl`) has waited half a second (history may be added to meanwhile): so one that draws frame after frame without a pause is shown about twice a second, in the middle of a frame if that is where the half second ends.
 At most 4 MiB of history and one row wait to be written,
 and rows past that (one
-write of the program or one resize that makes more, with what still waits from before; rows a resize takes back and gives again are counted once) are not kept, with
+write of the program or one resize that makes more, with what still waits from before) are not kept, with
 a line in `log`, and the line they were part of ends there. The holder writes what waits once it is past 512 KiB, so a history file
-is 4 MiB and one such write long at most: about 4.5 MiB as a rule, and past 12 MiB in the worst cases (two writes of 4 MiB landing after the last one that fitted, or a line that never ends), and the screen's text more
-while a resize may take its rows back. When the program ends, at most 4 MiB of what
+is 4 MiB and one such write long at most: about 4.5 MiB as a rule, and past 12 MiB in the worst cases (two writes of 4 MiB landing after the last one that fitted, or a line that never ends), and the screen's text more. When the program ends, at most 4 MiB of what
 it wrote last is still read; a `resize` first draws, at the old size, up to
 1 MiB of what the program had already written.
 
@@ -231,11 +249,10 @@ the directory `fux start` was run in, with the rest of that environment and
 the signals 1 to 31 at their defaults. Nothing in it names the pane: fux sets no variable
 named for itself, and takes none away (one the starter had is passed on as any other is,
 so a starter that wants its program to know its pane says so in a variable of its own:
-`P=$(fux dir)/main/build; PANE=$P fux start build -- make`; a program that was not told asks `keys/.here`).
+`P=$(fux dir)/main/build; PANE=$P fux start build -- make`; a program that was not told asks `"$(fux lib)"/here`).
 Two names are not passed on, `COLUMNS` and `LINES`, which the holder reads for itself: the
 pane's first size is 80x24, or the `COLUMNS` and the `LINES` the starter set (each 1 to
 500; one that is set and is not such a number fails the start, which says so).
-A program started with `--out` is given the starter's environment as it is, `COLUMNS` and `LINES` too.
 
 What is this terminal, and what can it do? Programs ask, and fux answers as
 itself and for itself, with nobody watching:
@@ -304,8 +321,8 @@ it sets is set all the same. From then on:
   long as the pane is wide (the cell a wide character left empty at a
   row's end among them), and the tile is that colour to its edges. The
   plain `screen` and `history` have no colours and do not change;
-- the cursor's colour is the fifth word of the pane's `cursor` file; the
-  viewer draws the cursor in its terminal's own colour;
+- the cursor's colour a program sets (OSC 12) is not kept in any file: the
+  cursor is drawn in the terminal's own colour;
 - the program gives a colour back with OSC 104 (the whole palette, or the
   numbers it names), 110, 111, 112, or a full reset (`ESC c`): then a program that asks is told
   nothing, and the screen is drawn in your terminal's own colour.
@@ -386,10 +403,10 @@ turns that on if it is off, and draws no `?` then.
 
 A resize wraps the main screen's text anew: a line that was wrapped is one line again at any
 width, and no character is cut in two. Rows that no longer fit go to `history` from the top,
-and come back from it (the last 100,000 cells of them) at the next resize that has room for
-them, if nothing has scrolled off and the screen was not cleared in between. The alternate
-screen (vim, less) is cut or padded, never wrapped. A size that is refused changes nothing
-and leaves a line in `log`.
+and stay there: `history` only grows, so a screen made narrow for a moment and wide again has
+those rows in `history`, and a screen made taller later gets blank rows at its bottom. The
+alternate screen (vim, less) is cut or padded, never wrapped, and nothing of it goes to
+history. A size that is refused changes nothing and leaves a line in `log`.
 
 ### Keys are scripts
 
@@ -465,7 +482,8 @@ last command's output in the editor and `S-p` the editor at the last marked prom
 PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'`). The workspace list is chosen with fzf, sk or
 fzy if one is installed and by number or name if none is. Whether a pane closes when its
 shell exits is the script's choice too: the defaults start not your shell but `keys/.shell`,
-a few lines that run it and then remove the pane's own folder.
+a few lines that run it and then close the pane with `"$(fux lib)"/close` (it asks
+`"$(fux lib)"/here` which folder that is, so a pane renamed meanwhile closes too).
 
 The editor keys put the pane's text in one private file (`.text.XXXXXX` in the session) and
 open it in a new tab, in `.editor` in the keys directory if you made one (run with the file as
@@ -475,8 +493,8 @@ editor ends.
 
 **The look.** The pane shown has every cell. There are no titles and no bar. A message (a
 script's words) sits in the bottom right corner until the next key. A pane whose holder is
-gone says how its program ended in the corner of its last row (`exited 0`; `lost` where it
-left no `state`).
+gone, or whose program ended, says so in the corner of its last row (`exited 0`; `lost` where
+no holder is left and `state` names no end).
 
 **Titles and the clipboard.** The viewer gives your terminal the shown pane's title (and its
 own back when the pane has none, and when it leaves). What the shown pane's program copies (OSC
@@ -511,23 +529,22 @@ fux adds nothing to stop these. What happens is what Unix does:
   leaves a `.view.XXXXXX` each time, which stay in a session that outlasts a
   reboot. Leave with `C-b d` first.
 - **Don't kill a holder with `kill -9`, or expect tidiness if you do.** The
-  kernel hangs up its program (one with no terminal, `--out`, runs on: nothing hangs it up). `state` stays as it was (`running`, as a rule) and the
+  kernel hangs up its program. `state` stays as it was (absent, as a rule) and the
   FIFOs stay, with no reader: the viewer says `lost` in the pane's corner, and a plain
-  `printf > in` then waits for ever, as on any FIFO nobody reads (neither, while something of yours still holds `in` open for reading;
-  a pane started with `--out` has no `in`, and the FIFO left is `ctl`). The folder
+  `printf > in` then waits for ever, as on any FIFO nobody reads (neither, while something of yours still holds `in` open for reading). The folder
   is the record of that run, and its name is taken: `rm -r` it to start the
   name anew (who still waits on its FIFOs waits on).
   (A holder that ends normally
-  removes its FIFOs, so a late `echo kill > ctl` only leaves a small file.)
+  removes its FIFOs in its last round, so a late `echo kill > ctl` only leaves a small file.)
 - **Don't count on `kill`, or `rm -r`, killing.** They hang up the terminal.
-  A program that ignores SIGHUP lives on (after `kill`, in a pane with a terminal, with `state hungup`,
-  and what is then written to `in` goes nowhere; one with no terminal stays `running`), and so does anything it
-  started in a session of its own. Its number is `pid` in `status`.
+  A program that ignores SIGHUP lives on (after `kill`, with `state hungup`,
+  and what is then written to `in` goes nowhere), and so does anything it
+  started in a session of its own. Its number is in `pid`.
 - **Don't expect a start that failed to tidy up.** `fux start` makes a
   folder and never removes one: a program that could not be run leaves its
-  pane's folder with a `log` that says why, and a `status` that names its holder and the command and no `pid`. The name stays taken until you `rm -r` it.
-- **Don't remove a live pane's `in`**, or the `ctl` of one with no terminal: that is how its holder knows the
-  directory is gone, and it leaves (one with no terminal hangs its program up first, and `state` is not written).
+  pane's folder with a `log` that says why, a `holder` and a `run`, and no `pid` and no `state` (`fux wait` says `state lost`). The name stays taken until you `rm -r` it.
+- **Don't remove a live pane's `ctl`**: that is how its holder knows the
+  pane is closed, and it leaves (writing no `state`).
 - **Don't expect a pane to drop what its starter had open.** Past 0, 1 and 2, its
   terminal, it inherits the open files of whoever ran `fux start` (`3>&-` closes one).
 - **Don't start a pane from a program that blocks signals.** A pane's program gets the

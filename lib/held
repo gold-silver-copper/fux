@@ -1,0 +1,5 @@
+#!/bin/sh
+# held DIR: whether a holder holds the lock of the pane folder DIR. Exits 0 held, 1 free, 2 cannot
+# tell (no such folder, no right to it, an error of the system). Needs perl.
+exec perl -e 'use Fcntl ":flock"; open(my $d, "<", $ARGV[0]) or exit 2;
+  exit 1 if flock($d, LOCK_SH | LOCK_NB); exit($!{EWOULDBLOCK} ? 0 : 2)' -- "${1:?held DIR}"

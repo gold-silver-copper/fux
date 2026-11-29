@@ -46,8 +46,6 @@ pub const CAPS: &[(&str, &str)] = &[
     ("Ss", "\x1b[%p1%d q"),
     ("Se", "\x1b[0 q"),
 ];
-/// The most cells of rows that a resize sent to history are kept to come back at the next one.
-const ABOVE_MAX: usize = 100_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Color {
@@ -303,24 +301,13 @@ impl Tail {
     }
 }
 
-/// The rows a resize sent to history, while they are still its last lines: a later resize that
-/// has room takes them back. With them, how many bytes they are there, and
-/// where history ended before them.
-struct Lent {
-    rows: Vec<Vec<Cell>>,
-    bytes: usize,
-    before: Tail,
-}
-
 /// What the emulator produces besides the screen, for the holder to take: history when enough waits, or all at once.
 #[derive(Default)]
 pub struct Out {
     /// Answers to the program's queries, to be written to it.
     pub reply: Vec<u8>,
-    /// Lines that scrolled off the top of the main screen, as plain text; and before them,
-    /// how many bytes to take off the end of what history has: a resize took rows back.
+    /// Lines that scrolled off the top of the main screen, as plain text. History only grows.
     pub history: String,
-    pub unhistory: usize,
     /// What was dropped for being over a bound, or refused, for the log (each kind once).
     pub refused: Vec<&'static str>,
     /// What the program put on the clipboard last.
@@ -477,8 +464,6 @@ pub struct Term {
     history_max: usize,
     /// Monotonic revision bumped on `feed`, `resize`, and `notice`.
     version: u64,
-    /// The rows the last resize sent to history, while they are still its last lines.
-    lent: Option<Lent>,
     state: State,
     csi: Csi,
     /// The bytes read so far of a character of more than one.
@@ -564,7 +549,6 @@ impl Term {
             tail: Tail::default(),
             history_max: HISTORY_PENDING_MAX,
             version: 0,
-            lent: None,
             state: State::Ground,
             csi: Csi::default(),
             utf8: Vec::new(),
@@ -597,11 +581,6 @@ impl Term {
         self.own.get(&BACKGROUND).copied()
     }
 
-    /// The cursor's colour, if the program set one (OSC 12).
-    pub fn cursor_colour(&self) -> Option<[u8; 3]> {
-        self.own.get(&CURSOR).copied()
-    }
-
     /// Monotonic revision bumped on `feed`, `resize`, and `notice`.
     pub fn version(&self) -> u64 {
         self.version
@@ -615,16 +594,6 @@ impl Term {
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
     pub fn told(&mut self) -> &mut Told {
         &mut self.told
-    }
-
-    /// Whether history's last rows are a resize's, which the next one may take back.
-    pub fn lent(&self) -> bool {
-        self.lent.is_some()
-    }
-
-    /// The rows a resize sent to history stay there (it could not be written as it was given).
-    pub fn keep_lent(&mut self) {
-        self.lent = None;
     }
 
     /// The window title the program set last, without control characters (empty: none).
@@ -678,10 +647,10 @@ impl Term {
     /// Ends the line history has the start of, where history has it: a line break the program did not
     /// print, which whoever keeps history writes there (it cuts a line that never ends). What the screen
     /// has of the line is the next line, from its start, and a mark there is on it. False, and nothing
-    /// ended, if history has no such line, was not given all of it, or its last rows are a resize's.
+    /// ended, if history has no such line, or was not given all of it.
     pub fn end_line(&mut self) -> bool {
         let line = self.tail.lines;
-        let Some(cut) = self.tail.open.filter(|_| self.waits() == 0 && self.lent.is_none()) else { return false };
+        let Some(cut) = self.tail.open.filter(|_| self.waits() == 0) else { return false };
         let main = if self.screen.alt { &mut self.other } else { &mut self.screen.grid };
         main.first_mut().and_then(|row| row.first_mut()).into_iter().for_each(|first| first.style.flags &= !CONT);
         // (The character printed last may be that cell: the next may still join it. A mark there is on the screen.)
@@ -794,8 +763,6 @@ impl Term {
     fn settle(&mut self) {
         if self.tail.open.is_some() && !self.main().first().is_some_and(|row| continues(row)) {
             self.tail.end(&mut self.out.history);
-            // (What comes after them in history makes the rows a resize sent there stay there.)
-            self.lent = None;
         }
     }
 
@@ -867,8 +834,6 @@ impl Term {
         // (Half a wide character erased is the character erased: its other cell is of the erased part.)
         let half = |(row, at)| usize::from(self.screen.cell_at(row, at).is_some_and(|cell| cell.ch == '\0'));
         (from.1, to.1) = (from.1.saturating_sub(half(from)), to.1 + half(to));
-        // A main screen cleared whole is not given back what a resize took off its top.
-        _ = self.lent.take_if(|_| !self.screen.alt && from == (0, 0) && to == (self.screen.rows - 1, cols));
         for row in from.0..=to.0 {
             let (start, end) = (if row == from.0 { from.1 } else { 0 }, if row == to.0 { to.1 } else { cols });
             if start == 0 && end == cols {
@@ -900,8 +865,6 @@ impl Term {
             if !self.marks.is_empty() {
                 self.mark_texts(0..n);
             }
-            // What comes after them in history makes the rows a resize sent there stay there.
-            self.lent = None;
         }
         self.move_marks(|row, col| match row {
             row if row < from || row > bottom => (row, col),
@@ -1180,11 +1143,7 @@ impl Term {
         let (saved, cursor) = (waits(self.saved.first().copied().unwrap_or_default()), waits(self.screen.cursor));
         let mut places = vec![if self.screen.alt { saved } else { cursor }, saved];
         places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
-        // The rows the last resize sent to history are wrapped along: they come back if there is room.
-        let lent = self.lent.take();
-        let held = lent.as_ref().map_or(0, |lent| lent.rows.len());
-        places.iter_mut().for_each(|place| place.0 += held);
-        let old = lent.iter().flat_map(|lent| &lent.rows).chain(main.iter());
+        let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
         // that is sure to be the shell's own line: the cursor is at or after where the command
@@ -1196,7 +1155,7 @@ impl Term {
             let end = (command.0 + 1..main.len()).find(|&y| !goes_on(y)).unwrap_or(main.len());
             let ours = prompt.0 < first || prompt == (first, 0);
             let here = self.screen.cursor.place();
-            (ours && here >= command && here.0 < end).then_some(first + held..end + held)
+            (ours && here >= command && here.0 < end).then_some(first..end)
         });
         // (Its rows are one line still when each has been cut.)
         let mut wrapped = reflow(old, cols, &mut places, typed.unwrap_or(0..0));
@@ -1210,23 +1169,12 @@ impl Term {
             wrapped.pop();
         }
         let up = wrapped.len().saturating_sub(rows);
-        // History is given the rows above the screen again. First what it had of them is taken
-        // back (here what waits still, the rest by whoever took it) and it ends where it did before
-        // them. The last of the rows, a screen's worth at most, are kept to come back another time.
-        let (back, was) = lent.as_ref().map_or((0, self.tail), |lent| (lent.bytes, lent.before));
-        let given = &mut self.out.history;
-        self.out.unhistory += back.saturating_sub(given.len());
-        given.truncate(given.floor_char_boundary(given.len().saturating_sub(back)));
-        self.tail = was;
-        let keep = up.saturating_sub(ABOVE_MAX / cols);
-        let (mut before, mut full) = ((0, self.tail), false);
-        for (y, (row, goes_on)) in with_next(&wrapped).take(up).enumerate() {
-            if y == keep {
-                before = (self.out.history.len(), self.tail);
-            }
+        // The rows above the screen go to history, which never gives them back.
+        let mut full = false;
+        for (row, goes_on) in with_next(&wrapped).take(up) {
             full |= !Term::row_history(row, goes_on, self.history_max, &mut self.tail, &mut self.out);
         }
-        let rows_lent: Vec<Vec<Cell>> = wrapped.drain(..up).skip(keep).collect();
+        wrapped.drain(..up);
         wrapped.resize(rows, vec![blank; cols]);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
         cut.resize_with(rows, Vec::new);
@@ -1262,11 +1210,6 @@ impl Term {
                 Some(Last { at, cursor: here, ..self.cluster? })
             });
         }
-        self.lent = (!rows_lent.is_empty()).then(|| Lent {
-            rows: rows_lent,
-            bytes: self.out.history.len() - before.0,
-            before: before.1,
-        });
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }

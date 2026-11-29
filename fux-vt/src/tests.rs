@@ -158,7 +158,6 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     assert_eq!(told, " 4;1;rgb:ffff/8080/0000 4;2;rgb:1111/2222/3333 4;3;rgb:ffff/0000/8080");
     let told = answers(&mut pane, "\x1b]10;#f80;rgb:f/8/0;#123456789abc\x07\x1b]10;?;?;?;?\x07\x1b]12;?\x07");
     assert_eq!(told, " 10;rgb:f0f0/8080/0000 11;rgb:ffff/8888/0000 12;rgb:1212/5656/9a9a 12;rgb:1212/5656/9a9a");
-    assert_eq!(pane.cursor_colour(), Some([0x12, 0x56, 0x9a]));
     // The cells are as they were written, and are shown in the colours set, text that was there
     // before among it: direct colour for a palette number that was set and for the two defaults,
     // so that every cell of the screen has the background, the blank ones too.
@@ -211,7 +210,6 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     let asks = "\x1b]4;1;?;2;?;3;?\x07\x1b]10;?;?;?\x07";
     let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07\x1b]112\x07{asks}"));
     assert_eq!(told, " 4;2;rgb:1111/2222/3333 10;rgb:f0f0/8080/0000");
-    assert_eq!(pane.cursor_colour(), None);
     assert_eq!(
         pane.styled().lines().next(),
         Some("\x1b[0;4;31;48;2;17;34;51m\x1b[58:5:3ma\x1b[0;38;2;240;128;0mb\x1b[m")
@@ -228,7 +226,7 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     // A full reset gives back all of them.
     let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1b]12;#000003\x07\x1bc{asks}"));
     assert_eq!(told, "");
-    assert_eq!((pane.styled(), pane.cursor_colour()), ("\n\n".to_string(), None));
+    assert_eq!(pane.styled(), "\n\n");
 }
 
 #[test]
@@ -368,8 +366,8 @@ fn a_shells_marks_are_line_numbers_of_the_pane_that_scrolling_and_resizing_leave
     assert!(up.marks_text().ends_with("3 0 output\n2 4 end 3\n"), "{}", up.marks_text());
     // The screen is cleared: what was marked on it is there no more. Its marks stay, in their
     // order, at the line that took their place, so none is paired with another command's.
-    let top = term.top();
     term.feed(format!("{c}out\r\n{d}{a}$ {b}clear\r\n{c}\x1b[H\x1b[2J{d}{a}> ").as_bytes());
+    let top = term.top();
     let ends: Vec<String> = term.marks_text().lines().rev().take(4).map(str::to_string).collect();
     assert_eq!(
         ends,
@@ -917,10 +915,10 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
                 );
             }
         }
-        // (2) Back at the size it had, with nothing printed between: as it was, the rows that
-        // went to history on the way taken back from it (if the cursor's own row did not go).
+        // (2) Back at the size it had, with nothing printed between: as it was, if no row went to
+        // history on the way (history never gives one back).
         term.resize(size.0, size.1);
-        if there {
+        if quiet && term.peek().history.len() == history {
             assert_eq!(term.peek().history.len(), history, "seed {seed}: history, back at {size:?}");
             assert_eq!(
                 (term.plain(), (term.screen.cursor.row, term.screen.cursor.col)),
@@ -984,12 +982,12 @@ fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_
     assert_eq!((long.plain().as_str(), long.wraps().as_str(), long.tail.lines), ("efgh\nij\nk\n", "0 1", 0));
     long.feed(b"\r\nl\r\nm");
     assert_eq!((long.plain().as_str(), long.wraps().as_str(), long.tail.lines), ("k\nl\nm\n", "", 1));
-    // Rows a resize sent to history and took back are counted out and in again.
+    // Rows a resize sent to history stay there: a resize never takes them back.
     let mut back = crate::tests::term(4, 4, "abcdefgh\r\nx\r\ny");
     back.resize(4, 2);
     assert!((back.plain().as_str(), back.tail.lines) == ("x\ny\n", 1));
     back.resize(4, 4);
-    assert!((back.wraps().as_str(), back.tail.lines) == ("1", 0));
+    assert!((back.plain().as_str(), back.tail.lines) == ("x\ny\n\n\n", 1));
     // The form of the mouse's reports is told whether or not any report is on.
     let term = crate::tests::term(20, 2, "\x1b[?1002h\x1b[?1002$p\x1b[?1000$p\x1b[?1006$p");
     assert_eq!(String::from_utf8_lossy(&term.peek().reply), "\x1b[?1002;1$y\x1b[?1000;2$y\x1b[?1006;2$y");
@@ -1203,7 +1201,7 @@ fn a_mark_scrolled_off_the_bottom_of_the_scroll_region_is_at_the_end_of_its_last
 }
 
 #[test]
-fn the_test_pattern_leaves_the_shells_marks_at_the_screens_start_and_the_rows_a_resize_lent_in_history() {
+fn the_test_pattern_leaves_the_shells_marks_at_the_screens_start() {
     // (ESC # 8 writes over the whole screen, as CSI 2 J erases it: what the marks marked is gone. CSI J from
     // the screen's first cell, which many a `clear` sends, and CSI 1 J up to its last erase it whole too.)
     for whole in ["\x1b#8", "\x1b[2J", "\x1b[H\x1b[J", "\x1b[99;99H\x1b[1J"] {
@@ -1211,27 +1209,12 @@ fn the_test_pattern_leaves_the_shells_marks_at_the_screens_start_and_the_rows_a_
         assert_eq!(marked.marks_text(), "1 0 prompt\n1 2 command\n2 0 output\n");
         marked.feed(whole.as_bytes());
         assert_eq!(marked.marks_text(), "0 0 prompt\n0 0 command\n0 0 output\n", "{whole:?}");
-        let mut lent = term(4, 4, "a\r\nb\r\nc\r\nd");
-        lent.resize(4, 2);
-        assert!(lent.lent() && lent.plain() == "c\nd\n");
-        lent.feed(whole.as_bytes());
-        lent.feed(b"\x1b[HEEEE\r\nEEEE");
-        assert!(!lent.lent(), "{whole:?}");
-        lent.resize(4, 4);
-        assert_eq!((lent.plain().as_str(), lent.tail.lines), ("EEEE\nEEEE\n\n\n", 2), "{whole:?}");
-        // On the alternate screen it is that screen's alone: the main one's marks and rows are as they were.
+        // On the alternate screen it is that screen's alone: the main one's marks are as they were.
         let mut under = term(4, 4, "a\r\nb\r\n\x1b]133;A\x07c\r\nd");
         under.resize(4, 2);
         let marks = under.marks_text();
         under.feed(format!("\x1b[?1049h{whole}").as_bytes());
-        assert!(under.lent() && under.marks_text() == marks && marks == "2 0 prompt\n", "{whole:?}");
-    }
-    // An erase of less than the whole screen leaves the rows a resize lent to come back.
-    for part in ["\x1b[2;1H\x1b[J", "\x1b[H\x1b[1J", "\x1b[2;3H\x1b[1J", "\x1b[2K"] {
-        let mut lent = term(4, 4, "a\r\nb\r\nc\r\nd");
-        lent.resize(4, 2);
-        lent.feed(part.as_bytes());
-        assert!(lent.lent(), "{part:?}");
+        assert!(under.marks_text() == marks && marks == "2 0 prompt\n", "{whole:?}");
     }
 }
 
@@ -1285,16 +1268,6 @@ fn a_mark_goes_with_its_cell_when_a_character_is_printed_before_it_in_insert_mod
     assert_eq!(term(8, 2, "ab\x1b]133;B\x07cd\x1b[1;3H\x1b[4hX").marks_text(), "0 2 command\n");
     // (And when what comes next makes that character a column wider.)
     assert_eq!(term(8, 2, "ab\x1b]133;B\x07cd\r\x1b[4h\u{2764}\u{fe0f}").marks_text(), "0 8 command\n");
-}
-
-#[test]
-fn an_erase_that_takes_the_whole_screen_with_half_a_wide_character_keeps_in_history_what_a_resize_took() {
-    let mut term = term(4, 3, "top\r\n界x\r\nz");
-    term.resize(4, 2);
-    // (From the second half of the wide character on: the character goes whole, and so the screen.)
-    term.feed(b"\x1b[1;2H\x1b[J");
-    term.resize(4, 3);
-    assert_eq!(term.plain().trim(), "");
 }
 
 #[test]
@@ -1355,7 +1328,6 @@ fn in_memory_vt_api_for_external_consumers() {
     assert_eq!(t.palette(5), Some([0x12, 0x34, 0x56]));
     assert_eq!(t.foreground(), Some([0xab, 0xcd, 0xef]));
     assert_eq!(t.background(), Some([0x01, 0x02, 0x03]));
-    assert_eq!(t.cursor_colour(), Some([0xfe, 0xdc, 0xba]));
     assert!(!t.shown().is_alt());
     t.feed(b"\x1b[?1049h");
     assert!(t.shown().is_alt());

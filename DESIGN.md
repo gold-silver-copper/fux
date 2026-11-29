@@ -42,6 +42,8 @@ Three crates in one workspace; the two beside the program name nothing of it, an
 - `fuxix/` owns the Unix FFI: the pty, `poll`, opens that do not wait, a signal, raw mode that is put back when dropped.
 - `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files.
 - `view.rs` shows them as tabs and `keys.rs` names keys for the scripts in `keys/`.
+- `lib/` is fux's own scripts (`here`, `text`, `close`, `held`), embedded by `build.rs` and installed by `fux lib`
+  as `CONFIG/lib/V/`: the sh and perl readers of the format, which key scripts call as `"$(fux lib)"/NAME`.
 - `main.rs` dispatches commands. Run `./sizes.sh` for the current line counts, crate by crate.
 
 ## How it works
@@ -49,10 +51,12 @@ Three crates in one workspace; the two beside the program name nothing of it, an
 **Starting.** `fux start` makes the pane's folder (`mkdir` is the claim of
 a name, and a name that is there is refused: a pane is one run, so of two
 starts of one name the one whose `mkdir` made the folder runs), enters it,
-locks it as the directory it stands in, and
+locks it as the directory it stands in (blocking: a reader that looked at the new
+folder may hold a shared lock for a moment), and
 starts `fux hold` there in a new session with the
 pane's lock as its standard input: the lock lives exactly as long as the
-holder. The start
+holder. The holder makes `main/`, `in`, `ctl`, `generation` (1), `holder` and then `run`, which commits
+the birth; then it starts the program and writes `pid`. The start
 is done when the holder says, on a pipe, that its program runs and its first round has been tried.
 The holder
 works inside the folder with relative names, so it does not care what the
@@ -65,18 +69,15 @@ steady pace while it keeps writing (the README's "Bounds" has the numbers), a ro
 written: `generation` (odd), then each file that changed (a fact in a small file of its own, a
 screen's text, which is text and nothing else, in its folder), then `generation` (even). A
 program that takes the alternate screen has `alt/` filled before `shown` is turned to it, and
-one that leaves it has `shown` turned back before `alt/` is removed. When the program ends the holder writes `state` and its last screen
-(once: a failure is a line in `log`), removes its FIFOs and leaves: `fux wait` returns after that. `kill` closes the pty's master: that
-is a hangup, and the rest is the kernel's and the program's business. If the
-folder is gone, the pane is gone: the holder leaves, which hangs up too.
-A program started with `--out` has no terminal: its output and errors are one
-file, `out`, whose bytes the holder never touches; the loop waits on `ctl` and
-the pipe alone, and writes `state` as a round. There `kill` is a signal the
-holder sends the program's group (a hangup, unless another is named), until it
-has seen the program end; the folder gone is that hangup too, and so is the
-program's end. The waiting thread has reaped the leader by then: while any member
-of the group lives the group's number is not given out again, and with none left
-the signal as a rule reaches nobody.
+one that leaves it has `shown` turned back before `alt/` is removed. When the program ends the holder handles that before any `ctl` line of the same wake, and its
+last round writes `state` and its last screen and removes its FIFOs
+(once: a failure is a line in `log`, which is only written while `generation` is odd); then it leaves: `fux wait` returns after that. `kill` closes the pty's master: that
+is a hangup, and the rest is the kernel's and the program's business. `kill SIGNAL`
+is a signal the holder sends the program's group, until it has seen the program end:
+the waiting thread has reaped the leader by then, and while any member of the group
+lives the group's number is not given out again. `ctl` is the sentinel: if it is
+gone (a close, or the folder removed), the pane is gone, and the holder leaves without
+writing `state`, which hangs up too.
 
 **Viewing.** The viewer has no channel to holders but each pane's `in` and `ctl`. It looks at files (often just after something happened, seldom at rest), reads a pane's
 facts and the `screen.styled` that `shown` leads to when the pane's `generation` is another file
