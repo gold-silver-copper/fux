@@ -1439,7 +1439,10 @@ fn keys_reach_a_program_as_it_asked_for_them_and_the_viewer_still_finds_its_own(
             read(&view.join("shown/screen"))
         )
     };
-    let asks = inner.start("asks", &["sh", "-c", asking]);
+    // (Started at another size than the viewer's terminal: its resize says the viewer shows it.)
+    let mut start = inner.fux();
+    start.env("COLUMNS", "79").env("LINES", "23").args(["start", "asks", "--", "sh", "-c", asking]);
+    let asks = inner.started(&mut start);
     until("the second answer", || shown(&asks).contains("^[[?1u") && modes(&asks).contains("keys1"));
     send(&view_fifo(&inner.0), "pane asks\n");
     until_or("the viewer asked its terminal for them", seen, || {
