@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -429,6 +430,17 @@ impl View {
                 self.focus = step(&self.tabs, &self.focus, by).or(self.focus.take());
             }
             ("show", dir) if Path::new(dir).is_absolute() && crate::run_of(Path::new(dir)).is_some() => {
+                // A pane a script showed of its own (in a dot-named workspace) that another is shown
+                // over is hung up: the script that waits for its end is not left waiting for ever.
+                let own = |pane: &Path| {
+                    pane.parent().and_then(Path::file_name).is_some_and(|w| w.as_bytes().starts_with(b"."))
+                };
+                let before = self.shown.take().filter(|(before, folder)| {
+                    before != Path::new(dir) && own(before) && folder.is_some() && Folder::of(before) == *folder
+                });
+                if let Some((before, _)) = before {
+                    let _ = send_to(&before.join("ctl"), b"kill\n");
+                }
                 self.shown = Some((dir.into(), Folder::of(Path::new(dir))));
                 // The keys are the shown pane's now: they wait for no script while it is shown.
                 for (.., since, showed) in self.scripts.iter_mut().filter(|(.., since, _)| since.is_some()) {
@@ -563,7 +575,8 @@ impl View {
         }
     }
 
-    /// One key: the script `keys/KEY` if that is a file, and otherwise the key goes to the pane shown.
+    /// One key: the script `keys/KEY` if that is a file and no pane a script showed is shown, and
+    /// otherwise the key goes to the pane shown.
     fn key(&mut self, name: &str, raw: &[u8], event: Option<keys::Event>, has: Option<&Path>) {
         // (A key comes from a window that has the keys, whatever it last told of its focus.)
         self.window = true;
@@ -585,8 +598,9 @@ impl View {
             }
         }
         self.message.clear();
+        // While a pane a script showed is shown, every key is that pane's: the keys' files too.
         let file = self.keys.join(name);
-        if !name.is_empty() && fs::metadata(&file).is_ok_and(|kind| kind.is_file()) {
+        if !name.is_empty() && self.shown.is_none() && fs::metadata(&file).is_ok_and(|kind| kind.is_file()) {
             return self.script(&file);
         }
         self.typed.extend_from_slice(raw);

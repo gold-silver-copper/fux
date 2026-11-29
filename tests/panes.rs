@@ -3264,3 +3264,56 @@ fn a_text_whose_marks_cannot_be_written_fails() {
         assert_eq!(text(Path::new("/dev/full")), Some(1), "marks onto a full device");
     }
 }
+
+#[test]
+fn every_key_goes_to_a_pane_a_script_shows_and_one_shown_over_a_scripts_own_is_hung_up() {
+    let (outer, inner) = (Session::new("shownouter"), Session::new("showninner"));
+    let keys = inner.0.join(".keys");
+    key_script(&keys, "C-b", include_str!("../keys/C-b"));
+    key_script(&keys, "C-b.d/C-b", include_str!("../keys/C-b.d/C-b"));
+    // A script that shows a pane of its own and then another, and waits for the first to end.
+    let twice = r#"#!/bin/sh
+ui=$(mktemp -d "$(readlink session)/.ui.XXXXXX") || exit 1
+one=$(fux start "$ui/" -- sh -c 'echo f''irst; exec cat') && two=$(fux start "$ui/" -- sh -c 'echo s''econd; exec cat')
+echo "show $one"; echo "show $two"
+fux wait "$one" > /dev/null; s=$(readlink session); : > "$s/.first-ended"
+until [ -e "$s/.go" ]; do sleep 0.02; done
+printf 'kill\n' 1<>"$two/ctl"; fux wait "$two" > /dev/null; rm -rf "$ui"
+"#;
+    key_script(&keys, "k", twice);
+    let one = inner.start("one", &["sh", "-c", "stty -echo; echo i-am-one; exec cat -v"]);
+    let view = outer.start("view", &viewer(&inner, &keys));
+    let screen = || read(&view.join("shown/screen"));
+    let scratch = || {
+        let names = fs::read_dir(&inner.0).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with(".ui.") || name.starts_with(".pick.")).collect::<Vec<_>>()
+    };
+    until("the tab is shown", || screen().starts_with("i-am-one"));
+    // The prefix twice: the second is the menu's key, and its entry sends one prefix to the tab.
+    send(&view.join("in"), "\x02");
+    until_or("the menu is drawn", screen, || screen().contains("send C-b to the pane"));
+    send(&view.join("in"), "\x02");
+    until_or(
+        "the menu is gone",
+        || format!("{:?}", scratch()),
+        || scratch().is_empty() && screen().starts_with("i-am-one"),
+    );
+    send(&view.join("in"), "\r");
+    until_or(
+        "the tab's program has its line",
+        || read(&one.join("shown/screen")),
+        || read(&one.join("shown/screen")).contains("\n^B\n"),
+    );
+    assert_eq!(read(&one.join("shown/screen")).matches("^B").count(), 1);
+    // A pane shown over another a script showed of its own: that one is hung up, and the script ends.
+    send(&view.join("in"), "k");
+    until_or("the second pane is shown and the first has ended", screen, || {
+        screen().starts_with("second") && inner.0.join(".first-ended").exists()
+    });
+    fs::write(inner.0.join(".go"), "").unwrap();
+    until_or(
+        "both are gone",
+        || format!("{:?}", scratch()),
+        || scratch().is_empty() && screen().starts_with("i-am-one"),
+    );
+}

@@ -261,7 +261,7 @@ other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows
 keys/C-b.d/ in a pane of its own and reads the next key (Escape closes it).
 A key script tells the viewer what to do by printing lines, and anyone can write them to the
 viewer's FIFO: pane NAME, next, prev, workspace NAME, show DIRECTORY (that pane, wherever it
-is, until it ends), quit; any other line is said in its corner.
+is, with every key, until it ends), quit; any other line is said in its corner.
 To see what a person would, run the viewer in a pane of ANOTHER workspace and read it:
     V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo)
     until C=$(ls -d "$D"/.view.*/ctl 2>/dev/null); do sleep 0.1; done   # the viewer's FIFO
