@@ -484,9 +484,9 @@ fn carries(me: &Path, root: &Path) -> Result<(), String> {
     check(!out.status.success() && usage.starts_with("fux: usage:\nfux dir "), format!("usage: {}", said(&out)))
 }
 
-/// `view_pane_on` runs in-process over pipes with no viewer pty and no `.view.*` folder: it resizes
-/// on `ctl`, flushes a trailing lone ESC when `input` closes, and drops buffered `unsent` bytes if a
-/// pane's folder is replaced under its name.
+/// `view_pane_on` runs in-process over pipes with no viewer pty and no `.view.*` folder: it refuses
+/// another run, resizes on `ctl`, passes on half a key when `input` closes, and drops buffered
+/// `unsent` bytes if a pane's folder is replaced under its name.
 fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
     use std::fs::File;
     use std::os::fd::OwnedFd;
@@ -511,6 +511,10 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
     let shown = pane.clone();
     let size = fuxix::Winsize { cols: 80, rows: 24, xpixel: 800, ypixel: 480 };
     let run = fux::run_of(&shown).ok_or("pane has no run")?;
+    // (Another run than the one asked for is not shown.)
+    let null = || fuxix::open("/dev/null", false).map_err(|e| e.to_string());
+    let other = fux::view_pane_on(shown.clone(), run ^ 1, size, 5, null()?, null()?, Box::new(std::io::sink()));
+    check(other.as_ref().is_err_and(|e| e.contains("another run")), format!("another run: {other:?}"))?;
     let viewer = std::thread::spawn(move || {
         fux::view_pane_on(
             shown,
@@ -570,11 +574,16 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
         refused = if in_w.write(&[b'Z'; 4096]).is_ok() { 0 } else { refused + 1 };
         std::thread::sleep(Duration::from_millis(20));
     }
-    let aside = root.join("work/.old-swap");
-    std::fs::rename(&deaf, &aside).map_err(|e| e.to_string())?;
-    let fresh = start(me, root, "swap", "stty raw -echo; printf FRESH; exec cat")?;
+    // (The new run is ready first and takes the name a moment after the old one leaves it: what
+    // the viewer holds next finds a living `in` under the name, and is not typed into it.)
+    let ready = start(me, root, "swap-new", "stty raw -echo; printf FRESH; exec cat")?;
+    until("the new run printed", || read(&ready.join("shown/screen")).contains("FRESH"))?;
+    let (aside, fresh) = (root.join("work/.old-swap"), deaf.clone());
+    std::fs::rename(&deaf, &aside).and_then(|()| std::fs::rename(&ready, &fresh)).map_err(|e| e.to_string())?;
     viewer.join().map_err(|_| "viewer panicked".to_string())??;
-    std::thread::sleep(Duration::from_millis(50));
+    // (Typed after the viewer has gone: whatever it gave the new run came before this.)
+    fuxix::open(fresh.join("in"), true).and_then(|mut fifo| fifo.write_all(b"END")).map_err(|e| e.to_string())?;
+    until("the new run read what came after", || read(&fresh.join("shown/screen")).contains("END"))?;
     check(!read(&fresh.join("shown/screen")).contains('Z'), "unsent bytes leaked into replacement run".into())?;
     check(!String::from_utf8_lossy(&out.lock().unwrap()).contains("FRESH"), "drew replacement run".into())?;
     for dir in [&pane, &aside, &fresh] {

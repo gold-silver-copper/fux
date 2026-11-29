@@ -305,11 +305,20 @@ pub fn view_pane_on(
     output: Box<dyn Write + Send>,
 ) -> Result<(), String> {
     let (session, workspace, only) = pane_folder(&pane, "view_pane_on")?;
-    if crate::run_of(&pane) != Some(run) {
-        return Err(format!("{}: another run has the pane's name", pane.display()));
-    }
     sys::nonblocking(&input).and_then(|()| sys::nonblocking(&ctl)).map_err(|e| e.to_string())?;
-    show_with(session, workspace, PathBuf::new(), Some((only, keyboard)), input, ctl, output, None, size, false, None)
+    show_with(
+        session,
+        workspace,
+        PathBuf::new(),
+        Some((only, keyboard, Some(run))),
+        input,
+        ctl,
+        output,
+        None,
+        size,
+        false,
+        None,
+    )
 }
 
 fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String, u8)>) -> Result<(), String> {
@@ -342,6 +351,7 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
     let restore = sys::raw_mode(tty.try_clone().map_err(|e| e.to_string())?, leaving);
     let restore = restore.map_err(|e| format!("cannot set the terminal: {e}"))?;
     let output = Box::new(tty.try_clone().map_err(|e| e.to_string())?);
+    let only = only.map(|(name, keyboard)| (name, keyboard, None));
     show_with(session, workspace, keys, only, tty, ctl, output, Some(own), size, true, Some(restore))
 }
 
@@ -350,7 +360,7 @@ fn show_with(
     session: PathBuf,
     workspace: String,
     keys: PathBuf,
-    only: Option<(String, u8)>,
+    only: Option<(String, u8, Option<u128>)>,
     tty: File,
     ctl: File,
     mut output: Box<dyn Write + Send>,
@@ -360,6 +370,13 @@ fn show_with(
     restore: Option<sys::Raw>,
 ) -> Result<(), String> {
     let told_size = (!tty_size).then_some(size);
+    let only_pane = only.as_ref().map(|(name, ..)| (name.clone(), Folder::of(&session.join(&workspace).join(name))));
+    // (The folder is taken once, and its run is the one asked for or the viewer does not start.)
+    if let Some(((name, folder), (_, _, Some(run)))) = only_pane.as_ref().zip(only.as_ref())
+        && folder.is_none_or(|Folder(of, _)| of != Some(*run))
+    {
+        return Err(format!("{name}: another run has the pane's name"));
+    }
     let (out, queue) = mpsc::channel::<String>();
     // (The writer says so on a pipe when it has written, or cannot: the loop waits on that as on
     // the keys, and looks no more often for a terminal that reads slowly.)
@@ -371,7 +388,6 @@ fn show_with(
         })
     });
     let writer = writer.map_err(|e| format!("cannot start a thread: {e}"))?;
-    let only_pane = only.as_ref().map(|(name, _)| (name.clone(), Folder::of(&session.join(&workspace).join(name))));
     let mut view = View {
         session,
         workspace,
@@ -430,7 +446,7 @@ fn show_with(
     match only {
         // (A viewer of one pane was told, and asks nothing: the flags are set aside for it to set
         // if the terminal takes any, and a terminal is taken to draw pictures.)
-        Some((_, keyboard)) => {
+        Some((_, keyboard, _)) => {
             (view.colours, view.sixel, view.keyboard) = (None, true, keyboard & KEYS);
             view.write(START.to_string() + if view.keyboard != 0 { "\x1b[>u" } else { "" });
         }
@@ -546,6 +562,9 @@ impl View {
             let [typed, _, written, _] = sys::wait([wanted[0], wanted[1], more[0], more[1]], timeout)?;
             if typed != 0 {
                 match (&self.tty).read(&mut buffer) {
+                    // (A terminal that has ended leaves nobody to draw for; a carrier's input that
+                    // has ended is all typed, and is passed on before the viewer leaves.)
+                    Ok(0) if self.told_size.is_none() => return Ok(()),
                     Ok(0) => eof = true,
                     Ok(n) => {
                         self.carry.extend_from_slice(buffer.get(..n).unwrap_or(&[]));
