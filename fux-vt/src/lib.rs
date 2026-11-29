@@ -341,6 +341,16 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// The look of what is written next: the pen (SGR), or for a saved cursor the one it brings back.
+    pub fn style(&self) -> Style {
+        self.style
+    }
+
+    /// Whether it waits at the row's end to wrap: the next character goes on the next row.
+    pub fn waits_to_wrap(&self) -> bool {
+        self.wrap
+    }
+
     /// Its row and column, one that waits to wrap being one column past its row's end.
     fn place(self) -> (usize, usize) {
         (self.row, self.col + usize::from(self.wrap))
@@ -518,6 +528,11 @@ impl Screen {
         ]
     }
 
+    /// Whether a character written at the row's end wraps to the next row (mode 7).
+    pub fn autowrap(&self) -> bool {
+        self.autowrap
+    }
+
     /// The keyboard flags in force: what the program on the screen shown asked for.
     pub fn keys(&self) -> u8 {
         self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags)
@@ -564,6 +579,17 @@ impl Term {
     /// The screen currently shown (main or alternate).
     pub fn shown(&self) -> &Screen {
         &self.screen
+    }
+
+    /// The cursor saved on the main screen, or (`alt`) on the alternate one (DECSC; on the
+    /// main screen also mode 1049, which brings it back as it leaves the alternate one).
+    pub fn saved(&self, alt: bool) -> Cursor {
+        self.saved.get(usize::from(alt)).copied().unwrap_or_default()
+    }
+
+    /// The scroll region: its first and last rows, from 0 (DECSTBM).
+    pub fn margins(&self) -> (usize, usize) {
+        (self.top, self.bottom)
     }
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.

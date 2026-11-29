@@ -1403,3 +1403,20 @@ fn a_kitty_graphics_command_is_read_to_its_end_and_is_nothing() {
     term.feed(&all.repeat((4 << 20) / all.len() + 1));
     assert_eq!(state(&mut term), before);
 }
+
+#[test]
+fn what_decides_how_the_next_bytes_act_can_be_read() {
+    // The main screen's saved cursor (behind the alternate screen), the alternate one's, the
+    // scroll region, the pen, a wrap that waits, and autowrap.
+    let mut term = term(10, 6, "\x1b[3;4H\x1b[1m\x1b[?1049h\x1b[2;2H\x1b7\x1b[2;5r\x1b[31m\x1b[1;7Habcd");
+    let (main, alt) = (term.saved(false), term.saved(true));
+    assert_eq!((main.row, main.col, main.style().is_bold()), (2, 3, true));
+    assert_eq!((alt.row, alt.col, alt.style().is_bold()), (1, 1, true));
+    assert_eq!(term.margins(), (1, 4));
+    let cursor = term.shown().cursor;
+    assert_eq!((cursor.col, cursor.waits_to_wrap()), (9, true));
+    assert_eq!(cursor.style().fg, crate::Color::Indexed(1));
+    assert!(term.shown().autowrap());
+    term.feed(b"\x1b[?7l\x1b[r");
+    assert_eq!((term.shown().autowrap(), term.margins()), (false, (0, 5)));
+}
