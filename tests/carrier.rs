@@ -539,11 +539,18 @@ fn shows_on(me: &Path, root: &Path) -> Result<(), String> {
     until("the pane resized from ctl", || read(&pane.join("size")).trim() == "44 14")?;
 
     // Type text ending in half an escape sequence and close `input`: the viewer delivers all of
-    // it as it came, then leaves.
+    // it as it came, then leaves. (From where a folder and a file have the names of keys typed:
+    // they are no menu and no script of the viewer's.)
+    let started = std::env::current_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root.join("h"))
+        .and_then(|()| std::fs::write(root.join("i"), "#!/bin/sh\n"))
+        .and_then(|()| std::env::set_current_dir(root))
+        .map_err(|e| e.to_string())?;
     in_w.write_all(b"hi\x1b[1").map_err(|e| e.to_string())?;
     drop(in_w);
     viewer.join().map_err(|_| "viewer panicked".to_string())??;
     until("the trailing bytes reached the pane", || read(&pane.join("shown/screen")).contains("hi^[[1"))?;
+    std::env::set_current_dir(started).map_err(|e| e.to_string())?;
 
     // Buffered `unsent` bytes for a deaf pane are never flushed into a replacement run under the same name,
     // and the one-pane viewer leaves when its pane's folder is replaced.

@@ -29,7 +29,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -141,7 +141,8 @@ pub fn staging(name: &Path) -> PathBuf {
 /// is never to follow a link), nor is a FIFO there waited at.
 pub fn write_new(name: &Path, content: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(name);
-    fs::OpenOptions::new().write(true).create_new(true).open(name)?.write_all(content)
+    // (The user's alone, whatever the umask: a holder reads `colours` and `keyboard` only so.)
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(name)?.write_all(content)
 }
 
 /// A line on standard output. A reader that has left is no reason for a word; any other failure is.

@@ -293,7 +293,8 @@ pub fn view_pane(pane: PathBuf, keyboard: u8) -> Result<(), String> {
 /// `run` (another run under the name is refused), `input` carries what was typed (closing it ends
 /// the viewer once what was read has gone to the pane), `ctl` takes `quit` and `size COLS ROWS
 /// [XPIXEL YPIXEL]` (closing it ends the viewer), and what is drawn is written to `output`, one
-/// frame at a time as `output` takes it. No `.view.PID` folder is made.
+/// frame at a time as `output` takes it. No `.view.PID` folder is made. (The viewer returns once
+/// its last frame is written: a caller that stops taking `output` lets it go first.)
 #[allow(clippy::too_many_arguments)]
 pub fn view_pane_on(
     pane: PathBuf,
@@ -866,12 +867,14 @@ impl View {
         self.message.clear();
         let menu = self.menu.take();
         let file = menu.as_ref().map_or(&self.keys, |(directory, _)| directory).join(name);
-        let went = match fs::metadata(&file) {
-            Ok(kind) if !name.is_empty() && kind.is_dir() => {
+        // (One pane's viewer has no keys: every key is the pane's, whatever is where it was started.)
+        let found = fs::metadata(&file).ok().filter(|_| self.only.is_none());
+        let went = match found {
+            Some(kind) if !name.is_empty() && kind.is_dir() => {
                 self.menu = Some((file.clone(), menu_entries(&file)));
                 None
             }
-            Ok(kind) if !name.is_empty() && kind.is_file() => {
+            Some(kind) if !name.is_empty() && kind.is_file() => {
                 self.script(&file, layout);
                 // A menu with a file `.repeat` in it stays for the next key (to resize, say), until a key it has not.
                 self.menu = menu.filter(|(directory, _)| directory.join(".repeat").exists());
