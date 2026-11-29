@@ -1166,7 +1166,7 @@ fn what_is_written_to_in_after_a_kill_goes_nowhere_and_its_writer_does_not_wait(
 }
 
 #[test]
-fn a_pane_made_narrow_and_wide_again_is_as_it_was_and_loses_no_text_on_the_way() {
+fn a_pane_made_narrow_and_wide_again_loses_no_text_and_history_only_grows() {
     let session = Session::new("resize");
     let lines: Vec<String> = (1..=8).map(|n| format!("line{n}-{}", "abcdefghij".repeat(n % 4 + 1))).collect();
     let script = format!("printf '%s\\n' {}; printf ready; sleep 600", lines.join(" "));
@@ -1175,19 +1175,20 @@ fn a_pane_made_narrow_and_wide_again_is_as_it_was_and_loses_no_text_on_the_way()
     let rows = screen;
     until("the program has printed", || screen().contains("\nready\n"));
     let history = || read(&pane.join("history"));
-    let (before, kept) = (rows(), history());
     // Narrow: lines wrap, rows leave by the top into `history`, and every line is whole in
-    // `history` and `screen` together (the screen's rows that go on are joined to tell).
+    // `history` and `screen` together (the screen's rows that go on are joined to tell). Wide
+    // again, `history` keeps what it was sent: it only grows.
+    let mut kept = history();
     for size in ["12 24", "7 24", "40 5", "80 24"] {
         send(&pane.join("ctl"), format!("resize {size}\n"));
         // (The size is written a moment before the text that was wrapped for it.)
         until("the pane has the size and every line whole", || {
             fact(&pane, "size") == size && (history() + &rows()).replace('\n', "") == lines.concat() + "ready"
         });
+        assert!(history().starts_with(&kept), "history took rows back at {size}");
+        kept = history();
     }
-    // Back at the size it had, with nothing printed between: the screen as it was, and
-    // `history` has given back what it was sent.
-    assert_eq!((rows(), history()), (before, kept));
+    assert!(!kept.is_empty());
     // A size that is refused changes nothing and is in the log.
     send(&pane.join("ctl"), "resize 0 5\n");
     until("the log says so", || read(&pane.join("log")).contains("resize"));

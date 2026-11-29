@@ -348,8 +348,8 @@ impl Holder {
             None => {}
         }
         out.refused.drain(..).for_each(|refused| self.log(refused));
-        if !out.history.is_empty() || out.unhistory > 0 {
-            self.history(&out.history, out.unhistory);
+        if !out.history.is_empty() {
+            self.history(&out.history);
         }
         out
     }
@@ -401,18 +401,11 @@ impl Holder {
         Ok(())
     }
 
-    /// First takes back the bytes a resize brought onto the screen again, then appends
-    /// the lines that scrolled off. Lost writes are logged and not retried.
-    fn history(&mut self, text: &str, back: usize) {
-        if back > 0 {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(back as u64));
-            if let Err(e) = OpenOptions::new().write(true).open("history").and_then(cut) {
-                self.log(&format!("history keeps bytes that are on the screen again: {e}"));
-            }
-        }
-        // Put the file aside at a line's end, but not while a resize may take its last rows back.
+    /// Appends the lines that scrolled off: history only grows. Lost writes are logged and not retried.
+    fn history(&mut self, text: &str) {
+        // Put the file aside at a line's end.
         let size = fs::metadata("history").map_or(0, |m| m.len());
-        let aside = size > HISTORY_MAX && !self.term.lent();
+        let aside = size > HISTORY_MAX;
         // A line that never ends gets a line break the program did not print (marks count from there).
         let ended = aside && size > 2 * HISTORY_MAX && !text.contains('\n') && self.term.end_line();
         ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
@@ -426,7 +419,6 @@ impl Holder {
         };
         if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
             self.log(&format!("history was lost (some or all of {} bytes): {e}", text.len()));
-            self.term.keep_lent();
         }
     }
 
