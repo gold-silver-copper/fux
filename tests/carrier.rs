@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,10 +24,6 @@ fn main() -> ExitCode {
     match words.first().and_then(|word| word.to_str()) {
         Some("fux") => fux::command(words.into_iter().skip(1)),
         Some("hold") => fux::command(words),
-        Some("show") => match words.get(1..) {
-            Some([pane]) if fux::view_pane(pane.into()).is_ok() => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        },
         _ => ExitCode::from(2),
     }
 }
@@ -37,8 +33,7 @@ fn test() -> ExitCode {
     let tmp = std::env::temp_dir();
     let root = tmp.canonicalize().unwrap_or(tmp).join(format!("fux-carrier-{}", std::process::id()));
     type Test = fn(&Path, &Path) -> Result<(), String>;
-    let tests: [(&str, Test); 5] =
-        [("carries", carries), ("shows", shows), ("types", types), ("waits", waits), ("rings", rings)];
+    let tests: [(&str, Test); 1] = [("carries", carries)];
     static CURRENT: AtomicUsize = AtomicUsize::new(0);
     static RUNNING: Mutex<bool> = Mutex::new(true);
     let mut args = std::env::args().skip(1);
@@ -117,13 +112,6 @@ fn clean(root: &Path) -> bool {
     .is_ok()
 }
 
-/// A file's bytes, read without waiting.
-fn bytes(path: &Path) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let _ = fuxix::open(path, false).and_then(|mut file| file.read_to_end(&mut bytes));
-    bytes
-}
-
 /// A file's text, read without waiting.
 fn read(path: &Path) -> String {
     let mut text = String::new();
@@ -139,140 +127,6 @@ fn carried(me: &Path, root: &Path, words: &[&str]) -> Command {
     command
 }
 
-fn check(right: bool, wrong: String) -> Result<(), String> {
-    if right { Ok(()) } else { Err(wrong) }
-}
-
-/// A pane of the test's own workspace, running `says` in a shell.
-fn start(me: &Path, root: &Path, name: &str, says: &str) -> Result<std::path::PathBuf, String> {
-    let pane = root.join("work").join(name);
-    let out = carried(me, root, &["fux", "start", &pane.to_string_lossy(), "--", "sh", "-c", says]).output();
-    check(out.is_ok_and(|out| out.status.success()), format!("{name} was not started")).map(|()| pane)
-}
-
-/// `fux::view_pane` of a pane, as koh runs it: on a pty of the test's, 40 by 10, which is the
-/// terminal. What the viewer writes there is read as bytes, and what is written there is typed.
-struct Shown {
-    terminal: std::fs::File,
-    viewer: std::process::Child,
-    drawn: Vec<u8>,
-}
-
-impl Drop for Shown {
-    fn drop(&mut self) {
-        let _ = self.viewer.kill().and_then(|()| self.viewer.wait());
-    }
-}
-
-impl Shown {
-    fn of(me: &Path, root: &Path, pane: &Path) -> Result<Shown, String> {
-        let size = fuxix::Winsize { cols: 40, rows: 10, xpixel: 400, ypixel: 200 };
-        let (terminal, slave) = fuxix::pty(size).map_err(|e| format!("no pty: {e}"))?;
-        let end = |slave: &std::fs::File| slave.try_clone().map(Stdio::from).map_err(|e| e.to_string());
-        // (The pty's other end is the viewer's alone once it runs: when the viewer ends, the pty does.)
-        let mut viewer = carried(me, root, &["show", &pane.to_string_lossy()]);
-        viewer.stdin(end(&slave)?).stdout(end(&slave)?).stderr(Stdio::from(slave));
-        let viewer = viewer.spawn().map_err(|e| format!("the viewer was not started: {e}"))?;
-        Ok(Shown { terminal, viewer, drawn: Vec::new() })
-    }
-
-    /// Reads what the viewer writes until `ready` says so of all it wrote, the viewer has ended,
-    /// or twenty seconds are over: all it wrote so far.
-    fn draws(&mut self, mut ready: impl FnMut(&str) -> bool) -> String {
-        let by = Instant::now() + Duration::from_secs(20);
-        loop {
-            if Instant::now() >= by {
-                return String::from_utf8_lossy(&self.drawn).into_owned();
-            }
-            let mut piece = [0; 4096];
-            match self.terminal.read(&mut piece) {
-                Ok(n) if n > 0 => self.drawn.extend(piece.iter().take(n)),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    let drawn = String::from_utf8_lossy(&self.drawn);
-                    if ready(&drawn) {
-                        return drawn.into_owned();
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                _ => return String::from_utf8_lossy(&self.drawn).into_owned(),
-            }
-        }
-    }
-
-    /// Reads until the viewer closes its end of the pty (`EOF` or `EIO`), failing on timeout or other errors.
-    fn draws_to_end(&mut self) -> Result<String, String> {
-        let by = Instant::now() + Duration::from_secs(20);
-        loop {
-            if Instant::now() >= by {
-                return Err("not in 20 s: viewer pty closed".into());
-            }
-            let mut piece = [0; 4096];
-            match self.terminal.read(&mut piece) {
-                Ok(0) => return Ok(String::from_utf8_lossy(&self.drawn).into_owned()),
-                Ok(n) => self.drawn.extend(piece.iter().take(n)),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
-                Err(e) if e.raw_os_error() == Some(5) => return Ok(String::from_utf8_lossy(&self.drawn).into_owned()),
-                Err(e) => return Err(format!("pty read: {e}")),
-            }
-        }
-    }
-
-    fn ctl(&self, dir: &Path) -> PathBuf {
-        dir.join(format!(".view.{}/ctl", self.viewer.id()))
-    }
-
-    /// Writes until the terminal refuses bytes continuously for 200 ms after taking more than `minimum`.
-    fn fill(&mut self, keys: &[u8], minimum: usize) -> Result<usize, String> {
-        let mut taken = 0;
-        let mut last = Instant::now();
-        let by = last + Duration::from_secs(10);
-        while Instant::now() < by && taken < keys.len() {
-            match self.terminal.write(keys.get(taken..).unwrap()) {
-                Ok(n) => {
-                    taken += n;
-                    last = Instant::now();
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if taken > minimum && last.elapsed() >= Duration::from_millis(200) {
-                        return Ok(taken);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-            self.draws(|_| true);
-        }
-        Err(format!("no sustained backpressure: {taken} bytes taken"))
-    }
-
-    /// Types at the terminal: as much as it takes within `long`, and how much that was.
-    fn types(&mut self, mut keys: &[u8], long: Duration) -> usize {
-        let (all, by) = (keys.len(), Instant::now() + long);
-        while !keys.is_empty() && Instant::now() < by {
-            match self.terminal.write(keys) {
-                Ok(n) => keys = keys.get(n..).unwrap_or_default(),
-                Err(_) => std::thread::sleep(Duration::from_millis(2)),
-            }
-            // (A terminal reads what is drawn on it while it is typed at.)
-            self.draws(|_| true);
-        }
-        all - keys.len()
-    }
-
-    /// How the viewer ended, if it has within `long`.
-    fn ended(&mut self, long: Duration) -> Option<std::process::ExitStatus> {
-        let by = Instant::now() + long;
-        while matches!(self.viewer.try_wait(), Ok(None)) && Instant::now() < by {
-            self.draws(|_| true);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        self.viewer.try_wait().ok().flatten()
-    }
-}
-
 /// Waits, twenty seconds at most, until `done` says so.
 fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
     let by = Instant::now() + Duration::from_secs(20);
@@ -283,151 +137,8 @@ fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `fux::view_pane`, as koh runs it on a pty for a terminal at the far end of a link.
-fn shows(me: &Path, root: &Path) -> Result<(), String> {
-    // Two panes of one workspace, and the first is the one shown: a program that reads its
-    // terminal raw into a file.
-    let reads = "stty raw -echo; printf shown; exec cat > \"$0\"";
-    let got = root.join("got");
-    let pane = start(me, root, "one", &reads.replace("$0", &got.to_string_lossy()))?;
-    let two = start(me, root, "two", "printf another; exec sleep 30")?;
-    until("two printed", || read(&two.join("shown/screen")).contains("another"))?;
-    let mut shown = Shown::of(me, root, &pane)?;
-    let first = shown.draws(|drawn| drawn.contains("shown"));
-    check(
-        first.contains("shown") && first.contains("\x1b[?1049h\x1b[2J") && first.contains("\x1b[>u"),
-        format!("{first:?}"),
-    )?;
-    let asked = ["\x1b[c", "\x1b[?u", ";?\x1b\\", "$p", "another"].into_iter().find(|asked| first.contains(asked));
-    check(asked.is_none(), format!("the viewer wrote {asked:?}: {first:?}"))?;
-    // What a terminal sends that looks like an answer was typed there: it is the pane's, as it
-    // came, and the viewer believes none of it (no mode is turned on for it, no keyboard taken).
-    // A line on its `ctl` that would have a viewer show another workspace changes nothing.
-    let answers = b"\x1b[?2027;2$y\x1b[?0u\x1b[?62;4c\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\typed";
-    shown.types(answers, Duration::from_secs(5));
-    until("the pane has what was typed", || bytes(&got) == answers)?;
-    let ctl = shown.ctl(root);
-    let tell = |line: &[u8]| fuxix::open(&ctl, true).and_then(|mut ctl| ctl.write_all(line)).map_err(|e| e.to_string());
-    tell(b"workspace elsewhere\nsome words\n")?;
-    // Nothing was written of the terminal or of a layout, and it has no keys anywhere.
-    let made = ["work/layout", "keys", "fux/keys"].into_iter().find(|name| root.join(name).exists());
-    check(made.is_none(), format!("the viewer made {made:?}"))?;
-    // The pane ends, and the viewer with it, by itself: with the last screen drawn, and nothing
-    // written after it (whoever has the terminal puts it back).
-    let mut ctl = fuxix::open(pane.join("ctl"), true).map_err(|e| format!("ctl: {e}"))?;
-    ctl.write_all(b"kill\n").map_err(|e| format!("ctl: {e}"))?;
-    let last = shown.draws_to_end()?;
-    let ended = shown.ended(Duration::from_secs(5));
-    check(ended.is_some_and(|ended| ended.success()), format!("the viewer did not end with its pane: {ended:?}"))?;
-    check(last.contains("killed 1") && last.ends_with("\x1b[?2026l"), format!("the end: {last:?}"))?;
-    let believed = ["\x1b[?2027h", "elsewhere", "some words", "another"].into_iter().find(|it| last.contains(it));
-    check(believed.is_none(), format!("the viewer wrote {believed:?}: {last:?}"))?;
-    let left = ["\x1b[?1049l", "\x1b[?2027l", "\x1b[<u"].into_iter().find(|it| last.contains(it));
-    check(left.is_none(), format!("the viewer put the terminal back itself: {left:?}"))
-}
-
-/// A megabyte pasted at a viewer of one pane, into a program that begins to read a moment later
-/// and then reads slowly (perl, as the tests of panes have it too); before it a key's press, after
-/// it that key's release, as a terminal tells them to a program that asks (the kitty protocol's
-/// flag 2). While the paste waits the program asks to be told of the focus, and is: behind what
-/// waits, not in place of it.
-fn types(me: &Path, root: &Path) -> Result<(), String> {
-    // (It reads a piece every two milliseconds: slower than a viewer has what is typed.)
-    let slowly = "while (sysread(STDIN, $b, 4096)) { syswrite(STDOUT, $b); select(undef, undef, undef, 0.002) }";
-    let reads = format!(
-        "stty raw -echo; printf '\\033[>3u'; until [ -e \"$0.ask\" ]; do sleep 0.05; done; printf '\\033[?1004h'; until [ -e \"$0.go\" ]; do sleep 0.05; done; exec perl -e '{slowly}' > \"$0\""
-    );
-    let got = root.join("got");
-    let pane = start(me, root, "typed", &reads.replace("$0", &got.to_string_lossy()))?;
-    until("the program asks for keys let go", || read(&pane.join("modes")).contains("keys"))?;
-    let mut shown = Shown::of(me, root, &pane)?;
-    check(shown.draws(|drawn| drawn.contains("\x1b[?2026l")).contains("\x1b[?2026l"), "viewer drew no frame".into())?;
-    let (press, release, focus) = ("\x1b[97;1:1u", "\x1b[97;1:3u", "\x1b[I");
-    let pasted: String = (0..1 << 17).map(|n| format!("{n:07}\n")).collect();
-    let typed = format!("{press}\x1b[200~{pasted}\x1b[201~{release}");
-    // The terminal takes a part of it and then no more: the viewer reads no further while the
-    // pane has not taken what it has.
-    let first = shown.fill(typed.as_bytes(), press.len() + (72 << 10))?;
-    // The program asks for the focus now, and the viewer tells it: into a pane that is full.
-    std::fs::write(root.join("got.ask"), "").map_err(|e| e.to_string())?;
-    let mode = "\x1b[?1004h";
-    check(shown.draws(|d| d.contains(mode)).contains(mode), "viewer did not enable focus reports".into())?;
-    // Then the program reads, and the rest is taken.
-    std::fs::write(root.join("got.go"), "").map_err(|e| e.to_string())?;
-    let rest = shown.types(typed.as_bytes().get(first..).unwrap_or_default(), Duration::from_secs(60));
-    check(first + rest == typed.len(), format!("{} of {} bytes were taken", first + rest, typed.len()))?;
-    // All of it arrives, once and in its order: the press, the paste, the release (the paste
-    // without its marks: this program did not ask for them). And the focus report, whole, once,
-    // somewhere in the paste: after what the pane had not taken when it was told.
-    let whole = format!("{press}{pasted}{release}");
-    let arrived = || String::from_utf8_lossy(&bytes(&got)).into_owned();
-    until("all of it arrives", || {
-        shown.draws(|_| true);
-        arrived().len() >= whole.len() + focus.len()
-    })?;
-    let arrived = arrived();
-    let told = arrived.find(focus).ok_or(format!("{} bytes arrived, and no focus report", arrived.len()))?;
-    check(told < press.len() + pasted.len(), format!("focus came after the paste at {told}"))?;
-    check(told > press.len() + (64 << 10), format!("the focus report came at byte {told}, before what waited"))?;
-    let typed = arrived.replacen(focus, "", 1);
-    let same = typed.bytes().zip(whole.bytes()).take_while(|(a, b)| a == b).count();
-    check(typed == whole, format!("{} bytes arrived, the first {same} as they were typed", typed.len()))
-}
-
-/// A program rings the bell and then says some words (OSC 9) at a viewer of one pane: the terminal
-/// is rung and told the words, once each, and nothing is written over the program's screen, whose
-/// every row is the program's.
-fn rings(me: &Path, root: &Path) -> Result<(), String> {
-    let says = "printf ready; until [ -e \"$0\" ]; do sleep 0.05; done; printf '\\a'; until [ -e \"$0.words\" ]; do sleep 0.05; done; printf '\\033]9;said-aloud\\033\\\\'; exec sleep 30";
-    let go = root.join("go");
-    let pane = start(me, root, "rings", &says.replace("$0", &go.to_string_lossy()))?;
-    let mut shown = Shown::of(me, root, &pane)?;
-    check(shown.draws(|drawn| drawn.contains("ready")).contains("ready"), "viewer did not draw ready".into())?;
-    // (What is there at a viewer's first look is old, and is not rung: the bell comes after it.)
-    std::fs::write(&go, "").map_err(|e| e.to_string())?;
-    let rung = shown.draws(|drawn| drawn.contains('\x07'));
-    check(rung.contains('\x07'), format!("the terminal was not rung: {rung:?}"))?;
-    std::fs::write(root.join("go.words"), "").map_err(|e| e.to_string())?;
-    let told = shown.draws(|drawn| drawn.contains("said-aloud\x1b\\"));
-    check(told.contains("\x1b]9;rings: said-aloud\x1b\\"), format!("the terminal was not told: {told:?}"))?;
-    fuxix::open(pane.join("ctl"), true).and_then(|mut ctl| ctl.write_all(b"kill\n")).map_err(|e| e.to_string())?;
-    let all = shown.draws_to_end()?;
-    check(shown.ended(Duration::from_secs(5)).is_some_and(|s| s.success()), "viewer did not end".into())?;
-    let rings = all.matches('\x07').count();
-    check(rings == 1 && all.matches("said-aloud").count() == 1, format!("rung {rings} times: {all:?}"))?;
-    check(!all.contains("rings: bell"), format!("the bell was written on the screen: {all:?}"))
-}
-
-/// A program that reads nothing, and more is typed at its viewer than its pane takes: the
-/// viewer waits for it, and whoever types with it. It draws meanwhile, and ends when it is told.
-fn waits(me: &Path, root: &Path) -> Result<(), String> {
-    let pane = start(me, root, "deaf", "stty raw -echo; printf deaf; exec sleep 600")?;
-    let mut shown = Shown::of(me, root, &pane)?;
-    check(shown.draws(|drawn| drawn.contains("deaf")).contains("deaf"), "viewer did not draw deaf".into())?;
-    let typed = vec![b'x'; 512 << 10];
-    let first = shown.fill(&typed, 64 << 10)?;
-    // Nothing of it was dropped to make room: the rest of the bounded payload is still refused.
-    let more = shown.types(typed.get(first..).unwrap_or_default(), Duration::from_millis(200));
-    check(first + more < typed.len(), format!("all {} bytes were taken", typed.len()))?;
-    // The terminal is made another size: the viewer draws at it, and asks the pane to be it.
-    let size = fuxix::Winsize { cols: 50, rows: 12, xpixel: 500, ypixel: 240 };
-    let before = shown.drawn.len();
-    fuxix::set_winsize(&shown.terminal, size).map_err(|e| e.to_string())?;
-    let drawn = |shown: &Shown| String::from_utf8_lossy(shown.drawn.get(before..).unwrap_or_default()).into_owned();
-    let anew = until("the pane is asked to be the terminal's size and is drawn anew", || {
-        shown.draws(|_| true);
-        let drawn = drawn(&shown);
-        // (After its last clear the frame has `deaf` and is ended: not a clear alone, nor a frame cut short.)
-        let whole = |after: &str| after.split_once("deaf").is_some_and(|(_, rest)| rest.contains("\x1b[?2026l"));
-        read(&pane.join("size")).trim() == "50 12"
-            && drawn.rsplit_once("\x1b[2J").is_some_and(|(_, after)| whole(after))
-    });
-    anew.map_err(|e| format!("{e}: {:?}", drawn(&shown)))?;
-    // Told to leave on its `ctl`, it leaves, with all of that still waiting.
-    let ctl = shown.ctl(root);
-    fuxix::open(&ctl, true).and_then(|mut ctl| ctl.write_all(b"quit\n")).map_err(|e| e.to_string())?;
-    let ended = shown.ended(Duration::from_secs(5));
-    check(ended.is_some_and(|ended| ended.success()), format!("the viewer did not leave when told: {ended:?}"))
+fn check(right: bool, wrong: String) -> Result<(), String> {
+    if right { Ok(()) } else { Err(wrong) }
 }
 
 fn carries(me: &Path, root: &Path) -> Result<(), String> {

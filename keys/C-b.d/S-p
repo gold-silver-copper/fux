@@ -1,5 +1,5 @@
 #!/bin/sh
-# the editor at the previous prompt
+# the pane's text in the editor, at the previous prompt
 # group: Panes
 # A shell that marks its prompts (OSC 133) says where each one is: the pane's
 # `marks` has the line numbers. The pane's text is opened in the editor

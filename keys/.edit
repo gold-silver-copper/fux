@@ -33,4 +33,4 @@ w=$1 f=$2 n=${3:-1}; shift 2; [ $# -eq 0 ] || shift
 [ ! -L workspace ] || { d=$(cat ../cwd) && [ -n "$d" ] && cd "$d" || cd || cd /; } 2>/dev/null
 p=$(fux start "$w/" -- "$k/.shell" "$(dirname "$w")" "$k/.edit" --in "$f" "$n" "$@") || { rm -f "$f"; exit; }
 # (An editor that is done by now has taken its pane with it: then there is none to show.)
-fux layout "$w" pane "${p##*/}" 2> /dev/null || :
+[ ! -e "$p/in" ] || echo "pane ${p##*/}"

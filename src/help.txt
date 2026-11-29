@@ -237,7 +237,7 @@ size in pixels), notify WORDS, kill.
     printf 'notify %s\n' 'the build is done' > "$P/ctl"; seen 'build is done' "$P/notice"
     mv "$W" "$D/agent-demo/broad"; W=$D/agent-demo/broad    # a rename: the pane lives on, under the new path
     echo kill > "$P/ctl"; fux wait "$P"       # hangs up the program: state killed 1, or exited N
-A renamed pane is a tab of its own in the layout again. Move only within one filesystem.
+A renamed pane lives on under its new name. Move only within one filesystem.
 .here [SESSION-DIRECTORY] prints the directory of the pane it is run in: it must be given the session's directory
 wherever that is not the default one, as nothing in a pane says which session it is in. It needs more than sh: the optional section below says what.
 `kill` hangs up (SIGHUP), as closing a terminal does. It does not remove the pane: the
@@ -270,34 +270,33 @@ Every workspace and pane of the session, with its state and command:
     for q in "$D"/*/*/; do [ ! -f "$q/state" ] || echo "${q#"$D"/} $(cat "$q/state") : $(sed -n 's/^command //p' "$q/status")"; done
 
 WHAT A PERSON SEES
-`fux view WORKSPACE` draws a workspace in a terminal (C-b d leaves it). Panes run the same
-without it. Left alone it draws only the panes of the tab shown, with lines between them:
-no bar, no tab names. Those are on its last row only after the prefix C-b (\002), while
-its menu is open; Escape closes them. It shows each pane as a tab unless the workspace's
-`layout` file says otherwise; edit that with `fux layout WORKSPACE EDIT`: the workspace first,
-always, by its name or its directory (`fux layout` with nothing after it prints the layout of
-main, wherever it is typed). Two panes above and one below, across:
-    fux layout agent-demo split col w2 beside ls    # w2 below ls: do this one first
-    fux layout agent-demo split row w1 beside ls    # w1 to the right of ls, above w2
-    fux layout agent-demo pane ls                   # ls gets the keys
-    fux layout agent-demo                           # print it: * marks the tab shown
-Edits: split row|col PANE [beside PANE] · pane PANE · focus left|right|up|down|next|prev ·
-tab next|prev|- (and break, swap, size, rotate, arrange).
+`fux view WORKSPACE` shows a workspace in a terminal (C-b d leaves it). Panes run the same
+without it. Its tabs are the workspace's panes in the order they were born; it shows one, on
+the whole terminal, asks that one to be the terminal's size (a hidden one keeps its own) and
+types into it. No bar, no tab names, no splits. Which tab is shown is the viewer's own: two
+viewers choose apart. A key with a file of its name in the keys directory runs it, and every
+other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows the menu of
+keys/C-b.d/ in a pane of its own and reads the next key (Escape closes it).
+A key script tells the viewer what to do by printing lines, and anyone can write them to the
+viewer's FIFO: pane NAME, next, prev, workspace NAME, show DIRECTORY (that pane, wherever it
+is, until it ends), quit; any other line is said in its corner.
 To see what a person would, run the viewer in a pane of ANOTHER workspace and read it:
-    V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo); seen '│' "$V/shown/screen"
+    V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo)
+    until C=$(ls -d "$D"/.view.*/ctl 2>/dev/null); do sleep 0.1; done   # the viewer's FIFO
+    echo 'pane broad' > "$C"; seen '^/$' "$V/shown/screen"            # broad printed where it runs: /
     printf 'notify %s\n' 'look here' > "$W/ctl"; seen ' broad: look here$' "$V/notice"
-    printf '\002' > "$V/in"; seen ' agent-demo .* broad' "$V/shown/screen"       # the bar: workspace, tabs
-    printf '\033' > "$V/in"; unseen ' agent-demo ' "$V/shown/screen"            # (a key right after Escape would join it)
-    cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"       # C-b d: the viewer leaves
-A viewer sets the size of the panes it shows to their tiles. A notice (`notify`, a bell)
-of a pane in the workspace shown, made after it first looked, goes to the viewer's terminal as `PANE: WORDS`,
-and its tab is marked; a viewer in a pane has that in its own pane's `notice`, as above
-(`N broad: look here`; a bell is passed on as a bell, so there it is the number alone).
+    printf '\002' > "$V/in"; seen 'next tab' "$V/shown/screen"       # the menu
+    printf '\033' > "$V/in"; unseen 'next tab' "$V/shown/screen"     # a key with no entry closes it
+    cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"   # C-b d: the viewer leaves
+A notice (`notify`, a bell) of a tab of the workspace shown, made after it first looked, goes
+to the viewer's terminal as `PANE: WORDS`; a viewer in a pane has that in its own pane's
+`notice`, as above (`N broad: look here`; a bell is passed on as a bell, so there it is the
+number alone).
 From inside a pane, to the pane's own ctl: its directory is what whoever started the program
 told it, or what .here prints: printf 'notify %s\n' done > "$(sh ~/.config/fux/keys/.here)/ctl".
 A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
 else ~/.config/fux/keys (or the directory named: fux view WORKSPACE KEYS), and while it runs a folder
-`.view.PID` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
+`.view.XXXXXX` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
 
 IF YOU HAVE PERL (optional: nothing else on this page needs it)
 The sh forms above can lose a write to a dead pane without a word, wait under a program that
@@ -314,8 +313,8 @@ alive by the lock the holder holds on the pane's directory, which no pid can fak
 In python: os.open(path, os.O_WRONLY | os.O_NONBLOCK) then os.write, and fcntl.flock.
 
 MANNERS AND CLEANING UP
-Work in workspaces of your own (agent-TASK). Never type into, resize, kill, rearrange or
-remove a pane you did not start, nor edit another workspace's layout. Before you remove,
+Work in workspaces of your own (agent-TASK). Never type into, resize, kill or
+remove a pane you did not start. Before you remove,
 look at what it is (`status` names the command). When done, remove what you started and
 nothing else; removing a workspace ends every pane in it:
     cat "$D"/agent-demo/*/status | grep '^command'

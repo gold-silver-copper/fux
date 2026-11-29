@@ -1,19 +1,16 @@
 //! Keys: the bytes a terminal sends, cut into keys with names, and the
 //! default key scripts. A key's name is the name of the file that is run for
-//! it: `C-b` (a directory: a menu), `v`, `up`, `S-h`, `M-left`, `f5`. In a
-//! menu's directory, `.about` names it and `.repeat` keeps it open; a line
-//! `# group: NAME` after a script's caption puts it under that heading.
+//! it: `C-b`, `v`, `up`, `S-h`, `M-left`, `f5`. The default `C-b` runs the
+//! menu script (`lib/menu`) on the folder `C-b.d/`.
 
 /// The scripts written to the keys directory when it does not exist yet.
 macro_rules! scripts {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../keys/", $name)))),*] };
 }
 pub const DEFAULT: &[(&str, &str)] = scripts!(
-    ".new-shell" ".shell" ".empty" ".pick" ".text" ".edit" ".here" "C-b/S-c" "C-b/p" "C-b/C-b" "C-b/a/.about" "C-b/a/k" "C-b/a/n" "C-b/b" "C-b/c" "C-b/d" "C-b/g/.about" "C-b/g/c" "C-b/g/g"
-    "C-b/g/m" "C-b/g/r" "C-b/g/t" "C-b/h" "C-b/j" "C-b/k" "C-b/l" "C-b/m/.about" "C-b/m/.repeat" "C-b/m/h"
-    "C-b/m/l" "C-b/n" "C-b/o" "C-b/r/.about" "C-b/r/.repeat" "C-b/r/h" "C-b/r/j" "C-b/r/k" "C-b/r/l"
-    "C-b/s" "C-b/t/.about" "C-b/t/n" "C-b/v" "C-b/w/.about" "C-b/w/g" "C-b/w/h" "C-b/w/l" "C-b/w/n"
-    "C-b/x/.about" "C-b/x/y"
+    ".new-shell" ".shell" ".empty" ".pick" ".text" ".edit" ".here" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b" "C-b.d/d"
+    "C-b.d/k" "C-b.d/n" "C-b.d/p" "C-b.d/S-c" "C-b.d/S-p" "C-b.d/w/.about" "C-b.d/w/g" "C-b.d/w/h" "C-b.d/w/l"
+    "C-b.d/w/n" "C-b.d/x/.about" "C-b.d/x/y"
 );
 
 /// The key at the start of `bytes`: how many bytes it is, its name, and what more it says. The

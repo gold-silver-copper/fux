@@ -1,8 +1,7 @@
-//! Properties of the layout and of the key names beside the emulator they agree with.
+//! Properties of the key names beside the emulator they agree with.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::layout::{Layout, Rect, parse};
 use crate::term::{Term, files};
 
 /// The key at the start of the bytes, as the one parser tells it: how long it is and its name.
@@ -112,112 +111,6 @@ fn a_program_says_how_it_wants_keys_told() {
 }
 
 #[test]
-fn a_layout_reads_back_as_written_and_its_tiles_fill_the_area_without_overlap() {
-    for text in ["* row(a col(b c):2) focus=c\n- d focus=d\n  e focus=e\n", "* col(row(a b) row(c d e):3 f) focus=a\n"]
-    {
-        let layout = parse(text).expect("a layout");
-        assert_eq!(layout.print(), text);
-        let area = Rect { x: 0, y: 0, w: 83, h: 31 };
-        let tiles = layout.tabs.first().expect("a tab").tiles(area);
-        let covered: usize = tiles.iter().map(|(_, r)| r.w * r.h).sum();
-        let lines: usize = area.w * area.h - covered;
-        assert!(lines < (area.w + area.h) * tiles.len(), "only the lines between parts are uncovered");
-        for (i, (_, a)) in tiles.iter().enumerate() {
-            assert!(a.x + a.w <= area.w && a.y + a.h <= area.h);
-            for (_, b) in tiles.iter().skip(i + 1) {
-                assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, "tiles overlap");
-            }
-        }
-    }
-    assert!(parse("row(a").is_err() && parse("a b").is_err() && parse("x/y").is_err());
-}
-
-#[test]
-fn a_layout_follows_the_panes_that_exist_and_edits_act_on_the_focused_pane() {
-    let mut layout = parse("* row(a gone b) focus=gone\n").expect("a layout");
-    layout.settle(vec!["a".into(), "b".into(), "new".into()]);
-    assert_eq!(layout.print(), "* row(a b) focus=a\n  new focus=new\n");
-    let edits: &[&[&str]] = &[&["split", "col", "new"], &["focus", "up"], &["focus", "right"], &["size", "row", "+10"]];
-    edits.iter().for_each(|edit| layout.edit(edit).expect("an edit"));
-    assert_eq!(layout.print(), "* row(col(a new):50 b:60) focus=b\n");
-    // A pane split off one that was given a share is as large as that one, not a sliver beside it.
-    let mut sized = parse("* row(a:43 b:51) focus=a\n  c focus=c\n").expect("a layout");
-    sized.edit(&["split", "row", "c", "beside", "a"]).expect("a split");
-    assert_eq!(sized.print(), "* row(a:43 c:43 b:51) focus=c\n");
-    layout.edit(&["break"]).expect("break");
-    layout.edit(&["tab", "prev"]).expect("tab");
-    assert_eq!(layout.print(), "* col(a new) focus=a\n- b focus=b\n");
-    assert!(
-        layout.edit(&["fly"]).is_err()
-            && Layout::default().edit(&["rotate"]).is_err()
-            && layout.edit(&["zoom"]).is_err()
-    );
-    // A pane that is not there is not placed, a huge step is a big one, and nesting has an end.
-    assert!(layout.edit(&["split", "row", "nobody"]).is_err());
-    layout.edit(&["size", "col", "9223372036854775807"]).expect("size");
-    assert_eq!(layout.print(), "* col(a:10000 new:50) focus=a\n- b focus=b\n");
-    // What an edit writes, the next reading takes: 40 splits deep is refused, as is a share out of range.
-    assert!(parse("row(a:20000 b)").is_err());
-    // A row with more parts than columns shows those it has room for, each with a cell, lines between.
-    let crowded = parse("* row(a b c d e) focus=a\n").expect("a layout");
-    let tiles = crowded.tabs.first().expect("a tab").tiles(Rect { x: 0, y: 0, w: 5, h: 2 });
-    assert_eq!(tiles.iter().map(|(_, r)| (r.x, r.w)).collect::<Vec<_>>(), [(0, 1), (2, 1), (4, 1)]);
-    // A pane named like a direction is reached with `pane`.
-    let mut named = parse("* row(a left) focus=left\n").expect("a layout");
-    named.edit(&["pane", "a"]).expect("pane");
-    named.edit(&["pane", "left"]).expect("pane");
-    assert_eq!(named.print(), "* row(a left) focus=left\n");
-    assert!(parse(&format!("{}a{}", "row(".repeat(40), ")".repeat(40))).is_err());
-}
-
-#[test]
-fn when_the_tab_shown_goes_the_tab_shown_before_it_is_shown() {
-    // An edit that ends on another tab marks the one it left; an edit that stays leaves the mark.
-    let mut layout = parse("* row(a b) focus=a\n  c focus=c\n  d focus=d\n").expect("a layout");
-    layout.edit(&["pane", "d"]).expect("pane");
-    layout.edit(&["focus", "next"]).expect("focus");
-    assert_eq!(layout.print(), "- row(a b) focus=a\n  c focus=c\n* d focus=d\n");
-    // The shown tab's pane goes: back to the marked tab, not to the neighbour.
-    let mut closed = layout.clone();
-    closed.settle(vec!["a".into(), "b".into(), "c".into()]);
-    assert_eq!(closed.print(), "* row(a b) focus=a\n  c focus=c\n");
-    // The marked tab goes too: the position, as before there was a mark.
-    layout.settle(vec!["c".into()]);
-    assert_eq!(layout.print(), "* c focus=c\n");
-    // A pane of the shown tab that an earlier line has too stays with the earlier line; the mark stays on its own.
-    let mut twice = parse("  a focus=a\n- b focus=b\n* row(a c) focus=c\n").expect("a layout");
-    twice.settle(vec!["a".into(), "b".into(), "c".into()]);
-    assert_eq!(twice.print(), "  a focus=a\n- b focus=b\n* c focus=c\n");
-    // A pane that leaves for a tab of its own leaves its old tab marked, and `tab -` goes back.
-    let mut broken = parse("* row(a b) focus=b\n").expect("a layout");
-    broken.edit(&["break"]).expect("break");
-    assert_eq!(broken.print(), "- a focus=a\n* b focus=b\n");
-    broken.edit(&["tab", "-"]).expect("tab");
-    assert_eq!(broken.print(), "* a focus=a\n- b focus=b\n");
-}
-
-#[test]
-fn when_the_tab_shown_goes_with_no_tab_shown_before_it_the_tab_now_in_its_place_is_shown() {
-    let after = |text: &str, existing: &[&str]| {
-        let mut layout = parse(text).expect("a layout");
-        layout.settle(existing.iter().map(|name| name.to_string()).collect());
-        layout.print()
-    };
-    let four = "  1 focus=1\n* 2 focus=2\n  3 focus=3\n  4 focus=4\n";
-    // Only the shown tab goes: the tab after it is in its place.
-    assert_eq!(after(four, &["1", "3", "4"]), "  1 focus=1\n* 3 focus=3\n  4 focus=4\n");
-    // An earlier tab goes with it: its place is counted among the tabs that stay, not among those that were.
-    assert_eq!(after(four, &["3", "4"]), "* 3 focus=3\n  4 focus=4\n");
-    // With a tab shown before it, that one is shown, wherever it is now.
-    let marked = "  1 focus=1\n* 2 focus=2\n  3 focus=3\n- 4 focus=4\n";
-    assert_eq!(after(marked, &["3", "4"]), "  3 focus=3\n* 4 focus=4\n");
-    // The last tab is shown and goes: the tab that is last now; a pane with no tab yet gets the place.
-    let last = "  1 focus=1\n  2 focus=2\n* 3 focus=3\n";
-    assert_eq!(after(last, &["1", "2"]), "  1 focus=1\n* 2 focus=2\n");
-    assert_eq!(after(last, &["2", "9"]), "  2 focus=2\n* 9 focus=9\n");
-}
-
-#[test]
 fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
     // A key in the old form and in the kitty protocol's has one name, whatever locks are on. A key let
     // go, and Ctrl or Shift by itself, are no key going down.
@@ -307,71 +200,6 @@ fn a_run_of_esc_bytes_is_the_escape_key_again_and_again_and_no_key_of_a_long_nam
     // Alt with a key that is a sequence is still that.
     assert_eq!(next(b"\x1b\x1b[A", false), Some((4, "M-up".into())));
     assert_eq!(next(b"\x1b\x1b\x1b[A", false), Some((1, "esc".into())));
-}
-
-#[test]
-fn a_share_changes_the_same_way_however_deep_and_a_split_can_name_its_neighbour() {
-    let (mut flat, mut deep) =
-        (parse("* row(a b c:4) focus=a\n").expect("flat"), parse("* col(d row(a b c:4)) focus=a\n").expect("deep"));
-    flat.edit(&["size", "row", "+5"]).expect("size");
-    deep.edit(&["size", "row", "+5"]).expect("size");
-    assert_eq!(
-        (flat.print(), deep.print()),
-        ("* row(a:21 b:16 c:66) focus=a\n".into(), "* col(d row(a:21 b:16 c:66)) focus=a\n".into())
-    );
-    // A share asked to shrink never grows, and one asked to grow never shrinks: a pane at a hundredth
-    // stays there when it is made narrower, and is not brought up to the least a step leaves.
-    let mut thin = parse("* row(a:1 b:99) focus=a\n").expect("thin");
-    thin.edit(&["size", "row", "-5"]).expect("size");
-    assert_eq!(thin.print(), "* row(a b:99) focus=a\n");
-    thin.edit(&["size", "row", "+5"]).expect("size");
-    thin.edit(&["size", "row", "-3"]).expect("size");
-    assert_eq!(thin.print(), "* row(a:5 b:94) focus=a\n");
-    // Nor does its tile: a share under a hundredth of its row is left as it is (made 1 of 100, it
-    // had five columns of 500 where it had one).
-    let mut sliver = parse("* row(a:1 b:9999) focus=a\n").expect("sliver");
-    let area = Rect { x: 0, y: 0, w: 500, h: 3 };
-    let before = sliver.tabs.first().expect("a tab").tiles(area).first().expect("a tile").1.w;
-    sliver.edit(&["size", "row", "-5"]).expect("size");
-    assert_eq!((before, sliver.tabs.first().expect("a tab").tiles(area).first().expect("a tile").1.w), (1, 1));
-    // The focus is on d by now; the new pane still goes beside the pane it was asked for.
-    let mut layout = parse("* row(a b) focus=b\n  d focus=d\n  n focus=n\n").expect("a layout");
-    layout.edit(&["split", "col", "n", "beside", "a"]).expect("split");
-    assert_eq!(layout.print(), "* row(col(a n) b) focus=n\n  d focus=d\n");
-    assert!(layout.edit(&["split", "col", "n", "beside", "nobody"]).is_err());
-    // With no anchor named the focused pane is the anchor: a pane is put beside itself neither way.
-    let mut own = parse("* row(a b) focus=a\n").expect("a layout");
-    assert!(own.edit(&["split", "row", "a"]).is_err() && own.edit(&["split", "row", "a", "beside", "a"]).is_err());
-    assert_eq!(own.print(), "* row(a b) focus=a\n");
-    // In a view with room for one of three, the one drawn is the one that has the keys.
-    let crowded = parse("* row(a b c) focus=c\n").expect("a layout");
-    let tiles = crowded.tabs.first().expect("a tab").tiles(Rect { x: 0, y: 0, w: 1, h: 3 });
-    assert_eq!(tiles.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["c"]);
-}
-
-#[test]
-fn arrange_puts_a_tabs_panes_in_a_row_a_column_a_grid_or_one_beside_the_rest() {
-    let arranged = |text: &str, way: &str| {
-        let mut layout = parse(text).expect("a layout");
-        layout.edit(&["arrange", way]).expect("arrange");
-        layout.print()
-    };
-    let five = "* row(a col(b:3 c) d e) focus=c\n";
-    assert_eq!(arranged(five, "row"), "* row(a b c d e) focus=c\n");
-    assert_eq!(arranged(five, "col"), "* col(a b c d e) focus=c\n");
-    assert_eq!(arranged(five, "grid"), "* col(row(a b c) row(d e)) focus=c\n");
-    assert_eq!(arranged(five, "main"), "* row(a:2 col(b c d e)) focus=c\n");
-    // A grid is as many across as it takes to be no taller than wide; a row of one is that pane.
-    assert_eq!(arranged("* row(a b c d) focus=a\n", "grid"), "* col(row(a b) row(c d)) focus=a\n");
-    assert_eq!(
-        arranged("* col(a b c d e f g h i j) focus=a\n", "grid"),
-        "* col(row(a b c d) row(e f g h) row(i j)) focus=a\n"
-    );
-    assert_eq!(arranged("* col(a b c) focus=a\n", "grid"), "* col(row(a b) c) focus=a\n");
-    assert_eq!(arranged("* col(a b) focus=b\n", "main"), "* row(a:2 b) focus=b\n");
-    for way in ["row", "col", "grid", "main"] {
-        assert_eq!(arranged("* a focus=a\n", way), "* a focus=a\n");
-    }
 }
 
 #[test]

@@ -1,0 +1,3 @@
+#!/bin/sh
+# the menu of the keys in C-b.d/: a pane of its own that reads the next key
+exec "$(fux lib)/menu" "$(readlink keys)/C-b.d"

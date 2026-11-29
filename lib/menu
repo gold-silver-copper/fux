@@ -1,0 +1,103 @@
+#!/bin/sh
+# menu FOLDER: the default menu. Run by a key's script, in its folder (the viewer's N/), with the
+# viewer's `ctl` as its output. It starts a pane of its own in a dot-named workspace of the
+# session, `.ui.XXXXXX`, which draws FOLDER's entries and reads one key; tells the viewer to `show`
+# that pane; and when the pane has ended, runs the chosen entry here: a file is a key's script,
+# run in this same folder, so its lines reach the viewer; a folder is a submenu, shown the same
+# way. A key with no entry ends the menu. With a file `.repeat` in FOLDER, the menu comes back
+# after each script it ran. An entry is named by its key: `c`, `S-c`, `C-b`, `space`, `dot`.
+# An entry's caption is its line 2 after `# `, its heading line 3 `# group: NAME`; a folder's are
+# the lines of its `.about`, and its caption ends in `…`.
+LC_ALL=C; export LC_ALL
+if [ "$1" = --draw ]; then
+  # In the menu's pane: FOLDER, its title, and the file (the maker's) the key's name goes into.
+  f=$2 title=$3 out=$4
+  saved=$(stty -g)
+  stty raw -echo min 1 time 0
+  e=$(printf '\033')
+  printf '%s[?25l%s[H%s[2J %s …\r\n' "$e" "$e" "$e" "$title"
+  for p in "$f"/*; do
+    [ -e "$p" ] || continue
+    if [ -d "$p" ]; then
+      { read -r about; read -r group; } < "$p/.about" 2>/dev/null; more=…
+    else
+      { read -r _; read -r about; read -r group; } < "$p" 2>/dev/null; about=${about#\# } more=
+    fi
+    case $group in "# group: "*) group=${group#\# group: } ;; *) group= ;; esac
+    printf '%s\t%s\t%s%s\n' "$group" "${p##*/}" "$about" "$more"
+  done | sort -t "$(printf '\t')" -k1,1 -k2,2 | awk -F '\t' '
+    { name[NR] = $2; about[NR] = $3; group[NR] = $1; if (length($2) > width) width = length($2) }
+    END { for (i = 1; i <= NR; i++) {
+      if (group[i] != "" && group[i] != group[i - 1]) printf "\033[1m %s\033[m\r\n", group[i]
+      printf " %*s  %s\r\n", width, name[i], about[i] } }'
+  byte() { dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n'; }
+  # One key, as a terminal sends it: a byte, or the kitty protocol's `CSI code;mods[:kind] u`
+  # (a key told before the viewer had changed its terminal's mode). A release or a repeat, or a
+  # modifier by itself, is passed over; any other sequence is no entry's key.
+  while :; do
+    b=$(byte) name=
+    if [ "$b" = 27 ]; then
+      stty min 0 time 1
+      seq= b=$(byte)
+      if [ "$b" = 91 ]; then
+        while b=$(byte) && [ -n "$b" ] && [ "$b" -lt 64 ]; do seq=$seq$(printf "\\$(printf %03o "$b")"); done
+        [ "$b" = 117 ] || break
+        code=${seq%%;*} mods=1 kind=1
+        case $seq in *';'*) mods=${seq#*;} ;; esac
+        case $mods in *:*) kind=${mods#*:} mods=${mods%%:*} ;; esac
+        code=${code%%:*}
+        stty min 1 time 0
+        case $kind in 1) ;; *) continue ;; esac
+        [ "$code" -lt 57344 ] 2>/dev/null || continue
+        m=$((${mods:-1} - 1)) b=$code
+      else
+        break
+      fi
+    else
+      m=0
+    fi
+    case $b in
+      9) name=tab ;; 13) name=enter ;; 27) name=esc ;; 32) name=space ;; 46) name=dot ;; 47) name=slash ;;
+      127) name=backspace ;; 0) name=C-space ;;
+      [1-9] | 1[0-9] | 2[0-6]) name=C-$(printf "\\$(printf %03o $((b + 96)))") ;;
+      6[5-9] | [78][0-9] | 90) name=S-$(printf "\\$(printf %03o $((b + 32)))") ;;
+      3[3-9] | [4-9][0-9] | 1[01][0-9] | 12[0-6]) name=$(printf "\\$(printf %03o "$b")") ;;
+    esac
+    case $m in 0) ;; *)
+      [ $((m & 1)) = 0 ] || case $name in S-*) ;; *) name=S-$name ;; esac
+      [ $((m & 2)) = 0 ] || name=M-$name
+      [ $((m & 4)) = 0 ] || name=C-$name ;;
+    esac
+    break
+  done
+  # (What was typed after it, already here, is the maker's to pass on, after the name's line.)
+  stty min 0 time 0
+  { printf '%s\n' "$name"; dd bs=4096 count=1 2>/dev/null; } > "$out"
+  stty "$saved"
+  exit 0
+fi
+f=${1%/} keys=$(readlink keys 2>/dev/null)
+# (The title is the keys that led here: `C-b.d/x` is `C-b x`.)
+title() { printf '%s\n' "${f#"$keys"/}" | sed 's|\.d/| |; s|\.d$||; s|/| |g'; }
+s=$(readlink session) || { echo "menu: run it from a key's script" >&2; exit 1; }
+ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
+pick= rest=
+trap 'rm -rf "$ui" $pick $rest' EXIT
+trap 'exit 1' HUP INT TERM
+while :; do
+  # (Each pane is given a file of its own for its answer. What was typed after the key that opened
+  # a submenu is typed into the submenu's pane.)
+  pick=$(mktemp "$s/.pick.XXXXXX") || exit 1
+  p=$(fux start "$ui/" -- sh "$0" --draw "$f" "$(title)" "$pick") || exit 1
+  [ -z "$rest" ] || { tail -n +2 "$rest" > "$p/in"; rm -f "$rest"; rest=; }
+  echo "show $p"
+  fux wait "$p" > /dev/null
+  rm -rf "$p"
+  k=$(head -n 1 "$pick") rest=$pick pick=
+  [ -n "$k" ] || exit 0
+  if [ -d "$f/$k" ]; then f=$f/$k; continue; fi
+  rm -f "$rest"; rest=
+  [ -f "$f/$k" ] || exit 0
+  "$f/$k"
+  [ -e "$f/.repeat" ] || exit 0
+done

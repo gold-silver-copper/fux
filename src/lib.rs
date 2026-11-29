@@ -14,12 +14,9 @@ pub const FORMAT: u32 = 2;
 
 mod holder;
 mod keys;
-mod layout;
 #[cfg(test)]
 mod tests;
 mod view;
-
-pub use view::{LEAVING, view, view_pane};
 
 // The emulator and the system calls are crates of their own, under the names this one calls them by.
 use fux_vt::{self as term, width};
@@ -38,8 +35,7 @@ fux dir                         print the default session's directory
 fux start [PANE] [-- PROGRAM…]  start a pane; PANE is NAME (in main), WORKSPACE/NAME or WORKSPACE/, and not one that is there
 fux start --out [PANE] [-- …]   the same with no terminal: the program's output and errors go to the pane's file `out`
 fux wait PANE-DIRECTORY         wait until the pane's holder is gone; print its program's pid and the state it left
-fux view [WORKSPACE [KEYS]]     show a workspace's panes in tiles and tabs (default: main), with the key scripts of KEYS
-fux layout [WORKSPACE [EDIT…]]  print the layout of a workspace (default: main), or edit it
+fux view [WORKSPACE [KEYS]]     show a workspace's panes as tabs (default: main), with the key scripts of KEYS
 fux --help                      this summary and the complete guide (for people, scripts and agents)
 WORKSPACE (and what PANE has before its last /) is a name in the default session, or a directory's path if it begins with / or .";
 /// The single help page for people, scripts and agents; every command on it is run by `tools/help-agents.sh`.
@@ -322,13 +318,6 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
                 return Err(format!("{}: {wrong}", workspace.display()).into());
             };
             view::view(session.into(), name.into(), keys)
-        }
-        Some("layout") => {
-            let words = rest.iter().map(|w| w.to_str()).collect::<Option<Vec<_>>>().ok_or("layout edit is not text")?;
-            // (The workspace comes before an edit, always: a workspace may be called `pane` or `tab`.)
-            let (named, edit) = words.split_first().map_or(("main", &[][..]), |(named, edit)| (*named, edit));
-            let layout = layout::command(&workspace(named, &format!("{named}: not a workspace's name"))?, edit)?;
-            if edit.is_empty() { say(layout.print().trim_end().as_bytes()) } else { Ok(()) }
         }
         Some("hold") => return holder::hold(rest),
         Some("help" | "--help" | "-h") if rest.is_empty() => say(format!("{USAGE}\n\n{}", HELP.trim_end()).as_bytes()),

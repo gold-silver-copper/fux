@@ -1,4 +1,0 @@
-#!/bin/sh
-# shorter
-# group: Resize
-fux layout ./workspace size col -5

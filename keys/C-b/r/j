@@ -1,4 +1,0 @@
-#!/bin/sh
-# taller
-# group: Resize
-fux layout ./workspace size col +5

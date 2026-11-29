@@ -1,4 +1,0 @@
-#!/bin/sh
-# split side by side
-# group: Panes
-exec "$(readlink keys)/.new-shell" row

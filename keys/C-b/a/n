@@ -1,4 +1,0 @@
-#!/bin/sh
-# move to a new tab
-# group: Pane actions
-fux layout ./workspace break
