@@ -141,7 +141,7 @@ pub fn staging(name: &Path) -> PathBuf {
 /// is never to follow a link), nor is a FIFO there waited at.
 pub fn write_new(name: &Path, content: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(name);
-    // (The user's alone, whatever the umask: a holder reads `colours` and `keyboard` only so.)
+    // (Nobody else's to read or write, whatever the umask: a holder reads `colours` and `keyboard` only so.)
     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(name)?.write_all(content)
 }
 

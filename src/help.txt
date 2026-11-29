@@ -40,8 +40,7 @@ generation, log). Its environment is passed on as it is, COLUMNS and LINES too. 
 ends, its holder hangs up what is left of its group, as a terminal's end does (what should outlive
 it is started with nohup or setsid, as under a terminal; what such a survivor writes still lands
 in `out` after fux wait). Killed outright, its holder leaves the program running: no terminal
-hangs it up. `out` is not yours to make: a file of your own of that name in a pane with a
-terminal makes the viewer and .restore take it for one without.
+hangs it up. A pane with a terminal has main/, and stays one with an `out` file beside it.
     O=$(fux start --out agent-demo/out -- sh -c 'printf "a\377b"; echo e >&2; exit 3')
     fux wait "$O" | tail -n 1; od -c "$O/out"           # state exited 3; a 377 b e \n, nothing more
 

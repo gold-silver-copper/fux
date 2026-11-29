@@ -4852,9 +4852,12 @@ fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
         std::os::unix::fs::symlink(pane, here.join("pane")).unwrap();
         std::os::unix::fs::symlink(&session.0, here.join("session")).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/C-b/x/y");
+        let program = pid_of(pane).to_string();
         let closed = Command::new("sh").arg(script).current_dir(&here).env("PATH", &path).run();
         assert!(closed.status.success(), "{closed:?}");
-        // (A job with no terminal is ended too: before, it ran on with its folder gone.)
+        // The program is hung up, a job with no terminal too (before, it ran on with its folder
+        // gone), and the folder goes.
+        until("the program was hung up", || !alive(&program));
         until("the pane closed and its folder was reaped", || !pane.exists() && closed_gone());
         fs::remove_dir_all(&here).unwrap();
     }
