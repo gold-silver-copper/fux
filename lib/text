@@ -30,9 +30,9 @@ screen=$(awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joine
 open=; [ "$m" != "$p/main" ] || open=$(tail -c 1 "$p/history" 2>/dev/null)
 case " $wraps " in *" 0 "*) open= ;; esac
 { [ "$m" != "$p/main" ] || cat "$p/history.1" "$p/history" 2>/dev/null; [ -z "$open" ] || echo; } > "$1" || exit 1
-g2=$(generation)
+g2=$(generation) r2=$(run)
 case $g1 in *[!0-9]* | "") even= ;; *[02468]) even=1 ;; *) even= ;; esac
-if [ "$g1" = "$g2" ] && [ -n "$even" ]; then torn=0; break; fi
+if [ "$r1" = "$r2" ] && [ "$g1" = "$g2" ] && [ -n "$even" ]; then torn=0; break; fi
 # (A probe that fails cannot tell, and is never taken for a free lock.)
 "$held" "$p"; [ $? != 1 ] && [ $n -lt 50 ] || { torn=2; break; }
 n=$((n + 1)); sleep 0.01
