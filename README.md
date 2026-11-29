@@ -43,7 +43,7 @@ scripts" says where that is).
 | `fux --help` | prints the command summary and the complete one-page guide (for people, scripts and agents): how to start a pane, type, read, wait, get a command's exit code, tell a live pane from a dead one and clean up, in plain sh, with the hazards said. It is `src/help.txt`, in the binary; its indented lines are run, in order, as one sh session by `tools/help-agents.sh` (CI, both systems; the perl section where perl is) |
 
 Names are ASCII letters, digits, `.`, `_` and `-`, at most 64, not starting
-with a dot, and not `-` alone or `layout`.
+with `.` or `-`.
 
 **A name or a path.** A workspace is named by its name, which means the
 folder of that name in the session `fux dir` prints, or by a directory's

@@ -838,7 +838,9 @@ fn what_is_written_to_in_is_typed_and_what_the_program_shows_is_in_screen() {
     let waited = session.fux().arg("wait").arg(&pane).run();
     assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 3"));
     assert!(!pane.join("in").exists() && !pane.join("ctl").exists(), "the FIFOs go with the holder");
-    assert!(!session.fux().args(["start", "layout"]).run().status.success(), "the layout file's name is taken");
+    // A name is any of its letters, but none that starts with `-`; no word is kept back.
+    assert!(!session.fux().args(["start", "-x", "--", "true"]).run().status.success(), "a name starting with -");
+    assert!(session.fux().args(["start", "layout", "--", "true"]).run().status.success(), "no word is taken");
 }
 
 #[test]

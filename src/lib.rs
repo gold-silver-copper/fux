@@ -153,15 +153,10 @@ fn made(workspace: &Path) -> Result<PathBuf, String> {
     made.and_then(|()| fs::canonicalize(workspace)).map_err(|e| format!("{}: {e}", workspace.display()))
 }
 
-/// The names fux will not make: `-` (which marks a tab in the layout and is "the one before" to
-/// `fux layout`), the session's files of what the terminal is like, and a workspace's layout.
-const TAKEN: [&str; 2] = ["-", "layout"];
-
-/// A name fux will make: letters, digits, `.`, `_` and `-`, not starting with a dot, and none of `TAKEN`.
+/// A name fux will make: letters, digits, `.`, `_` and `-`, at most 64, not starting with `.` or `-`.
 pub fn is_name(name: &str) -> bool {
     !name.is_empty()
-        && !TAKEN.contains(&name)
-        && !name.starts_with('.')
+        && !name.starts_with(['.', '-'])
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
@@ -277,10 +272,8 @@ fn start(args: &[OsString]) -> Result<(), Failed> {
     let pane = name.rsplit('/').next().unwrap_or_default();
     let given = name.strip_suffix(pane).unwrap_or_default();
     let given = if name.starts_with(['/', '.']) { given } else { given.strip_suffix('/').unwrap_or("main") };
-    let wrong = format!(
-        "{name}: a name is letters, digits, '.', '_' and '-', at most 64, not starting with a dot, and none of: {}",
-        TAKEN.join(" ")
-    );
+    let wrong =
+        format!("{name}: a name is letters, digits, '.', '_' and '-', at most 64, not starting with '.' or '-'");
     let workspace = workspace(given, &wrong)?;
     if !(pane.is_empty() || is_name(pane)) {
         return Err(wrong.into());
