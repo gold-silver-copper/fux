@@ -3368,7 +3368,7 @@ fn a_start_waits_for_a_shared_lock_taken_between_its_claim_and_its_lock() {
         start.args(["start", &format!("r{n}"), "--", "cat"]);
         let start = std::thread::spawn(move || start.run());
         let won = heard.recv().unwrap().expect("the folder was never made");
-        release.send(()).unwrap();
+        let _ = release.send(());
         racer.join().unwrap();
         let out = start.join().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
