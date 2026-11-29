@@ -1,0 +1,6 @@
+#!/bin/sh
+# hang up the pane's program
+# group: Panes
+# As closing its terminal does: `kill` on the pane's `ctl`, which its holder reads. (A program
+# that ignores a hangup lives on, with `state hungup`: its number is in `pid`.)
+[ -p pane/ctl ] && echo kill 1<>pane/ctl

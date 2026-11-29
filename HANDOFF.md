@@ -43,13 +43,13 @@ About 7,280 production lines (`./sizes.sh`).
 | Crate | What | Notes |
 |---|---|---|
 | `fuxix` | the system calls std does not give: pty, poll, FIFO, new session, window size, raw mode | every `unsafe` in the project is here |
-| `fux-vt` | the terminal emulator: bytes in, a grid of cells out; widths and grapheme clusters (UAX #29, `tools/unicode.py` makes the tables); sixel scanning and cropping | `#![forbid(unsafe_code)]`; the `Term` has no public fields |
+| `fux-vt` | the terminal emulator: bytes in, a grid of cells out; widths and grapheme clusters (UAX #29, `tools/unicode.py` makes the tables) | `#![forbid(unsafe_code)]`; the `Term` has no public fields |
 | `fux` | `src/holder.rs` (one process per pane, writes the files), `src/view.rs` (the viewer), `src/layout.rs`, `src/keys.rs` (key names, the embedded default scripts), `src/lib.rs` (the command line, which `src/main.rs` calls), `src/help-agents.txt` (`fux help agents`), `keys/` (the default key scripts) | `#![forbid(unsafe_code)]` |
 
 What the library exports, for a program that carries fux (koh; D124): `fux::command(args)`, one command
 line of fux's from its command's word on (`fux::main()` is that with the process's own arguments; the
 carrier's own first word `hold` goes to it too, as `start` runs the program it is in with that word);
-`fux::view(session, workspace, keys)`, the viewer, and `fux::view_pane(pane, keyboard)`, the viewer
+`fux::view(session, workspace, keys)`, the viewer, and `fux::view_pane(pane)`, the viewer
 of one pane for a terminal that is elsewhere: it asks nothing, has no keys, drops nothing that is typed and
 puts nothing back (D128; `fux::LEAVING` is what puts a terminal back, and `fux::key` names a key as the
 viewer would, for the carrier's own); `fux::FORMAT`, the number of the pane folder's format
@@ -82,21 +82,20 @@ generation                      odd while the holder writes a round, even when d
 size, cursor, modes             the terminal: size; the cursor on the screen shown; input modes
 title, cwd, clipboard, notice   what the program said
 shown -> main | alt             the screen being drawn
-main/ screen screen.styled lines links pictures    the main screen, always in a pane with a terminal
-alt/  screen screen.styled lines links pictures    the alternate screen, while a program has it
-history, history.styled (.1)    the text that scrolled off the main screen
+main/ screen screen.styled lines    the main screen, always in a pane with a terminal
+alt/  screen screen.styled lines    the alternate screen, while a program has it
+history, history.1              the text that scrolled off the main screen
 marks                           OSC 133 prompt marks, in the text's numbering
 marks.dropped                   how many marks `marks` no longer has: its line n is mark number that + n
-pic-N.sixel                     a picture's bytes
 out                             with --out alone: the program's output and errors (no terminal files then)
 ```
 
 `alt/` can also remain after a pane ended under a full-screen program. A name is a thing and never a
 role; a fact counts in the numbering of the thing it is of.
 
-Reading: the screens, `lines`, `links`, `pictures`, `cursor`, `size`, `modes`, `state` and the other
+Reading: the screens, `lines`, `cursor`, `size`, `modes`, `state` and the other
 facts the holder publishes are each replaced in one rename, so one of them read alone is always
-whole. `history` (appended, and cut back when a resize takes lines back) and picture bytes are written
+whole. `history` (appended, and cut back when a resize takes lines back) is written
 in place, inside a round. `generation` brackets a round: a script that reads several files keeps the
 read only when the same even number is there before and after, retrying a bounded number of times (the
 recipe, `together`, is on `fux help agents`; a holder that died mid-round leaves it odd). Two such
@@ -107,9 +106,9 @@ round: `log`, `cwd` (a program may write it itself), the FIFOs, and files script
 ## Standards
 
 Controls follow xterm (`TERM=xterm-256color`); text segmentation follows UAX #29; widths follow fux's
-own documented rule (modern terminals'); each protocol follows its own spec (kitty keyboard, OSC 8,
+own documented rule (modern terminals'); each protocol follows its own spec (kitty keyboard,
 OSC 133, mode 2026, ...) except where the README says otherwise: its departures are rows in the README,
-and what is left out (among them OSC 8 link ids, clipboard reads, sixel aspect ratios) is in "Left out".
+and what is left out (among them OSC 8 links, clipboard reads, pictures) is in "Left out".
 `tools/referee` runs a corpus of byte streams through this emulator, the old fux-vt, tmux and xterm and
 compares text and cursor; CI fails on a disagreement that is not listed.
 
@@ -186,44 +185,35 @@ about two minutes.
 ## Decided by the owner (do not reopen without new evidence from use)
 
 - No copy mode: `C-b c` opens the pane's history and screen in an editor (as an executable `.editor` in the keys folder runs it, if there is one, else
-  `$EDITOR`, else `$PAGER`, else `less`). No zoom. No observing viewer.
+  `$EDITOR`, else `$PAGER`, else `less`). No observing viewer.
   Mouse is passed through to programs; no mouse resizing.
 - No command in the binary that a script recipe can do; recipes are plain sh (perl alternatives are
   documented, not required).
-- Plain and styled files both stay; no header lines in files; one file per fact.
+- Plain and styled screen files both stay; no header lines in files; one file per fact.
 - When a pane shrinks, the main screen's text is kept: rows go to history and the cursor may move
   (D54). The alternate screen is cut or padded; it has no history.
 - Lowest common denominator of Linux and macOS; no workarounds for a platform's kernel bugs (D46: a
   failed system call is reported, never retried). The holder keeps the pty's slave open while the
   program runs, which keeps a program's last output on macOS too. No Windows.
 - The pane folder's format: D114 (folder per screen, `shown`, `generation`).
-- No Kitty graphics: sixel is the one picture format (the owner, 2026-11-23, D119). It was built
-  (D117, 2026-11-22) and taken out a day later: the reader of its commands, an inflate and a PNG
-  decoder were over two fifths of the emulator, and the most code in fux reading what a program
-  sends. A command of it is read to its end and ignored. Two smaller forms were turned down with it:
-  output only (a pane's sixel pictures drawn with the Kitty protocol in a terminal without sixel),
-  and a thin layer from Kitty graphics to sixel (it needs all three parsers). The kitty keyboard
-  protocol stays.
+- No pictures: neither Kitty graphics (D119) nor sixel. A sixel string and a Kitty graphics command
+  are read to their end and ignored. The kitty keyboard protocol stays.
 
 ## Open work, roughly in order
 
 1. **Daily use.** The owner is to use this fux daily beside fux 1; what annoys or surprises in use
    decides the next changes better than another audit (the last line-by-line audits found almost
    nothing left to cut).
-2. **Small known items:** `rounds_of_writing_that_fail_do_not_leave_their_pictures_for_good` failed once in a suite at 4 threads while D123 was built (it waited to its deadline for six failed rounds in the pane's `log`), and not again: 0 of 6 alone, 0 of 24 eight at a time, and in no later suite; not explained; `tools/help-agents.sh` failed once in CI on Linux at the page's last command (`rm -r` of the demo workspace: `agent-demo/broad/main: Directory not empty`; PR #483, 1 of 11 runs there, 0 of 160 by hand on that branch and on master): the README's "one failed `rm -r` of a busy pane", after the page typed into that pane five commands before, and not explained further; `C-b c`'s menu caption still says "history in the editor" (it opens history
+2. **Small known items:** `tools/help-agents.sh` failed once in CI on Linux at the page's last command (`rm -r` of the demo workspace: `agent-demo/broad/main: Directory not empty`; PR #483, 1 of 11 runs there, 0 of 160 by hand on that branch and on master): the README's "one failed `rm -r` of a busy pane", after the page typed into that pane five commands before, and not explained further; `C-b c`'s menu caption still says "history in the editor" (it opens history
    and screen); `keys/.edit` passes no line number to an `$EDITOR` it does not know by name, such as a
    wrapper script around a known editor (the file opens where that editor starts; an executable `.editor` in the keys folder is given
    the line); a pane kept by a holder from an older build writes the old file layout and nothing says so; in the pane picker the first Enter
-   can be lost (seen by a blind tester; the record is in the owner's notes); `.restore` can restart a
-   pane whose saved command was a viewer run by another program (`env X=1 fux view`); two role-named items in the code (`term.screen()`, `Holder.facts`); the word `shown` is both the link and a word of `cursor`.
+   can be lost (seen by a blind tester; the record is in the owner's notes); two role-named items in the code (`term.screen()`, `Holder.facts`); the word `shown` is both the link and a word of `cursor`.
    Known since the two reviews of PR #483, and left (a line each):
-   - `keys/.restore`'s lock is its perl wrapper's: killing that one process by its number frees the lock while the run under it goes on (Ctrl-C and a hangup end both).
-   - `keys/.restore` runs itself again with a second word `--alone`, which skips the lock and is in no usage line.
-   - (Closed by D127: the viewer holds no folder open, so a key held before a `.rename` and one pressed after it are no two descriptors; and a folder removed while its tab is not shown, with another made under its name that gets the same inode, is another pane by its `run`. Left of the second: two folders with neither a `run` nor a `generation`, which no holder makes. The README says what the viewer does with them.)
+   - (Closed by D127: the viewer holds no folder open, so a key held before a `mv` and one pressed after it are no two descriptors; and a folder removed while its tab is not shown, with another made under its name that gets the same inode, is another pane by its `run`. Left of the second: two folders with neither a `run` nor a `generation`, which no holder makes. The README says what the viewer does with them.)
    - A pane renamed and its old name taken by another folder, both inside one frame of a viewer, with a key down in it: the key is let go in the renamed pane at once (a release it did not have yet), not held (read from the code, not run).
    - `a_history_that_cannot_be_put_aside_begins_anew_and_the_other_keeps_its_lines` failed for a reviewer alone, 6 of 10 on the base and 9 of 10 on the branch (`55977 lines, 0 put aside`, dash as `sh`); 0 of 20 alone and 0 of 48 sixteen at a time where the branch was built. It asserts that `history` was put aside once when the screen says `done`, which depends on how the output was cut into writes; not looked into further.
    - (Closed by D133 for `a_shell_that_ends_with_127_closes_its_pane_…`, whose shell ended at once and whose `.shell` removed the pane's folder before the holder's first screen, failing `fux start` with `the holder ended without a word`: the holder now logs a failed first round and says the pane is up. Left on this branch until PR A lands: `a_menu_shades_its_group_headings` under 24-way load.)
-   - `a_picture_that_does_not_fit_its_tile_…` failed once in the same 34 runs of the suite at 16 threads on the branch, at its one read of the viewer's screen (it waits for the left pane's picture, not for the right pane's word); not seen again in 144 runs of it 24 at a time, nor on master.
    Known since the review of PR #484, and left (a line each; what it found and had fixed is in D123):
    - `keys/.edit` takes a link called `workspace` in its working directory for the sign that a key's script runs it: run by hand in a directory that has such a link, it looks for `../cwd` from there, finds none, and starts the editor's pane at home.
    - A folder whose own name ends in a line end is not for the default keys (as a session, as the keys' directory, to start a viewer in): sh drops the line ends that end a `$( )`. One with a line end inside its name is served, and tested.

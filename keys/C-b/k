@@ -1,4 +1,0 @@
-#!/bin/sh
-# focus up
-# group: Focus
-fux layout ./workspace focus up

@@ -1,4 +1,0 @@
-#!/bin/sh
-# wider
-# group: Resize
-fux layout ./workspace size row +5

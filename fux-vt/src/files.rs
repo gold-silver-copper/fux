@@ -1,40 +1,44 @@
-//! The pane-file codec: turning a terminal's screens, modes, links, marks and
-//! host colours into the text formats fux writes to a pane folder, and reading
+//! The pane-file codec: turning a terminal's screens, modes and marks
+//! into the text formats fux writes to a pane folder, and reading
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, FOREGROUND, LINKS_LIST_MAX, MARKS, Mark, MarkKind, Own, PAD, Picture, SIZE_MAX, Screen,
-    Style, Term, colour, continues, text_cells, with_next,
+    BACKGROUND, Cell, Color, FOREGROUND, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style, Term, continues,
+    text_cells, with_next,
 };
 use std::fmt::Write as _;
 
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
-/// 0 on the alternate one, which is in no text), then the rows that go on; its links; its pictures.
-pub struct Files<'a> {
+/// 0 on the alternate one, which is in no text), then the rows that go on; and its cursor, `ROW COL
+/// shown|hidden SHAPE`.
+pub struct Files {
     pub screen: String,
     pub styled: String,
     pub lines: String,
-    pub links: String,
-    pub pictures: &'a [Picture],
+    pub cursor: String,
 }
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
-pub fn render(term: &Term, alt: bool) -> Option<Files<'_>> {
-    let (grid, pictures) = match (alt, term.screen.alt) {
-        (false, true) => (&term.other, &term.other_pictures),
+pub fn render(term: &Term, alt: bool) -> Option<Files> {
+    let grid = match (alt, term.screen.alt) {
+        (false, true) => &term.other,
         (true, false) => return None,
-        _ => (&term.screen.grid, &term.screen.pictures),
+        _ => &term.screen.grid,
     };
     let top = if alt { 0 } else { term.tail.lines };
     let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
-    Some(Files { screen, styled: looks(grid, &term.own), lines, links: links_of(term, grid, top), pictures })
+    // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
+    let at = if term.screen.alt && !alt { term.saved[0] } else { term.screen.cursor };
+    let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
+    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape);
+    Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
 }
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's
-/// side of `render`): cells and looks, and none of what `parse_modes` and `set_link` say.
+/// side of `render`): cells and looks, and none of what `parse_modes` says.
 pub fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
@@ -64,13 +68,6 @@ pub fn read_screen(styled: &str, cols: usize) -> Screen {
         term.screen.cols = term.screen.cols.saturating_sub(1);
     }
     term.screen
-}
-
-/// Says of a cell which link it is part of (for a reader that has the links from a file).
-pub fn set_link(screen: &mut Screen, row: usize, col: usize, link: u16) {
-    if let Some(cell) = screen.grid.get_mut(row).and_then(|cells| cells.get_mut(col)) {
-        cell.link = link;
-    }
 }
 
 /// How input is to be sent to the program, as words: what the `modes` file says.
@@ -113,35 +110,6 @@ pub fn marks(term: &Term) -> String {
     out
 }
 
-/// Parses a session `colours` file (`foreground #rrggbb`, `background #rrggbb`, `cursor #rrggbb`,
-/// or `0..255 #rrggbb`; last line for each name wins, and an invalid colour clears it) into `told`.
-pub fn parse_colours(text: &str, told: &mut crate::Told) {
-    told.fg = None;
-    told.bg = None;
-    told.cursor = None;
-    told.palette.clear();
-    for line in text.lines() {
-        let mut words = line.split_whitespace();
-        let Some(name) = words.next() else { continue };
-        let rgb = words.next().filter(|value| value.len() == 7).and_then(colour);
-        match name {
-            "foreground" => told.fg = rgb,
-            "background" => told.bg = rgb,
-            "cursor" => told.cursor = rgb,
-            index => {
-                if let Ok(slot) = index.parse::<u8>()
-                    && slot.to_string() == index
-                {
-                    match rgb {
-                        Some(rgb) => _ = told.palette.insert(slot, rgb),
-                        None => _ = told.palette.remove(&slot),
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A wrapped row keeps its trailing spaces, except for a wide character's padding cell.
 pub(crate) fn row_text(row: &[Cell], goes_on: bool, out: &mut String) {
     let blank = |cell: &Cell| cell.ch == '\0' || (cell.ch == ' ' && cell.more.first() == Some(&'\0'));
@@ -170,7 +138,7 @@ fn text(grid: &[Vec<Cell>]) -> String {
 fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_styled(row, goes_on, true, own, &mut Joiner::default(), &mut out);
+        row_styled(row, goes_on, own, &mut out);
         out.push('\n');
     }
     out
@@ -178,11 +146,10 @@ fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
 
 /// A row with its looks, from the default style to the default style, and no line's end.
 /// `own` are the colours the program set: a cell that has such a palette number or default
-/// is told in that colour. `joiner` is what came before the row in its line, and then what
-/// the row leaves.
-/// `screen`: the cell a wide character left empty at the row's end is told too, if it has a
-/// look (it is no text: U+200B before it says so, and a history has none of it).
-pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, joiner: &mut Joiner, out: &mut String) {
+/// is told in that colour. The cell a wide character left empty at the row's end is told
+/// too, if it has a look (it is no text: U+200B before it says so).
+fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
+    let mut joiner = Joiner::default();
     let plain = Style::default();
     let own = |color: Color, default: Option<u16>| {
         let slot = match color {
@@ -194,12 +161,12 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell { style: Style { fg: own(Color::Default, Some(FOREGROUND)), ..plain }, ..Cell::blank(plain) };
-    // (The marks are no looks, and a link is none here: the file has no links. An underline
+    // (The marks are no looks. An underline
     // with no colour of its own has the text's.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, flags } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(FOREGROUND)), own(bg, Some(BACKGROUND)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, link: 0, ..*cell }
+        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = row.last().filter(|cell| goes_on && cell.style.flags & PAD != 0);
@@ -207,7 +174,7 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
         true => row.len() - usize::from(gap.is_some()),
         false => row.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
-    let gap = gap.filter(|cell| screen && look(cell) != blank);
+    let gap = gap.filter(|cell| look(cell) != blank);
     let mut style = plain;
     for cell in row.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
         if look(cell).style != style {
@@ -221,7 +188,7 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
         // takes no room and is no part of either.
         if joiner.joins(cell.ch) {
             out.push('\u{200b}');
-            *joiner = Joiner::default();
+            joiner = Joiner::default();
             joiner.joins(cell.ch);
         }
         cell.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
@@ -230,31 +197,6 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
     if style != plain {
         out.push_str("\x1b[m");
     }
-}
-
-/// The links on a screen, a line each: `LINE COL LEN ADDRESS`. LINE is the line's number, the
-/// first row's being `top`; COL counts cells from the start of that line's first row on the
-/// screen, a whole row for each row before; LEN is how many cells, in reading order.
-fn links_of(term: &Term, grid: &[Vec<Cell>], top: usize) -> String {
-    // (A list that would be longer than a reader reads ends before the run that makes it so.)
-    let (mut out, mut full) = (String::new(), false);
-    for (line, rows) in (top..).zip(grid.chunk_by(|_, next| continues(next))) {
-        // A run is a line's cells of one link, one after the other: no link after the line's
-        // last cell ends the run that reaches it.
-        let (mut start, mut open) = (0, 0);
-        for (at, link) in rows.iter().flatten().map(|cell| cell.link).chain([0]).enumerate() {
-            if link != open && open != 0 {
-                let address = term.link(open);
-                let record = format!("{line} {start} {} {}\n", at - start, address.unwrap_or_default());
-                full |= out.len() + record.len() > LINKS_LIST_MAX;
-                if address.is_some() && !full {
-                    out.push_str(&record);
-                }
-            }
-            (start, open) = if link == open { (start, open) } else { (at, link) };
-        }
-    }
-    out
 }
 
 /// The rows of a screen that go on from the row above (the text wrapped into them), as numbers

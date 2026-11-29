@@ -4,22 +4,20 @@ top to bottom: they are run as written by tools/help-agents.sh. Names here (agen
 examples: choose your own.
 
 WHAT THERE IS
-A pane is a directory. One small process (its holder) runs a program, as a rule on a terminal
-of its own, and keeps the directory's files up to date. A workspace is a directory of panes. The
+A pane is a directory. One small process (its holder) runs a program on a terminal of its
+own, and keeps the directory's files up to date. A workspace is a directory of panes. The
 session directory holds the workspaces: $XDG_RUNTIME_DIR/fux, else ~/.cache/fux (the default
 session: `fux dir` prints it). fux reads no variable of its own and gives a pane's program none.
 A name always means one in the default session, wherever you type it; anything else is named
 by its directory's path. A program that must know which pane it runs in is told by whoever
-starts it (the path `fux start` prints), or asks the files: .here, under RESIZE, RENAME.
+starts it (the path `fux start` prints), or asks the files: here, under RESIZE, RENAME.
 
 START A PANE
     D=$(fux dir)                              # the session directory (made when the first pane starts)
     P=$(fux start agent-demo/job -- sh)       # workspace agent-demo, pane job: prints $D/agent-demo/job
     ls "$D" "$D/agent-demo"                   # workspaces; the panes of one
 NAME is WORKSPACE/PANE (or PANE alone: the workspace main, ALSO WHEN YOU TYPE IT IN A PANE OF
-ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not -, layout,
-colours or keyboard; a PANE given as --out alone is the option: write main/--out for a pane of
-that name. (A workspace may be a directory's path instead, one that begins with / or
+ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no . or - first. (A workspace may be a directory's path instead, one that begins with / or
 . : `fux start /some/where/job` puts the pane in /some/where, a session or not, and
 `fux start ./job` MAKES THE PANE'S FOLDER IN THE DIRECTORY YOU ARE IN. What is printed is the
 folder's own path, links followed.) No program after -- means $SHELL, else /bin/sh. The program gets the
@@ -32,17 +30,6 @@ program: 127 if it said there is no such file (the program, the interpreter its 
 directory that is gone), 126 for any other error (not executable, a directory, no permission to
 enter the working directory); the folder stays and its log says why. 1 for any other failure of
 start (a name taken, a bad name, the directory could not be printed).
-With --out the program has no terminal: its input is /dev/null, it leads a session of its own,
-and what it writes to its output and its errors goes as it is written, byte for byte, to one file
-of the pane, `out`. Such a pane has `out` and none of a terminal's files (in, main/, shown, size,
-cursor, modes, history, marks...): only `ctl` and the facts of its run (state, status, run, command,
-generation, log). Its environment is passed on as it is, COLUMNS and LINES too. When its program
-ends, its holder hangs up what is left of its group, as a terminal's end does (what should outlive
-it is started with nohup or setsid, as under a terminal; what such a survivor writes still lands
-in `out` after fux wait). Killed outright, its holder leaves the program running: no terminal
-hangs it up. A pane with a terminal has main/, and stays one with an `out` file beside it.
-    O=$(fux start --out agent-demo/out -- sh -c 'printf "a\377b"; echo e >&2; exit 3')
-    fux wait "$O" | tail -n 1; od -c "$O/out"           # state exited 3; a 377 b e \n, nothing more
 
 WAIT FOR WHAT YOU EXPECT
 `shown/screen` is what the pane shows now, as plain text (`shown` is a link to the folder of
@@ -65,7 +52,7 @@ typed yourself, matches too. So anchor (^...$), or print a tag the typed line do
 contain (below). `changed` says only that something on the screen changed: an old match may
 still be there. Settled alone can be the old frame twice. A row's blanks at its end are not
 in `screen` (but for a row that wraps into the next): a prompt "$ " is the line "$", and
-where the cursor stands is in `cursor`. Waiting for a first prompt, for 50 tries at most:
+where the cursor stands is in `shown/cursor`. Waiting for a first prompt, for 50 tries at most:
     seen '[$#>]$' "$P/shown/screen" 50
 Tries are not seconds: each also takes what it takes (more on a busy machine). For a limit
 in time, compare `date +%s` in the loop, or on Linux run the wait under timeout(1).
@@ -90,7 +77,7 @@ waits. So: delivery is known only by what the program shows; send long text as l
 
 A WRITE THAT WAITS FOR NO READER, AND WHETHER A PANE IS ALIVE
 A plain write (`> "$P/in"`) waits for ever if the pane's holder was killed outright
-(kill -9, a crash): the FIFOs stay with no reader, and `state` stays as it was (running). Opened
+(kill -9, a crash): the FIFOs stay with no reader, and `state` stays as it was (absent, as a rule). Opened
 for reading and writing at once (`1<>`), a FIFO never makes the opener wait:
     [ -p "$P/in" ] && printf 'echo sent\r' 1<>"$P/in"; seen '^sent$' "$P/shown/screen"
 What that gives and does not: a short write (one the FIFO has room for) cannot hang on a dead
@@ -98,10 +85,10 @@ pane, but there the bytes are lost without a word. (The `-p` test is because on 
 normally `in` is gone, and `1<>` would make a plain file of that name.) Under a program that has
 stopped reading keys it can still wait, as said above. So when the answer matters, ask first whether
 the pane is alive. Alive is not what `state` says: it is the holder's process, there and not a zombie:
-    alive() { s=$(ps -o state= -p "$(sed -n 's/^holder //p' "$1/status")" 2>/dev/null) && case $s in ''|Z*) false ;; esac; }
+    alive() { s=$(ps -o state= -p "$(cat "$1/holder")" 2>/dev/null) && case $s in ''|Z*) false ;; esac; }
     ended() { n=0; while alive "$1"; do n=$((n+1)); [ $n -lt "${2:-100}" ] || return 1; sleep 0.1; done; }
-    X=$(fux start agent-demo/crash -- sleep 600); kill -9 "$(sed -n 's/^holder //p' "$X/status")"   # a crash, to show it
-    alive "$P"; ended "$X" && echo "crash is dead, though its state says $(cat "$X/state")"
+    X=$(fux start agent-demo/crash -- sleep 600); kill -9 "$(cat "$X/holder")"   # a crash, to show it
+    alive "$P"; ended "$X" && echo "crash is dead, though it has no state: $(fux wait "$X" | tail -n 1)"
     printf 'x' 1<>"$X/in"; echo "the write to the dead pane came back"
 Its one limit: long after a crash the holder's number may be another process's. Exact,
 where there is flock(1) (Linux): the holder holds a lock on the pane's directory while it
@@ -113,25 +100,20 @@ READ IT
     cat "$P/shown/screen.styled"              # the same with colour codes, safe to cat
     cat "$P/main/screen"                      # the main screen (a shell's), also while vim or less covers it
     cat "$P/history"                          # lines that scrolled off the top (history.1: older)
-    cat "$P/history.styled"                   # the same lines with colour codes (history.styled.1: older)
-    cat "$P/size" "$P/cursor" "$P/modes" "$P/state" "$P/status"
+    cat "$P/size" "$P/shown/cursor" "$P/modes" "$P/holder" "$P/pid"
 One fact, one small file (absent until there is something to say, where noted):
 size    COLS ROWS, e.g. `80 24`
-cursor  ROW COL shown|hidden SHAPE, from 0, of the screen that is drawn: `2 8 shown 0` is
-        row 2, line 3 of `shown/screen`
-        (a fifth word, `#rrggbb`, if the program gave the cursor a colour; a colour a program
-        sets for its pane is in `shown/screen.styled` as direct colour: `38;2;R;G;B`, `48;2;R;G;B`
-        on every cell of the default background, `58:2::R:G:B` for an underline)
+(a colour a program sets for its pane is in `shown/screen.styled` as direct colour:
+        `38;2;R;G;B`, `48;2;R;G;B` on every cell of the default background, `58:2::R:G:B` for an underline)
 modes   words, or an empty line: appcursor, keypad, paste, focus, mousesgr, mouseN, keysN
-state   running | hungup | exited CODE | killed SIGNAL (lost ERROR: the holder could not wait)
+state   absent while the program runs; then hungup | exited CODE | killed SIGNAL (lost ERROR:
+        the holder could not wait). With no holder (the lock free) and no final word: lost
 run     32 hex digits: which run this folder is, written once. A name removed and started anew
         has another: keep it (`read -r run < "$P/run"`) to know later that $P is still that pane
-status  three lines: holder N / pid N (the program's) / command ... (no pid line until the
-        program runs: none at all if it could not be started)
-command the program and its arguments as given, each ended by a zero byte (absent until the
-        program runs): tr '\0' '\n' < command
-main/, alt/, shown   a folder for each screen, the same five names in each (screen,
-        screen.styled, lines, links, pictures), in a pane with a terminal: main always, the
+holder  the holder's number, written once, before `run` (never signal it)
+pid     the program's number, written once it runs (absent: it could not be started)
+main/, alt/, shown   a folder for each screen, the same four names in each (screen,
+        screen.styled, lines, cursor): main always, the
         screen a shell prints on; alt while a full-screen program has the alternate screen (kept
         if the pane ends under it); shown, a link to the one that is drawn. A name never changes
         which screen it means
@@ -140,6 +122,8 @@ lines   (in a screen's folder) two lines: how many lines are before the screen's
         in alt: 0, as that screen is in no text); then the screen rows (from 0) that continue
         the row above, `1 2` being one line in 3 rows (empty if none; 0 in main: row 0
         continues history's last line). `{ read -r top; read -r wraps; } < main/lines`
+cursor  (in a screen's folder) ROW COL shown|hidden SHAPE, from 0: `2 8 shown 0` is row 2,
+        line 3 of `screen`
 generation   a number: odd while the holder is writing the pane's files, even when they
         agree (below)
 title   the window title the program set (absent until it does)
@@ -152,15 +136,7 @@ marks   `LINE AT KIND`, a line for each prompt mark of a shell that makes them (
         last thousand
 marks.dropped   a number: how many marks were dropped from the front of `marks` (`0` until
         there were more than a thousand). Line n of `marks` is mark number that + n (below)
-links   (in a screen's folder) `LINE COL LEN ADDRESS` for each link (OSC 8) on that screen,
-        e.g. `24 0 4 https://x.y`: LINE counts as the first line of that folder's `lines`
-        does (screen row = LINE - that number, if no row above wraps), COL is the first cell
-        from 0, LEN the number of cells
-out     (a pane started with --out, and only such a pane: it is made before `run`) what its
-        program wrote to its output and errors, as it wrote it, without bound
-log     what the holder refused or lost. (Also: clipboard; and in a screen's folder `pictures`,
-        a line `pic-N.sixel ROW COL COLS ROWS CELL-WIDTH CELL-HEIGHT` for each picture on that
-        screen, the file being in the pane's folder.)
+log     what the holder refused or lost. (Also: clipboard.)
 One file read by itself is always whole. Two files read one after the other may be of two
 writings of the files (a `lines` one scroll behind its `screen`). Where they must agree,
 read `generation`, the files, and `generation` again, and keep what you read only if both
@@ -172,11 +148,9 @@ times it was the same even number; else read again, with a limit:
 each time: one that writes a file writes it anew, `> file` inside it and not after `together`.
 It keeps what it knows in `d`, `g` and `tries`: the command must leave those names alone, and
 not call `together` itself. DIR must name the same pane throughout. The number speaks for what
-the holder alone writes: not for `cwd` (the program's to write too), `out` (the program's
-alone), `log`, the FIFOs or files of your own. A pane whose holder was killed
+the holder alone writes: not for `cwd` (the program's to write too), `log`, the FIFOs or files of your own. A pane whose holder was killed
 while it wrote stays odd: the limit runs out, and you take the files as they are.)
-The text a pane with a terminal keeps, oldest first, wrapped rows joined into lines (of one
-started with --out it is `cat "$O/out"`):
+The text a pane keeps, oldest first, wrapped rows joined into lines:
     whole() { cat "$1/history.1" "$1/history" 2>/dev/null || :; awk -v w="$(sed -n 2p "$1/main/lines")" 'BEGIN { n = split(w, a, " "); for (i = 1; i <= n; i++) j[a[i] + 1] = 1 } { r[NR] = $0; if ($0 != "") last = NR } END { for (i = 1; i <= last; i++) printf "%s%s", (i > 1 && !j[i] ? "\n" : ""), r[i]; if (last) print "" }' "$1/main/screen"; }
     whole "$P" | tail -n 5
     f=$(mktemp); snap() { whole "$P" > "$f"; }; together "$P" snap && tail -n 1 "$f"; rm -f "$f"
@@ -189,12 +163,12 @@ text has a line end the program did not print, and `log` says so).
 RUN A COMMAND, GET ITS OUTPUT AND EXIT CODE
 Surest: make the command the pane's program. `fux wait DIR` returns when the pane's holder
 is gone, and prints `pid N` and `state ...` as the files have them: the exit code is in that
-line (fux wait itself exits 0). A holder whose program ended wrote `state`, and for a pane with a
-terminal its last screen, first; one that was killed did not, and `state running` is what you
-get. The pane stays.
+line (fux wait itself exits 0). A holder whose program ended wrote `state`, and its last screen,
+first; one that was killed did not, and `state lost` is what you
+get (also at an odd generation: a round it never ended) (and `pid 0` where the program never ran). The pane stays.
     J=$(fux start agent-demo/ls -- sh -c 'ls /; exit 3')
     code=$(fux wait "$J" | sed -n 's/^state exited //p'); echo "exit code $code"
-    whole "$J"                                # all it printed (cat "$J/out", started with --out)
+    whole "$J"                                # all it printed
 fux wait has no limit: it waits as long as the program runs. To bound it, wait for the
 holder to go (here for up to 50 tries), and then ask:
     ended "$J" 50 && fux wait "$J" | tail -n 1
@@ -231,7 +205,7 @@ leaving it. `alt/` is filled before `shown` is turned to it, and removed after i
 back: wait for the link, not for a file. Send keys as bytes; after each, wait for a changed
 frame or for the text you expect.
     shows() { n=0; until [ "$(readlink "$1/shown")" = "$2" ]; do n=$((n+1)); [ $n -lt "${3:-100}" ] || return 1; sleep 0.1; done; }
-    printf 'less "%s/status"\r' "$P" > "$P/in"; shows "$P" alt; readlink "$P/shown"; ls "$P/alt"     # alt, and its five files
+    printf 'less "%s/size"\r' "$P" > "$P/in"; shows "$P" alt; readlink "$P/shown"; ls "$P/alt"     # alt, and its four files
     grep '<<t1' "$P/main/screen"              # under less: the shell's screen, with the tag printed above
     f=$(frame "$P"); printf '/pid\r' > "$P/in"; changed "$P" "$f"      # search; vim: printf '\033:wq\r'
     printf 'q' > "$P/in"; shows "$P" main; readlink "$P/shown"                                    # main
@@ -241,24 +215,21 @@ valid": TN name Co colors RGB Tc setrgbf setrgbb Smulx Setulc Ss Se. So Neovim u
 colour and curly underlines with no setting.
 
 RESIZE, RENAME, RING, END
-`ctl` is a FIFO too, one command a line: resize COLS ROWS [CELL-WIDTH CELL-HEIGHT] (a cell's
-size in pixels), notify WORDS, kill.
+`ctl` is a FIFO too, one command a line: resize COLS ROWS, notify WORDS, kill [SIGNAL].
     echo 'resize 100 30' > "$P/ctl"; seen '^100 30$' "$P/size"
     printf 'notify %s\n' 'the build is done' > "$P/ctl"; seen 'build is done' "$P/notice"
     mv "$W" "$D/agent-demo/broad"; W=$D/agent-demo/broad    # a rename: the pane lives on, under the new path
     echo kill > "$P/ctl"; fux wait "$P"       # hangs up the program: state killed 1, or exited N
-A renamed pane is a tab of its own in the layout again. Move only within one filesystem.
-(To keep its place in the layout, a script that comes with a viewer's keys renames under the
-layout's lock: .rename WORKSPACE-DIRECTORY OLD NEW. And .here [SESSION-DIRECTORY], beside
-it, prints the directory of the pane it is run in: it must be given the session's directory
-wherever that is not the default one, as nothing in a pane says which session it is in. Both
-need more than sh: the optional section below says what.)
+A renamed pane lives on under its new name. Move only within one filesystem.
+"$(fux lib)"/here [SESSION-DIRECTORY] prints the directory of the pane it is run in (`fux lib` installs
+fux's scripts, here, text, close, held and menu, and prints their folder): it must be given the session's directory
+wherever that is not the default one, as nothing in a pane says which session it is in. It needs more than sh: the optional section below says what.
 `kill` hangs up (SIGHUP), as closing a terminal does. It does not remove the pane: the
 directory stays, with the last screen and state. It does not force: a program that
 ignores it lives on, with `state` hungup, and is typed to no more; then signal the program (never the holder):
     T=$(fux start agent-demo/stubborn -- sh -c 'trap "" HUP; sleep 600 & echo ready; wait')
     seen ready "$T/shown/screen"; echo kill > "$T/ctl"; seen hungup "$T/state"
-    p=$(sed -n 's/^pid //p' "$T/status"); kill -TERM "$p"; fux wait "$T"    # state killed 15
+    p=$(cat "$T/pid"); kill -TERM "$p"; fux wait "$T"    # state killed 15
 `state` and `fux wait` are about the pane's program alone, not about what it started:
 here the shell is gone and its `sleep` runs on. The program leads a process group of its
 own number, and what it started is in it as a rule (a job-control shell's jobs are not):
@@ -266,54 +237,53 @@ own number, and what it started is in it as a rule (a job-control shell's jobs a
     kill -TERM -"$p"; n=0
     while kill -0 -"$p" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 50 ] || break; sleep 0.1; done
     kill -0 -"$p" 2>/dev/null || echo "nothing of it is left"
-Removing a pane's directory ends the pane too (its holder sees it within 2 seconds).
-In a pane with no terminal (--out) `ctl` has one command, kill [SIGNAL]: its holder, the program's
-parent, sends the program's process group the signal (1, the hangup, if none is named), until
-it has seen the program end. Its waiting thread has reaped the leader by then: while any member
-of the group lives the group's number is not given out again, and with none left the signal as
-a rule reaches nobody; no number read from a file is signalled. Removing the folder is that
-hangup too, and so is the program's end.
+Removing a pane's directory ends the pane too (its holder sees its ctl gone within 2 seconds).
+"$(fux lib)"/close PANE-DIRECTORY ends one at once: the folder leaves its workspace, the holder
+leaves without writing state, the kernel hangs up the program, and the folder is removed after.
+`kill SIGNAL` (a number) has the holder, the program's parent, send the program's process group
+that signal, until it has seen the program end; no number read from a file is signalled.
 Ended with SIGTERM:
-    K=$(fux start --out agent-demo/sleeper -- sleep 600); echo 'kill 15' > "$K/ctl"; fux wait "$K" | tail -n 1
+    K=$(fux start agent-demo/sleeper -- sleep 600); echo 'kill 15' > "$K/ctl"; fux wait "$K" | tail -n 1
 
 MANY PANES
     for i in 1 2 3; do fux start "agent-demo/w$i" -- sh -c "sleep 0.$i; echo done $i; exit $i" > /dev/null; done
     for i in 1 2 3; do fux wait "$D/agent-demo/w$i" | tail -n 1; done
-Every workspace and pane of the session, with its state and command:
-    for q in "$D"/*/*/; do [ ! -f "$q/state" ] || echo "${q#"$D"/} $(cat "$q/state") : $(sed -n 's/^command //p' "$q/status")"; done
+Every workspace and pane of the session, with its state. Whether a pane runs is its lock's to say, not
+its files': "$(fux lib)"/held DIR exits 0 held (it runs), 1 free (then `state` is how it ended, and
+none, or `hungup`, is a pane that was lost), 2 cannot tell (also where held cannot probe the lock):
+    L=$(fux lib); for q in "$D"/*/*/; do [ ! -f "$q/run" ] || { "$L/held" "$q" && s=runs || case $? in 1) s=$(cat "$q/state" 2>/dev/null || :); [ -n "$s" ] && [ "$s" != hungup ] || s=lost ;; *) s="cannot tell" ;; esac; echo "${q#"$D"/} $s"; }; done
 
 WHAT A PERSON SEES
-`fux view WORKSPACE` draws a workspace in a terminal (C-b d leaves it). Panes run the same
-without it. Left alone it draws only the panes of the tab shown, with lines between them:
-no bar, no tab names. Those are on its last row only after the prefix C-b (\002), while
-its menu is open; Escape closes them. It shows each pane as a tab unless the workspace's
-`layout` file says otherwise; edit that with `fux layout WORKSPACE EDIT`: the workspace first,
-always, by its name or its directory (`fux layout` with nothing after it prints the layout of
-main, wherever it is typed). Two panes above and one below, across:
-    fux layout agent-demo split col w2 beside ls    # w2 below ls: do this one first
-    fux layout agent-demo split row w1 beside ls    # w1 to the right of ls, above w2
-    fux layout agent-demo pane ls                   # ls gets the keys
-    fux layout agent-demo                           # print it: * marks the tab shown
-Edits: split row|col PANE [beside PANE] · pane PANE · focus left|right|up|down|next|prev ·
-tab next|prev|- (and break, swap, size, rotate, arrange).
+`fux view WORKSPACE` shows a workspace in a terminal (C-b d leaves it). Panes run the same
+without it. Its tabs are the workspace's panes in the order they were born; it shows one, on
+the whole terminal, asks that one to be the terminal's size (a hidden one keeps its own) and
+types into it. No bar, no tab names, no splits. Which tab is shown is the viewer's own: two
+viewers choose apart. A key with a file of its name in the keys directory runs it, and every
+other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows the menu of
+keys/C-b.d/ in a pane of its own and reads the next key (Escape closes it).
+A key script tells the viewer what to do by printing lines, and anyone can write them to the
+viewer's FIFO: pane NAME, next, prev, workspace NAME, show DIRECTORY (that pane, wherever it
+is, with every key, until it ends; then the one shown before it, if it lives), quit; any other
+line is said in its corner.
 To see what a person would, run the viewer in a pane of ANOTHER workspace and read it:
-    V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo); seen '│' "$V/shown/screen"
+    V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo)
+    until C=$(ls -d "$D"/.view.*/ctl 2>/dev/null); do sleep 0.1; done   # the viewer's FIFO
+    echo 'pane broad' > "$C"; seen '^/$' "$V/shown/screen"            # broad printed where it runs: /
     printf 'notify %s\n' 'look here' > "$W/ctl"; seen ' broad: look here$' "$V/notice"
-    printf '\002' > "$V/in"; seen ' agent-demo .* broad' "$V/shown/screen"       # the bar: workspace, tabs
-    printf '\033' > "$V/in"; unseen ' agent-demo ' "$V/shown/screen"            # (a key right after Escape would join it)
-    cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"       # C-b d: the viewer leaves
-A viewer sets the size of the panes it shows to their tiles. A notice (`notify`, a bell)
-of a pane in the workspace shown, made after it first looked, goes to the viewer's terminal as `PANE: WORDS`,
-and its tab is marked; a viewer in a pane has that in its own pane's `notice`, as above
-(`N broad: look here`; a bell is passed on as a bell, so there it is the number alone).
+    printf '\002' > "$V/in"; seen 'next tab' "$V/shown/screen"       # the menu
+    printf '\033' > "$V/in"; unseen 'next tab' "$V/shown/screen"     # a key with no entry closes it
+    cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"   # C-b d: the viewer leaves
+A notice (`notify`, a bell) of a tab of the workspace shown, made after it first looked, goes
+to the viewer's terminal as `PANE: WORDS`; a viewer in a pane has that in its own pane's
+`notice`, as above (`N broad: look here`; a bell is passed on as a bell, so there it is the
+number alone).
 From inside a pane, to the pane's own ctl: its directory is what whoever started the program
-told it, or what .here prints: printf 'notify %s\n' done > "$(sh ~/.config/fux/keys/.here)/ctl".
-A viewer writes in the session `keyboard` and, only if its terminal answered, `colours`
-(what its terminal can do; harmless, left behind), its key scripts in $XDG_CONFIG_HOME/fux/keys,
+told it, or what here prints: printf 'notify %s\n' done > "$("$(fux lib)"/here)/ctl".
+A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
 else ~/.config/fux/keys (or the directory named: fux view WORKSPACE KEYS), and while it runs a folder
-`.view.PID` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
+`.view.XXXXXX` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
 
-IF YOU HAVE PERL (optional: nothing else on this page needs it)
+IF YOU HAVE PERL (optional: nothing else on this page needs it, but fux's held, which cannot tell without it)
 The sh forms above can lose a write to a dead pane without a word, wait under a program that
 stopped reading, and take a long-dead pane for alive. With perl (Linux and macOS ship it) there are surer
 forms. A write that never waits and fails at once, saying why (512 bytes at most: of more, a part may go):
@@ -321,18 +291,19 @@ forms. A write that never waits and fails at once, saying why (512 bytes at most
     printf 'x' | send "$W/in"; printf 'x' | send "$X/in" || echo "refused at once"
 "not a FIFO", "No such file": the pane ended or is gone; "No such device or address": no
 holder reads, it is dead; "Resource temporarily unavailable": alive, its queue full. And
-alive by the lock the holder holds on the pane's directory, which no pid can fake (the keys'
-.here and .rename, named under RESIZE, RENAME, are perl for that lock, and are not there without it):
+alive by the lock the holder holds on the pane's directory, which no pid can fake (fux's
+here and held, named under RESIZE, RENAME, use perl for that lock: "$(fux lib)"/held DIR exits 0
+held, 1 free, 2 cannot tell):
     locked() { perl -e 'use Fcntl ":flock"; open(D, "<", $ARGV[0]) or exit 1; exit(flock(D, LOCK_SH|LOCK_NB) ? 1 : 0)' "$1"; }
     locked "$W"; locked "$X" || echo "crash holds no lock"
 In python: os.open(path, os.O_WRONLY | os.O_NONBLOCK) then os.write, and fcntl.flock.
 
 MANNERS AND CLEANING UP
-Work in workspaces of your own (agent-TASK). Never type into, resize, kill, rearrange or
-remove a pane you did not start, nor edit another workspace's layout. Before you remove,
-look at what it is (`status` names the command). When done, remove what you started and
+Work in workspaces of your own (agent-TASK). Never type into, resize, kill or
+remove a pane you did not start. Before you remove,
+look at what it is (`ps -o args= -p "$(cat PANE/pid)"` names the command). When done, remove what you started and
 nothing else; removing a workspace ends every pane in it:
-    cat "$D"/agent-demo/*/status | grep '^command'
+    for q in "$D"/agent-demo/*/; do ps -o args= -p "$(cat "$q/pid")" || :; done
     rm -r "$D/agent-demo" "$D/agent-view"
 A session holds nothing else but the viewer's files named above (and, where a person's key
 script was cut short, a dot-named file or folder of its own). In a container with no

@@ -13,9 +13,9 @@ stop_tree() {
 }
 cleanup() {
   stop_tree "$run"; stop_tree "$timer"
-  for status in "$XDG_RUNTIME_DIR"/fux/*/*/status; do
-    [ -f "$status" ] || continue
-    p=$(sed -n 's/^pid //p' "$status"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || :
+  for pid in "$XDG_RUNTIME_DIR"/fux/*/*/pid; do
+    [ -f "$pid" ] || continue
+    p=$(cat "$pid"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || :
   done
   rm -rf "$XDG_RUNTIME_DIR"
 }
@@ -33,7 +33,7 @@ until_ok() { n=0; until "$@" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 200 ] ||
   ls "$D" "$D/main"                               # workspaces are folders, panes are folders in them
   [ "$(ls "$D")" = main ]
   [ "$(ls "$D/main")" = build ]
-  grep -qx running "$D/main/build/state"           # every fact about a pane is a small file
+  [ -s "$D/main/build/pid" ] && [ ! -e "$D/main/build/state" ]   # every fact is a small file: no state yet, no outcome
   echo kill > "$D/main/build/ctl"                 # hangs up the program
   ended=$("$fux" wait "$D/main/build")
   printf '%s\n' "$ended" | grep -E '^state (killed 1$|exited [0-9][0-9]*$)'

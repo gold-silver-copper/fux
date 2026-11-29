@@ -5,15 +5,14 @@
 //! the program of a pane with a terminal.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Out, Picture, SIZE_MAX, TERM, Term, files};
+use crate::term::{Out, SIZE_MAX, TERM, Term, files};
 use crate::{Failed, plain, replace};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -33,9 +32,9 @@ const READ_BUDGET: usize = 512 << 10;
 /// The most typed bytes and answers waiting for the program; past it `in` is
 /// not read, so its writers wait.
 const INPUT_MAX: usize = 64 << 10;
-/// `history` becomes `history.1` when it is longer than this, or `history.styled` is (and that
-/// `history.styled.1` with it: the two have the same lines).
+/// `history` becomes `history.1` when it is longer than this.
 const HISTORY_MAX: u64 = 4 << 20;
+const LINE_MAX: usize = 8 << 20;
 const CTL_LINE_MAX: usize = 1280;
 const LOG_MAX: usize = 64 << 10;
 /// The longest a program may hold its screen back while it draws (mode 2026).
@@ -44,8 +43,8 @@ const DRAWING_MAX: Duration = Duration::from_millis(500);
 /// A holder looks this often whether its directory is still there.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
-const MAIN: [&str; 6] = ["main", "main/lines", "main/links", "main/pictures", "main/screen", "main/screen.styled"];
-const ALT: [&str; 6] = ["alt", "alt/lines", "alt/links", "alt/pictures", "alt/screen", "alt/screen.styled"];
+const MAIN: [&str; 5] = ["main", "main/lines", "main/screen", "main/screen.styled", "main/cursor"];
+const ALT: [&str; 5] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor"];
 
 struct Holder {
     term: Term,
@@ -59,21 +58,18 @@ struct Holder {
     /// How many rounds of writing had a notice: the number in the `notice` file.
     noticed: u32,
     ctl_line: Vec<u8>,
-    /// The numbers of the picture files written and not yet removed.
-    pictures: BTreeSet<u32>,
-    /// Which `colours` and `keyboard` of the session were read last.
-    told: (crate::Stamp, crate::Stamp),
     logged: usize,
+    /// History taken from the emulator and not yet in `history`, in order: while there is any, no
+    /// more is taken and no round ends well.
+    owed: Vec<u8>,
+    /// The program's number, which leads its own process group: what `kill SIGNAL` is sent to.
+    program: i32,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
 /// ends. `fux start` locked the directory and handed the lock over as this
 /// process's standard input: it is held for exactly as long as the holder lives.
 pub fn hold(args: &[OsString]) -> Result<(), Failed> {
-    let (out, args) = match args {
-        [first, args @ ..] if first == "--out" => (true, args),
-        args => (false, args),
-    };
     let [cwd, program, program_args @ ..] = args else { return Err("hold is started by `fux start`".into()) };
     // Refuse bare invocations whose stdin is not the pane directory handed over by `fux start`.
     let lock = io::stdin().as_fd().try_clone_to_owned().map(File::from).and_then(|file| file.metadata());
@@ -83,6 +79,8 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
     if !matches!(same, Ok(true)) {
         return Err("hold is started by `fux start`".into());
     }
+    // The main screen's folder is there before anything else the holder makes.
+    fs::create_dir("main").map_err(|e| format!("cannot make main/: {e}"))?;
     // The first size is COLUMNS x LINES when the starter set them (the viewer
     // does, for key scripts), and 80x24 otherwise. `resize` changes it later.
     let number = |name: &str, or: u16| {
@@ -90,56 +88,41 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         let size = value.to_str().and_then(|n| n.parse().ok()).filter(|n| (1..=SIZE_MAX).contains(&usize::from(*n)));
         size.ok_or(format!("{name} is not a number from 1 to {SIZE_MAX}"))
     };
-    // (With no terminal they are the program's to read, and no size of the holder's.)
-    let (cols, rows) = if out { (80, 24) } else { (number("COLUMNS", 80)?, number("LINES", 24)?) };
-    let size = Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 };
+    let (cols, rows) = (number("COLUMNS", 80)?, number("LINES", 24)?);
+    let size = winsize(cols, rows);
     let mut child = Command::new(program);
     child.args(program_args).current_dir(cwd);
     // The slave stays open until this function ends, so that output a program wrote just before it
     // ended is not thrown away (macOS drops it when the last slave closes).
-    let pty = if out {
-        // Output and errors are one descriptor, so in `out` they are in the order written. Made
-        // before `run`: what a folder that has a `run` has an `out` of, has had no terminal.
-        let file = OpenOptions::new().append(true).create_new(true).open("out");
-        let file = file.and_then(|file| Ok((file.try_clone()?, file))).map_err(|e| format!("cannot make out: {e}"))?;
-        child.stdin(Stdio::null()).stdout(file.0).stderr(file.1);
-        None
-    } else {
-        let (master, slave) = sys::pty(size).map_err(|e| format!("cannot open a pty: {e}"))?;
-        let stdio = || slave.try_clone().map(Stdio::from).map_err(|e| format!("cannot copy the pty: {e}"));
-        // The program is told what terminal it is in, and no size but the terminal's own. (Which
-        // pane it is in, it finds in the files: `keys/.here`.)
-        child.env("TERM", TERM).env_remove("COLUMNS").env_remove("LINES");
-        child
-            .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", crate::TERM_PROGRAM)
-            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        child.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
-        Some((master, slave))
-    };
-    sys::new_session(&mut child, pty.is_some());
-    let (master, _slave) = pty.unzip();
-    // The command as `status` shows it: without control characters, and its first 4,096 characters.
-    let command = plain(&args.iter().skip(1).map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
-    let command: String = command.chars().take(4096).collect();
+    let (master, slave) = sys::pty(size).map_err(|e| format!("cannot open a pty: {e}"))?;
+    let stdio = || slave.try_clone().map(Stdio::from).map_err(|e| format!("cannot copy the pty: {e}"));
+    // The program is told what terminal it is in, and no size but the terminal's own. (Which
+    // pane it is in, it finds in the files: `lib/here`.)
+    child.env("TERM", TERM).env_remove("COLUMNS").env_remove("LINES");
+    child
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", crate::TERM_PROGRAM)
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    child.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
+    sys::new_session(&mut child, true);
     let mut holder = Holder {
         term: Term::new(usize::from(cols), usize::from(rows)),
-        pty: master.map(|master| (master, Vec::new())),
-        written: HashMap::new(),
+        pty: Some((master, Vec::new())),
+        written: HashMap::from([("main", Some(Vec::new()))]),
         generation: 0,
         noticed: 0,
         ctl_line: Vec::new(),
-        pictures: BTreeSet::new(),
-        told: (None, None),
         logged: 0,
+        owed: Vec::new(),
+        program: 0,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
-    // The FIFOs are there for as long as the pane is kept, and not after: not after a program
-    // that could not be started either.
-    let result = holder.start(child, &command);
-    let _ = fs::remove_file("in");
-    let _ = fs::remove_file("ctl");
-    result
+    holder.start(child)
+}
+
+/// A pty's size: in cells, and in pixels as the emulator tells a program that asks (a cell of 10 by 20).
+fn winsize(cols: u16, rows: u16) -> Winsize {
+    Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 }
 }
 
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
@@ -165,48 +148,41 @@ pub(crate) fn round_due(
 }
 
 impl Holder {
-    /// Makes the FIFOs, says in `run` which run this is and in `status` who holds the pane, starts the
-    /// program and keeps the pane until it ends.
-    fn start(&mut self, mut program: Command, command: &str) -> Result<(), Failed> {
-        // Who holds the pane and what it runs are in `status` before the program is started: the
-        // program, whose parent this is, finds from its first instruction which pane it is in. (After
-        // `generation` says the files are being written.) Its own number follows when it runs: one
-        // that could not be started leaves a `status` with none.
-        let status = |pid: Option<u32>| {
-            let pid = pid.map_or(String::new(), |pid| format!("pid {pid}\n"));
-            replace("status", format!("holder {}\n{pid}command {command}\n", std::process::id()).as_bytes())
-        };
-        // Which run this is: 128 bits that no other run has, written once and in no round. After the
-        // FIFOs, so that a folder with a `run` has had them, and before all that says who runs here.
+    /// The birth of a pane: the FIFOs, `generation` 1, `holder` and `run`, which commits it; then the program
+    /// is started, its number written to `pid`, and the pane kept until the program ends.
+    fn start(&mut self, mut program: Command) -> Result<(), Failed> {
+        // Which run this is: 128 bits that no other run has, written once and in no round.
         let run = || {
             let mut bits = [0; 16];
             sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
             replace("run", format!("{:032x}\n", u128::from_ne_bytes(bits)).as_bytes())
         };
-        let input = if self.pty.is_some() { sys::fifo("in").map(Some) } else { Ok(None) };
-        let fifos = input.and_then(|input| Ok((input, sys::fifo("ctl")?)));
-        let fifos = fifos.and_then(|fifos| run().map(|()| fifos));
-        let made = fifos.and_then(|fifos| self.turn(true).and_then(|()| status(None)).map(|()| fifos));
-        let (input, ctl) = made.map_err(|e| format!("cannot make the FIFOs, the run or the status: {e}"))?;
-        // What it runs, as it was given: the program and each of its arguments, each ended by a zero
-        // byte (as `/proc/N/cmdline` has them). `status` has that for a person to read, joined by
-        // blanks, which cannot be split again: this is what starts the same anew. Written when the
-        // program has been started: a pane with none has run nothing.
-        let given = std::iter::once(program.get_program()).chain(program.get_args());
-        let given: Vec<u8> = given.flat_map(|word| word.as_bytes().iter().copied().chain([0])).collect();
+        let fifos = sys::fifo("in").and_then(|input| Ok((input, sys::fifo("ctl")?)));
+        let born = fifos.and_then(|fifos| {
+            self.turn(true)?;
+            replace("holder", format!("{}\n", std::process::id()).as_bytes())?;
+            run().map(|()| fifos)
+        });
+        let (input, ctl) = born.map_err(|e| format!("cannot make the FIFOs, the holder or the run: {e}"))?;
         // The program's end arrives as a line on a pipe, so the loop waits on it
         // like on everything else.
         let (mut ended, mut end_writer) = io::pipe().map_err(|e| format!("cannot make a pipe: {e}"))?;
-        // 127 when the system says there is no such file (the program, its `#!` interpreter, its directory), else 126.
-        let mut child = program.spawn().map_err(|e| {
-            let code = if e.kind() == ErrorKind::NotFound { 127 } else { 126 };
-            Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy()))
-        })?;
-        let pid = child.id();
+        // 127 when the system says there is no such file (the program, its `#!` interpreter, its directory), else
+        // 126. The folder keeps its `run` with no `pid` and no `state`: it reads as lost.
+        let mut child = match program.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_file("in");
+                let _ = fs::remove_file("ctl");
+                let code = if e.kind() == ErrorKind::NotFound { 127 } else { 126 };
+                return Err(Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy())));
+            }
+        };
+        self.program = child.id() as i32;
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
-        if let Err(e) = status(Some(pid)).and_then(|()| replace("command", &given)) {
-            self.log(&format!("the program runs, but its `status` or its `command` could not be written: {e}"));
+        if let Err(e) = replace("pid", format!("{}\n", self.program).as_bytes()) {
+            self.log(&format!("the program runs, but its `pid` could not be written: {e}"));
         }
         let waiter = std::thread::Builder::new().spawn(move || {
             let state = match child.wait() {
@@ -219,59 +195,7 @@ impl Holder {
             let _ = end_writer.write_all(state.as_bytes());
         });
         waiter.map_err(|e| format!("cannot start a thread: {e}"))?;
-        Ok(match &input {
-            Some(input) => self.run(input, &ctl, &mut ended),
-            None => self.keep(pid as i32, &ctl, &mut ended),
-        }?)
-    }
-
-    /// Keeps a pane whose program has no terminal until the program ends; a round of writing is `state`.
-    /// `kill [SIGNAL]` on `ctl` is sent to the group the program leads, until the holder has seen it end.
-    /// The waiting thread has reaped the leader by then: while any member of the group lives the group's
-    /// number is not given out again, and with none left the signal as a rule reaches nobody.
-    fn keep(&mut self, pid: i32, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
-        let state = |holder: &mut Self, state: &str| {
-            let round = holder.turn(true).and_then(|()| replace("state", format!("{state}\n").as_bytes()));
-            let round = round.and_then(|()| holder.turn(false));
-            round.unwrap_or_else(|e| holder.log(&format!("cannot write the state (the program {state}): {e}")));
-        };
-        state(self, "running");
-        let _ = crate::say(b"");
-        let mut buffer = [0; CTL_LINE_MAX];
-        loop {
-            let wanted = [(Some(ended.as_fd()), sys::POLLIN), (Some(ctl.as_fd()), sys::POLLIN)];
-            let [over, commanded] =
-                sys::wait(wanted, LOOK_EVERY.as_millis() as i32).map_err(|e| format!("cannot wait: {e}"))?;
-            if over != 0 {
-                let mut end = String::new();
-                let _ = ended.read_to_string(&mut end);
-                // What it left in its group is hung up, as a terminal's is when its program ends.
-                let _ = sys::signal_to(-pid, 1);
-                state(self, &end);
-                return Ok(());
-            }
-            // The directory is the pane: when it is gone, its program is hung up, as a terminal's is.
-            if fs::symlink_metadata("ctl").is_err() {
-                let _ = sys::signal_to(-pid, 1);
-                return Ok(());
-            }
-            let n = if commanded != 0 { (&*ctl).read(&mut buffer).unwrap_or(0) } else { 0 };
-            for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), CTL_LINE_MAX) {
-                let words = line.as_deref().map(str::split_whitespace).map(|mut w| [w.next(), w.next(), w.next()]);
-                let signal = match words {
-                    None => Err(format!("a line over {CTL_LINE_MAX} bytes was dropped")),
-                    Some([None, ..]) => continue,
-                    Some([Some("kill"), None, _]) => Ok(1),
-                    Some([Some("kill"), Some(number), None]) => {
-                        number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1".into())
-                    }
-                    Some(_) => Err("the program has no terminal: the one command is kill [SIGNAL]".into()),
-                };
-                if let Err(e) = signal.and_then(|signal| sys::signal_to(-pid, signal).map_err(|e| e.to_string())) {
-                    self.log(&format!("ctl: {}{e}", line.map_or(String::new(), |line| format!("{line}: "))));
-                }
-            }
-        }
+        Ok(self.run(&input, &ctl, &mut ended)?)
     }
 
     fn run(&mut self, input: &File, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
@@ -313,7 +237,7 @@ impl Holder {
             } else if look.is_zero() {
                 // The directory is the pane: when it is gone, so is this.
                 looked = now;
-                if fs::symlink_metadata("in").is_err() {
+                if fs::symlink_metadata("ctl").is_err() {
                     return Ok(());
                 }
                 if !self.generation.is_multiple_of(2) {
@@ -329,10 +253,32 @@ impl Holder {
                 (self.pty.as_ref().map(|(master, _)| master.as_fd()), read | write),
                 (Some(input.as_fd()), if waiting < INPUT_MAX { sys::POLLIN } else { 0 }),
             ];
-            let [ended_now, commanded, program, typed] =
-                sys::wait(wanted, wait).map_err(|e| format!("cannot wait: {e}"))?;
+            // (What fails here is said in the log, while `generation` is odd, and nowhere else.)
+            let [ended_now, commanded, program, typed] = match sys::wait(wanted, wait) {
+                Ok(ready) => ready,
+                Err(e) => {
+                    self.log(&format!("cannot wait: {e}"));
+                    return Err(String::new());
+                }
+            };
+            // The program's end comes before what `ctl` says in the same wake: no signal is sent after it.
+            // The last round writes `state` and removes the FIFOs.
+            if ended_now != 0 {
+                let mut state = String::new();
+                let _ = ended.read_to_string(&mut state);
+                // What the program wrote last is still in the pty: read it, up to 4 MiB.
+                self.drain(4 << 20);
+                self.pty = None;
+                // (What cannot be written of the last screen is said in the log.)
+                if let Err(e) = self.publish(Some(&state)) {
+                    self.log(&format!("cannot write the last screen (the program {state}): {e}"));
+                }
+                return Ok(());
+            }
+            // `ctl` is the sentinel: a holder that finds it gone (the pane closed, its folder removed) leaves
+            // at once, and writes no `state`.
             if commanded != 0 {
-                if fs::symlink_metadata("in").is_err() {
+                if fs::symlink_metadata("ctl").is_err() {
                     return Ok(());
                 }
                 let n = (&*ctl).read(&mut buffer).unwrap_or(0);
@@ -364,18 +310,6 @@ impl Holder {
                 let n = master.write(waiting).unwrap_or(0);
                 waiting.drain(..n.min(waiting.len()));
             }
-            if ended_now != 0 {
-                let mut state = String::new();
-                let _ = ended.read_to_string(&mut state);
-                // What the program wrote last is still in the pty: read it, up to 4 MiB.
-                self.drain(4 << 20);
-                self.pty = None;
-                // (What cannot be written of the last screen is said in the log.)
-                if let Err(e) = self.publish(Some(&state)) {
-                    self.log(&format!("cannot write the last screen (the program {state}): {e}"));
-                }
-                return Ok(());
-            }
         }
     }
 
@@ -385,6 +319,11 @@ impl Holder {
     fn log(&mut self, line: &str) {
         const FULL: &str = "the log is full: nothing more is written here";
         let line = plain(line);
+        // It is written while `generation` is odd, as every other change is (the next round makes it even);
+        // a line that cannot be is lost.
+        if self.turn(true).is_err() {
+            return;
+        }
         // Only what was written counts, so a write that fails does not close the log.
         if self.logged + line.len() + 1 + FULL.len() < LOG_MAX {
             if writeln!(io::stderr(), "{line}").is_ok() {
@@ -395,45 +334,11 @@ impl Holder {
         }
     }
 
-    /// Reads what the terminal outside is like, if it has changed. It is in two files of the
-    /// session, if a viewer (or a person) wrote them: `colours`, and `keyboard` (the flags of
-    /// the kitty protocol that terminal takes, a number). 16 KiB of each at most. The session is
-    /// the folder two above the pane's, which is where the holder stands, wherever it is moved.
-    fn told(&mut self) {
-        let own =
-            |path: &str| fs::metadata(path).is_ok_and(|d| d.is_dir() && d.uid() == sys::uid() && d.mode() & 0o022 == 0);
-        let trusted = own("..") && own("../..");
-        for (name, known) in [("colours", &mut self.told.0), ("keyboard", &mut self.told.1)] {
-            // (A file of this user's that nobody else writes to, in folders nobody else writes to,
-            // read from the descriptor checked: a pane started in `/tmp` is not told by another
-            // user's files.)
-            let file = trusted.then(|| sys::open(Path::new("../..").join(name), false).ok()).flatten().and_then(|f| {
-                let meta = f.metadata().ok()?;
-                let own = meta.is_file() && meta.uid() == sys::uid() && meta.mode() & 0o022 == 0;
-                own.then_some((f, crate::stamp(meta)))
-            });
-            let stamp = file.as_ref().map(|(_, stamp)| *stamp);
-            if stamp != *known {
-                let text = file.map_or_else(String::new, |(file, _)| {
-                    String::from_utf8_lossy(&crate::read(Ok(file), 16 << 10).0).into_owned()
-                });
-                *known = stamp;
-                match name {
-                    "colours" => files::parse_colours(&text, self.term.told()),
-                    _ => self.term.told().keyboard = text.trim().parse().unwrap_or(0),
-                }
-            }
-        }
-    }
-
     /// Feeds the emulator one read of what the program wrote, of no more bytes than are `left`, and takes
     /// them from that; says whether there were any.
     fn read_program(&mut self, buffer: &mut [u8], left: &mut usize) -> bool {
         let buffer = buffer.get_mut(..(*left).min(buffer.len())).unwrap_or_default();
         let Some(n @ 1..) = self.pty.as_ref().and_then(|(m, _)| (&*m).read(buffer).ok()) else { return false };
-        // What the colours are is in the session's `colours` file, two folders up, if a viewer
-        // (or a person) wrote one: read again when it has changed, 16 KiB of it at most.
-        self.told();
         self.term.feed(buffer.get(..n).unwrap_or(&[]));
         self.collect(READ_BUDGET);
         *left = left.saturating_sub(n);
@@ -447,11 +352,13 @@ impl Holder {
     }
 
     /// Takes what the emulator produced: answers go to the program and refusals to the log now,
-    /// and history to its files once `over` bytes of it wait. What the program said once (pictures,
-    /// a clipboard, a directory, a notice) comes with `over` 0 alone, and is the caller's to write.
+    /// and history to its files once `over` bytes of it wait. What the program said once (a
+    /// clipboard, a directory, a notice) comes with `over` 0 alone, and is the caller's to write.
     fn collect(&mut self, over: usize) -> Out {
         // (History is written under an odd `generation`: while that cannot be written, it waits where it is.)
-        let over = if over > 0 && self.term.waits() >= over && self.turn(true).is_err() { usize::MAX } else { over };
+        // (And while what was taken before is not written, the rest waits behind it.)
+        let wait = over > 0 && self.term.waits() >= over && (!self.owed.is_empty() || self.turn(true).is_err());
+        let over = if wait { usize::MAX } else { over };
         let mut out = self.term.take(over);
         match &mut self.pty {
             Some((_, waiting)) if waiting.len() + out.reply.len() <= INPUT_MAX => waiting.extend_from_slice(&out.reply),
@@ -461,8 +368,10 @@ impl Holder {
             None => {}
         }
         out.refused.drain(..).for_each(|refused| self.log(refused));
-        if !out.history.is_empty() || !out.styled.is_empty() || out.unhistory.max(out.unstyled) > 0 {
-            self.history([("history", &out.history, out.unhistory), ("history.styled", &out.styled, out.unstyled)]);
+        if !out.history.is_empty() {
+            self.owed.extend_from_slice(out.history.as_bytes());
+            // (What cannot be written now fails the next round, which tries it again.)
+            let _ = self.history();
         }
         out
     }
@@ -472,79 +381,73 @@ impl Holder {
         match words.next() {
             // Anyone may have something noticed: the words after `notify`, as a program's own notice.
             Some("notify") => self.term.notice(line.trim_start().strip_prefix("notify").unwrap_or_default().trim()),
-            Some("kill") if words.next().is_none() => {
+            Some("kill") => match (words.next(), words.next()) {
                 // Closing the master is the hangup. What the program and its
                 // children do about it is theirs to decide.
-                self.pty = None;
-                return Ok(());
-            }
+                (None, _) => {
+                    self.pty = None;
+                    return Ok(());
+                }
+                // A signal goes to the group the program leads. (The holder has not seen it end: while any
+                // member of the group lives its number is not given out again.)
+                (Some(number), None) => {
+                    let signal = number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?;
+                    return sys::signal_to(-self.program, signal).map_err(|e| e.to_string());
+                }
+                _ => return Err("kill takes one SIGNAL, a number, or none".into()),
+            },
             Some("resize") => {
                 let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
-                let (cols, rows, cell) = match numbers.as_slice() {
-                    [cols @ 1..=500, rows @ 1..=500] => (*cols, *rows, None),
-                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=100, h @ 1..=100] => (*cols, *rows, Some((*w, *h))),
-                    _ => return Err("resize takes COLS ROWS, each 1 to 500, then perhaps a cell's WIDTH HEIGHT in pixels, each 1 to 100".into()),
+                let [cols @ 1..=500, rows @ 1..=500] = numbers[..] else {
+                    return Err("resize takes COLS ROWS, each 1 to 500".into());
                 };
-                let old = self.term.told().cell;
-                let old = (old.0 as u16, old.1 as u16);
-                let cell = cell.unwrap_or(old);
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
-                let size = Winsize { cols, rows, xpixel: cols * cell.0, ypixel: rows * cell.1 };
-                sys::set_winsize(master, size).map_err(|e| e.to_string())?;
-                if cell != old {
-                    // Pictures were laid out in cells of the old size.
-                    self.term.keep_pictures(|_| false);
-                    self.term.told().cell = (usize::from(cell.0), usize::from(cell.1));
-                }
+                sys::set_winsize(master, winsize(cols, rows)).map_err(|e| e.to_string())?;
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
-            _ => return Err("not a command (kill, resize COLS ROWS, notify TEXT)".into()),
+            _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),
         }
         self.collect(READ_BUDGET);
         Ok(())
     }
 
-    /// Appends the lines that scrolled off to `history`, and the same lines with their looks to
-    /// `history.styled`. What cannot be written to a file is lost to that file, and the log says
-    /// so: it is not kept to try again, and what a resize sent there is no longer taken back.
-    /// Before them, the bytes a resize took back from each file's end go from it (the third of each).
-    fn history(&mut self, files: [(&str, &str, usize); 2]) {
-        for (name, _, back) in &files {
-            let cut = |file: File| file.set_len(file.metadata()?.len().saturating_sub(*back as u64));
-            let cut = if *back > 0 { OpenOptions::new().write(true).open(name).and_then(cut) } else { Ok(()) };
-            let kept = cut.err().map(|e| format!("{name} keeps bytes that are on the screen again: {e}"));
-            kept.into_iter().for_each(|kept| self.log(&kept));
+    /// Appends the lines that scrolled off (`owed`): history only grows. When it has passed 4 MiB it
+    /// is put aside, at a line's end, as `history.1`. What could not be written stays owed, and is
+    /// written first by the next try: `history` is never cut.
+    fn history(&mut self) -> io::Result<()> {
+        let said = |e: io::Error| io::Error::new(e.kind(), format!("history: {e}"));
+        // (A line that passed 8 MiB is ended before what is owed of it is written.)
+        for _ in 0..end_lines(&mut self.term, &mut self.owed) {
+            self.log("a line that never ends was ended in history: the text has a line's end there");
         }
-        // Once either file is past its size both are put aside, where the last of these lines ends: no line is in
-        // two files, and the two have the same lines. Neither while their last rows are a resize's to take back, which
-        // it takes from these files. One that cannot be put aside begins anew, its lines lost: still past its size, it
-        // would have the other put aside every round.
-        let size = files.iter().filter_map(|(name, ..)| fs::metadata(name).ok()).map(|m| m.len()).max().unwrap_or(0);
-        let aside = size > HISTORY_MAX && !self.term.lent();
-        // A line that never ends is ended when a file is twice its size: after these rows the text has a line's end
-        // the program did not print, in both files, and goes on as the next line (the marks count from there).
-        let endless = aside && size > 2 * HISTORY_MAX && !files.iter().any(|(_, text, _)| text.contains('\n'));
-        let ended = endless && self.term.end_line();
-        ended.then(|| self.log("a line that never ends was ended in history: the text has a line's end there"));
-        for (name, text, _) in &files {
-            let end = if ended { Some(text.len()) } else { text.rfind('\n').map(|end| end + 1) };
-            let (old, new) = text.split_at_checked(end.filter(|_| aside).unwrap_or(text.len())).unwrap_or((text, ""));
-            let append =
-                |text: &str| OpenOptions::new().append(true).create(true).open(name)?.write_all(text.as_bytes());
-            let turn = || {
-                let aside = append(if ended { "\n" } else { "" }).and_then(|()| fs::rename(name, format!("{name}.1")));
-                aside.or_else(|e| File::create(name).and(Err(e))).and(append(new))
-            };
-            if let Err(e) = append(old).and_then(|()| if aside && end.is_some() { turn() } else { Ok(()) }) {
-                self.log(&format!("{name} was lost (some or all of {} bytes): {e}", text.len()));
-                self.term.keep_lent();
-            }
+        let mut size = fs::metadata("history").map_or(0, |m| m.len());
+        // History past 4 MiB that ends a line is put aside before more is written to it: so a
+        // rotation that failed is tried again first, and nothing is written past it meanwhile.
+        let last = |file: File| {
+            let mut last = [0];
+            file.read_exact_at(&mut last, size.saturating_sub(1)).map(|()| last == *b"\n")
+        };
+        if size > HISTORY_MAX && sys::open("history", false).and_then(last).unwrap_or(false) {
+            fs::rename("history", "history.1").map_err(said)?;
+            // (`history` is there again at once, even with nothing owed: the round ends with one.)
+            append(&mut self.owed, 0).map_err(said)?;
+            size = 0;
         }
+        if self.owed.is_empty() {
+            return Ok(());
+        }
+        let aside = size > HISTORY_MAX;
+        if let Some(end) = self.owed.iter().rposition(|byte| *byte == b'\n').filter(|_| aside) {
+            append(&mut self.owed, end + 1).map_err(said)?;
+            fs::rename("history", "history.1").map_err(said)?;
+        }
+        let all = self.owed.len();
+        append(&mut self.owed, all).map_err(said)
     }
 
     /// Says in `generation` that the files are being written (`odd`: nothing, if it says so) or agree again (even).
@@ -559,77 +462,52 @@ impl Holder {
     /// A round of writing: `generation` is odd, what changed is written, history first, and
     /// `generation` is even, last of all (after a round that failed it stays odd until a later
     /// one ends well). `ended` is what became of the program (`exited CODE`, `killed SIGNAL`), once
-    /// it has ended: the `state` file, which until then says `running`, or `hungup` once the pty is closed.
+    /// it has ended: the `state` file, which until then is absent, or `hungup` once the pty is closed.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
-        // (Nothing is changed while `generation` says the files agree, no picture's file either.)
+        // (Nothing is changed while `generation` says the files agree.)
         self.turn(true)?;
-        let written = self.write(ended);
-        // A picture neither screen has any more has no reader left, after a round that failed too.
-        self.pictures.retain(|id| {
-            let kept = self.term.has_picture(*id);
-            if !kept {
-                let _ = fs::remove_file(format!("pic-{id}.sixel"));
-            }
-            kept
-        });
-        written.and_then(|()| self.turn(false))
+        self.write(ended)?;
+        self.turn(false)
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
-        let out = self.collect(0);
-        for (id, data) in self.term.new_pictures() {
-            // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
-            self.pictures.insert(id);
-            // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
-            if let Err(e) = replace(format!("pic-{id}.sixel"), &data) {
-                self.term.keep_pictures(|kept| kept != id);
-                self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
-            }
-        }
-        // Every file is written when it changes. (A picture's rows that went off the top are counted
-        // still: its first row is then above row 0. Its last two numbers are its cells, in pixels.)
-        let placed = |p: &Picture| {
-            let row = if p.off > 0 { format!("-{}", p.off) } else { p.row.to_string() };
-            format!("pic-{}.sixel {row} {} {} {} {} {}\n", p.id, p.col, p.cols, p.rows + p.off, p.cell.0, p.cell.1)
-        };
+        // What history a round before could not write is tried first. While some is owed, the rest of what
+        // the emulator made waits in it, and the round fails once every other write has been tried.
+        let owed = self.history();
+        let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
+        // Every file is written when it changes.
         let words = files::modes(&mut self.term);
-        let (term, screen, at) = (&self.term, self.term.shown(), self.term.shown().cursor);
-        let shown = if screen.cursor_shown { "shown" } else { "hidden" };
-        // (The cursor's colour, if the program set one: a fifth word.)
-        let colour = term.cursor_colour().map_or(String::new(), |[r, g, b]| format!(" #{r:02x}{g:02x}{b:02x}"));
+        let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));
-        let state = ended.unwrap_or(if self.pty.is_some() { "running" } else { "hungup" });
+        // No `state` until there is an outcome: the hangup, then the program's end.
+        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n"));
         let pane = [
             ("title", title),
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
             ("size", Some(format!("{} {}\n", screen.cols, screen.rows))),
-            ("cursor", Some(format!("{} {} {shown} {}{colour}\n", at.row, at.col, screen.cursor_shape))),
             ("modes", Some(format!("{}\n", words))),
-            ("state", Some(format!("{state}\n"))),
+            ("state", state),
         ];
-        // Each screen has a folder, the same five names in each: `main` always, `alt` while a program
+        // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 6], alt: bool| {
+        let folder = |names: [&'static str; 5], alt: bool| {
             let files = files::render(term, alt)?;
-            let pictures = files.pictures.iter().filter(|p| p.row < screen.rows).map(placed).collect();
-            let texts = [String::new(), files.lines, files.links, pictures, files.screen, files.styled];
+            let texts = [String::new(), files.lines, files.screen, files.styled, files.cursor];
             Some(names.into_iter().zip(texts.map(Some)))
         };
         let (main, alt) = (folder(MAIN, false), folder(ALT, true));
         // `shown` is a link to the folder of the screen drawn: `alt` is filled before it is
         // turned there, and goes (with all that is in it) after it is turned back.
-        let hist = [("history", Some(String::new())), ("history.styled", Some(String::new()))];
+        let hist = [("history", Some(String::new()))];
         let turn = [("shown", Some(if alt.is_some() { "alt" } else { "main" }.to_string()))];
         let gone = alt.is_none().then_some(("alt", None));
         let files = pane.into_iter().chain(hist).chain(main.into_iter().flatten()).chain(alt.into_iter().flatten());
         let files = files.chain(turn).chain(gone).map(|(name, text)| (name, text.map(String::into_bytes)));
         let absent = |made: io::Result<()>, kind| made.or_else(|e| if e.kind() == kind { Ok(()) } else { Err(e) });
         let write = |name: &str, bytes: Option<&[u8]>| match (name, bytes) {
-            ("history" | "history.styled", Some(_)) => {
-                OpenOptions::new().create(true).append(true).open(name).map(drop)
-            }
+            ("history", Some(_)) => OpenOptions::new().create(true).append(true).open(name).map(drop),
             ("main" | "alt", Some(_)) => absent(fs::create_dir(name), ErrorKind::AlreadyExists),
             ("alt", None) => absent(fs::remove_dir_all(name), ErrorKind::NotFound),
             ("shown", Some(folder)) => {
@@ -677,6 +555,47 @@ impl Holder {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
         }
+        owed.and_then(|()| self.history())?;
+        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
+        if ended.is_some() {
+            write("in", None)?;
+            write("ctl", None)?;
+        }
         Ok(())
     }
+}
+
+/// Ends the line history ends in where it passes 8 MiB, again after each 8 MiB of what follows, in
+/// `owed` (the end of history the emulator gave): a line break the program did not print (marks
+/// count from there), before a character, not in it. Says how many it put in.
+pub(crate) fn end_lines(term: &mut Term, owed: &mut Vec<u8>) -> usize {
+    let mut ended = 0;
+    while let Some(back) = term.open_line().and_then(|open| open.checked_sub(LINE_MAX)).filter(|back| *back > 0) {
+        let first = owed.len().saturating_sub(back);
+        let at = (0..=first).rev().find(|at| owed.get(*at).is_none_or(|byte| byte & 0xC0 != 0x80)).unwrap_or(0);
+        if !term.end_line(owed.len() - at) {
+            break;
+        }
+        owed.insert(at, b'\n');
+        ended += 1;
+    }
+    ended
+}
+
+/// Appends the first `upto` bytes of `text` to `history`, and takes off `text` what was written.
+fn append(text: &mut Vec<u8>, upto: usize) -> io::Result<()> {
+    let mut written = 0;
+    let done = OpenOptions::new().append(true).create(true).open("history").and_then(|mut file| {
+        while let Some(rest) = text.get(written..upto).filter(|rest| !rest.is_empty()) {
+            match file.write(rest) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    text.drain(..written);
+    done
 }

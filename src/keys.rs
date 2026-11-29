@@ -1,27 +1,23 @@
 //! Keys: the bytes a terminal sends, cut into keys with names, and the
 //! default key scripts. A key's name is the name of the file that is run for
-//! it: `C-b` (a directory: a menu), `v`, `up`, `S-h`, `M-left`, `f5`. In a
-//! menu's directory, `.about` names it and `.repeat` keeps it open; a line
-//! `# group: NAME` after a script's caption puts it under that heading.
+//! it: `C-b`, `v`, `up`, `S-h`, `M-left`, `f5`. The default `C-b` runs the
+//! menu script (`lib/menu`) on the folder `C-b.d/`.
 
 /// The scripts written to the keys directory when it does not exist yet.
 macro_rules! scripts {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../keys/", $name)))),*] };
 }
 pub const DEFAULT: &[(&str, &str)] = scripts!(
-    ".new-shell" ".shell" ".empty" ".pick" ".text" ".edit" ".search" ".restore" ".here" ".rename" "C-b/f/s" "C-b/S-c" "C-b/M-c" "C-b/p" "C-b/f/.about" "C-b/f/p" "C-b/f/t" "C-b/C-b" "C-b/a/.about" "C-b/a/k" "C-b/a/n" "C-b/b" "C-b/c" "C-b/d" "C-b/g/.about" "C-b/g/c" "C-b/g/g"
-    "C-b/g/m" "C-b/g/r" "C-b/g/t" "C-b/h" "C-b/j" "C-b/k" "C-b/l" "C-b/m/.about" "C-b/m/.repeat" "C-b/m/h"
-    "C-b/m/l" "C-b/n" "C-b/o" "C-b/r/.about" "C-b/r/.repeat" "C-b/r/h" "C-b/r/j" "C-b/r/k" "C-b/r/l"
-    "C-b/s" "C-b/t/.about" "C-b/t/n" "C-b/v" "C-b/w/.about" "C-b/w/g" "C-b/w/h" "C-b/w/l" "C-b/w/n"
-    "C-b/x/.about" "C-b/x/y"
+    ".new-shell" ".shell" ".empty" ".pick" ".edit" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b" "C-b.d/d"
+    "C-b.d/k" "C-b.d/n" "C-b.d/p" "C-b.d/S-c" "C-b.d/S-p" "C-b.d/w/.about" "C-b.d/w/g" "C-b.d/w/h" "C-b.d/w/l"
+    "C-b.d/w/n" "C-b.d/x/.about" "C-b.d/x/y"
 );
 
 /// The key at the start of `bytes`: how many bytes it is, its name, and what more it says. The
 /// name is empty for a sequence that is no key we know (it is passed on as it is). `None` when more bytes are
 /// needed to tell; with `whole`, no more are coming, and what is there is taken as it stands, but for a character
-/// not all of whose bytes have come: it waits for the next, which is its own or shows that it is none. With
-/// `answers`, the terminal was asked something it answers in a string, and such a string is read as one.
-pub fn next(bytes: &[u8], whole: bool, answers: bool) -> Option<(usize, String, Option<Event>)> {
+/// not all of whose bytes have come: it waits for the next, which is its own or shows that it is none.
+pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, String, Option<Event>)> {
     let first = *bytes.first()?;
     if first == 0x1b {
         return match bytes.get(1) {
@@ -38,18 +34,6 @@ pub fn next(bytes: &[u8], whole: bool, answers: bool) -> Option<(usize, String, 
                 let (name, event) = sequence(&parameters, *bytes.get(end + 2)?);
                 Some((end + 3, name, event))
             }
-            // The terminal's answer to a question asked in a string (what a colour is): not a
-            // key, but ours to read. It ends with BEL or ESC `\\`.
-            Some(b']') if answers => {
-                let bel = bytes.iter().position(|b| *b == 7).map(|at| (at, at + 1));
-                let st = bytes.windows(2).skip(1).position(|pair| pair == b"\x1b\\").map(|at| (at + 1, at + 3));
-                let end = bel.into_iter().chain(st).min();
-                let Some((end, length)) = end else {
-                    let alone = (whole && bytes.len() == 2).then(|| (2, "M-]".to_string(), None));
-                    return alone.or((bytes.len() > 256).then(|| (bytes.len(), String::new(), None)));
-                };
-                Some((length, format!("answer:{}", String::from_utf8_lossy(bytes.get(2..end)?)), None))
-            }
             // The short forms of the arrows, Home, End and F1 to F4. Others (the keypad's) are not keys of ours.
             Some(b'O') => match bytes.get(2) {
                 None => whole.then(|| (2, "M-S-o".into(), None)),
@@ -60,7 +44,7 @@ pub fn next(bytes: &[u8], whole: bool, answers: bool) -> Option<(usize, String, 
             Some(0x1b) if bytes.get(2) == Some(&0x1b) => Some((1, "esc".into(), None)),
             // (With Alt a key is in the old form, of which no more than its name is told.)
             Some(_) => {
-                let (length, name, _) = next(bytes.get(1..)?, whole, false)?;
+                let (length, name, _) = next(bytes.get(1..)?, whole)?;
                 // (Held keys are named in one order, Ctrl, Alt, Shift, whatever form a key came in.)
                 let named = match name.strip_prefix("C-") {
                     _ if name.is_empty() => name,
@@ -135,8 +119,6 @@ fn sequence(parameters: &str, last: u8) -> (String, Option<Event>) {
         (b'y', _) if first.starts_with('?') && parameters.ends_with('$') => {
             return (format!("mode:{}", parameters.trim_start_matches('?').trim_end_matches('$')), None);
         }
-        // Its answer to "which keyboard flags are in force" (the kitty protocol).
-        (b'u', _) if first.starts_with('?') => return (format!("keyboard:{}", first.trim_start_matches('?')), None),
         // A key in that protocol's form: its number is the character it gives with nothing
         // held; after colons may come the character it gives with Shift, and the key of the
         // standard layout in its place.

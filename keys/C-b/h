@@ -1,4 +1,0 @@
-#!/bin/sh
-# focus left
-# group: Focus
-fux layout ./workspace focus left

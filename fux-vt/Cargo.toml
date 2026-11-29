@@ -1,11 +1,11 @@
 [package]
 name = "fux-vt"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2024"
-description = "A terminal emulator: bytes in, a grid of cells out; sixel pictures, sized and cut"
+description = "A terminal emulator: bytes in, a grid of cells out"
 license = "MIT"
 repository = "https://github.com/gold-silver-copper/fux"
-keywords = ["terminal", "vt100", "ansi", "emulator", "sixel"]
+keywords = ["terminal", "vt100", "ansi", "emulator"]
 categories = ["command-line-interface", "parser-implementations"]
 
 [lints]

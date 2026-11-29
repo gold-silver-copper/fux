@@ -1,4 +1,0 @@
-#!/bin/sh
-# split stacked
-# group: Panes
-exec "$(readlink keys)/.new-shell" col

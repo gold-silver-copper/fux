@@ -14,9 +14,9 @@ stop_tree() {
 }
 cleanup() {
   stop_tree "$page"; stop_tree "$timer"
-  for status in "$work"/fux/*/*/status; do
-    [ -f "$status" ] || continue
-    p=$(sed -n 's/^pid //p' "$status"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || :
+  for pid in "$work"/fux/*/*/pid; do
+    [ -f "$pid" ] || continue
+    p=$(cat "$pid"); [ -z "$p" ] || kill -KILL -"$p" 2>/dev/null || :
   done
   rm -rf "$work"
 }
@@ -48,18 +48,18 @@ if [ -e "$work/timed_out" ] || [ "$result" -ne 0 ]; then
   exit 1
 fi
 # What the page says its commands print, they print; and what it started, it removed.
-for said in '^alt$' '^main$' "the main screen's first row is line [0-9][0-9]* of the pane's text" '^exit code 3$' '^state exited 3$' '^agent-demo/ls/ exited 3 : sh -c ls /; exit 3$' '^<<t1:[1-9][0-9]*>>$' ' end 1$' '^/$' '^state killed 15$' '^state exited 2$' \
-  'crash is dead, though its state says running' '^the write to the dead pane came back$' \
-  'something of pane stubborn still runs' '^nothing of it is left$' 'col(row(ls w1) w2)' '│' '^command sh -c pwd; exec sleep 600$'; do
+for said in '^alt$' '^main$' "the main screen's first row is line [0-9][0-9]* of the pane's text" '^exit code 3$' '^state exited 3$' '^<<t1:[1-9][0-9]*>>$' ' end 1$' '^/$' '^state killed 15$' '^state exited 2$' \
+  'crash is dead, though it has no state: state lost' '^the write to the dead pane came back$' \
+  'something of pane stubborn still runs' '^nothing of it is left$' '^bash --norc -i$'; do
   grep -q -- "$said" "$work/out" || { cat "$work/out" >&2; echo "help-agents: no '$said'" >&2; exit 1; }
 done
 if [ -n "$perl" ]; then
-  grep -q '^refused at once$' "$work/out" && grep -q '^crash holds no lock$' "$work/out" || { cat "$work/out" >&2; echo "help-agents: the perl forms" >&2; exit 1; }
+  grep -q '^refused at once$' "$work/out" && grep -q '^crash holds no lock$' "$work/out" && grep -q '^agent-demo/ls/ exited 3$' "$work/out" || { cat "$work/out" >&2; echo "help-agents: the perl forms" >&2; exit 1; }
 fi
 [ -d "$work/fux" ]
 [ ! -e "$work/fux/agent-demo" ]
 [ ! -e "$work/fux/agent-view" ]
 # (And nothing in the session but what the page says a viewer leaves; its keys are where it says.)
-[ -z "$(ls -A "$work/fux" | grep -v -x -e keyboard -e colours)" ]
-[ -x "$work/config/fux/keys/C-b/v" ]
+[ -z "$(ls -A "$work/fux")" ]
+[ -x "$work/config/fux/keys/C-b" ] && [ -x "$work/config/fux/keys/C-b.d/c" ]
 echo "help-agents: ok ($(wc -l < "$work/page.sh" | tr -d ' ') lines run${perl:+, the perl section among them})"

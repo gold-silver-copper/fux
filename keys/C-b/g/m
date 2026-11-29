@@ -1,4 +1,0 @@
-#!/bin/sh
-# one big pane, the rest beside it
-# group: Arrange
-fux layout ./workspace arrange main

@@ -1,4 +1,0 @@
-#!/bin/sh
-# next pane
-# group: Focus
-fux layout ./workspace focus next

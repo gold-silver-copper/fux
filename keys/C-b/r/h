@@ -1,4 +1,0 @@
-#!/bin/sh
-# narrower
-# group: Resize
-fux layout ./workspace size row -5
