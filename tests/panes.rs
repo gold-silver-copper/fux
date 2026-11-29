@@ -3340,6 +3340,46 @@ fn a_start_from_a_directory_that_is_gone_claims_no_name() {
 }
 
 #[test]
+fn a_start_waits_for_a_shared_lock_taken_between_its_claim_and_its_lock() {
+    // A reader that probes a folder the moment it is made holds a shared lock: `fux start` waits for
+    // it to go, and is not refused. A racer takes that lock as soon as the folder is there; where it
+    // lost the race the start is tried again under another name.
+    let session = Session::new("race");
+    fs::create_dir_all(session.0.join("main")).unwrap();
+    for n in 0..500 {
+        let dir = session.0.join(format!("main/r{n}"));
+        let (said, heard) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let end = deadline();
+        let racer = std::thread::spawn(move || {
+            while Instant::now() < end {
+                if let Ok(folder) = fs::File::open(&dir) {
+                    let won = folder.try_lock_shared().is_ok();
+                    said.send(Some(won)).unwrap();
+                    if won {
+                        let _ = released.recv();
+                    }
+                    return;
+                }
+            }
+            said.send(None).unwrap();
+        });
+        let mut start = session.fux();
+        start.args(["start", &format!("r{n}"), "--", "cat"]);
+        let start = std::thread::spawn(move || start.run());
+        let won = heard.recv().unwrap().expect("the folder was never made");
+        let _ = release.send(());
+        racer.join().unwrap();
+        let out = start.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if won {
+            return;
+        }
+    }
+    panic!("the racer never took the lock first");
+}
+
+#[test]
 fn two_files_of_a_pane_that_floods_are_read_as_of_one_moment() {
     // Line n of the pane's text (from 0) is the number n + 1: the screen's first row reads one more
     // than the lines `main/lines` says are before it, if the two files are of one round of writing.
