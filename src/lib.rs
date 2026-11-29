@@ -93,7 +93,7 @@ fn made(workspace: &Path) -> Result<PathBuf, String> {
 
 /// The names fux will not make: `-` (which marks a tab in the layout and is "the one before" to
 /// `fux layout`), the session's files of what the terminal is like, and a workspace's layout.
-const TAKEN: [&str; 4] = ["-", "colours", "keyboard", "layout"];
+const TAKEN: [&str; 2] = ["-", "layout"];
 
 /// A name fux will make: letters, digits, `.`, `_` and `-`, not starting with a dot, and none of `TAKEN`.
 pub fn is_name(name: &str) -> bool {
@@ -141,7 +141,6 @@ pub fn staging(name: &Path) -> PathBuf {
 /// is never to follow a link), nor is a FIFO there waited at.
 pub fn write_new(name: &Path, content: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(name);
-    // (Nobody else's to read or write, whatever the umask: a holder reads `colours` and `keyboard` only so.)
     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(name)?.write_all(content)
 }
 
@@ -184,7 +183,7 @@ pub fn lines(kept: &mut Vec<u8>, read: &[u8], most: usize) -> Vec<Option<String>
 /// `whole`, no more are coming. For a program that has a key of its own on a terminal whose other keys
 /// are a pane's: koh, which leaves a session by one.
 pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
-    let (length, name, event) = keys::next(bytes, whole, false)?;
+    let (length, name, event) = keys::next(bytes, whole)?;
     Some((length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone)))
 }
 

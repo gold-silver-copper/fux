@@ -6,9 +6,7 @@
 
 use crate::layout::{self, Layout, Rect};
 use crate::sys::{self, Winsize};
-use crate::term::{
-    BOLD, Cell, Color, DIM, KEYS, LINKS_LIST_MAX, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files,
-};
+use crate::term::{BOLD, Cell, Color, DIM, LINKS_LIST_MAX, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files};
 use crate::width::Joiner;
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
@@ -44,7 +42,7 @@ type Entry = (String, String, String);
 /// whether its window has the keys, each tile's `generation` file (as `Pane::seen`: a holder writes
 /// it anew last in each round of writing, after every file it changed) and whether its holder lives,
 /// and the focused pane's `clipboard` file.
-type From = (String, Option<String>, String, (bool, u8, bool, (u16, u16)), Vec<(Stamp, bool)>, Stamp);
+type From = (String, Option<String>, String, (bool, bool, (u16, u16)), Vec<(Stamp, bool)>, Stamp);
 
 /// What the viewer knows of a pane: its last screen, read from the file.
 #[derive(Default)]
@@ -138,8 +136,8 @@ struct View {
     /// The open menu: its directory and its entries.
     menu: Option<(PathBuf, Vec<Entry>)>,
     message: String,
-    /// The kitty keyboard flags the terminal takes, of those fux passes on.
-    keyboard: u8,
+    /// While waiting for the device attributes reply, even a lone ESC may start an answer.
+    asking: Option<Instant>,
     /// The addresses of the links of the last frame: a cell's `link` in `front` less one is its
     /// place here. Each frame makes its own, of its tiles' panes' addresses in turn.
     links: Vec<String>,
@@ -155,9 +153,6 @@ struct View {
     /// this viewer has not shown on a focused pane yet. And when all were last looked at.
     notices: HashMap<String, (Stamp, bool)>,
     looked: Option<Instant>,
-    /// While the terminal is still being asked what it is like: since when, and the colours it
-    /// has told of.
-    colours: Option<(Instant, String)>,
     cursor: String,
     /// The colour this viewer gave its terminal's cursor, if any: the focused pane's own.
     cursor_colour: Option<[u8; 3]>,
@@ -203,10 +198,8 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
 /// by its folder, `SESSION/WORKSPACE/PANE`: the pane fills the terminal, and no `layout` is read or
 /// written. It has no keys of its own: every key is the pane's, and what its `ctl` takes is `quit`.
 ///
-/// It asks the terminal nothing, so no answer can come late, to another viewer or as typed text:
-/// `keyboard` is the kitty keyboard flags
-/// the terminal takes (0: it does not know the protocol), and `colours` and `keyboard` in the
-/// session are whoever knows them's to write. What a terminal sends that looks like an answer
+/// It asks the terminal nothing, so no answer can come late, to another viewer or as typed text.
+/// What looks like an answer
 /// was typed there, as on any terminal, and goes to the pane as it came.
 ///
 /// All that is typed is one stream in its order, a key's release and a focus report in their
@@ -218,14 +211,14 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
 ///
 /// It ends when the pane's holder has, once the last screen is drawn, and writes nothing when it
 /// leaves: whoever has the terminal puts it back (`LEAVING`), and must be able to without it.
-pub fn view_pane(pane: PathBuf, keyboard: u8) -> Result<(), String> {
+pub fn view_pane(pane: PathBuf) -> Result<(), String> {
     let name = |folder: &Path| folder.file_name()?.to_str().filter(|name| is_name(name)).map(String::from);
     let named = || Some((pane.parent()?.parent()?.to_path_buf(), name(pane.parent()?)?, name(&pane)?));
     let (session, workspace, only) = named().ok_or("view_pane takes a pane's folder, SESSION/WORKSPACE/PANE")?;
-    show(session, workspace, PathBuf::new(), Some((only, keyboard)))
+    show(session, workspace, PathBuf::new(), Some(only))
 }
 
-fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String, u8)>) -> Result<(), String> {
+fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<String>) -> Result<(), String> {
     let tty = io::stdin().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("standard input: {e}"))?;
     let size = sys::winsize(&tty).map_err(|_| NO_TERMINAL)?;
     // What is made is the owner's alone; what is there already is left as it is.
@@ -271,7 +264,8 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
     let mut view = View {
         session,
         workspace,
-        only: only.as_ref().map(|(name, _)| name.clone()),
+        asking: only.is_none().then(Instant::now),
+        only,
         over: false,
         keys,
         tty,
@@ -287,14 +281,12 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         pause: false,
         menu: None,
         message: String::new(),
-        keyboard: 0,
         links: Vec::new(),
         down: Vec::new(),
         joins: None,
         told_focus: None,
         notices: HashMap::new(),
         looked: None,
-        colours: Some((Instant::now(), String::new())),
         cursor: String::new(),
         cursor_colour: None,
         modes: String::new(),
@@ -311,26 +303,8 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         own,
         ctl_line: Vec::new(),
     };
-    // The alternate screen and pastes marked. On the way the
-    // terminal is asked whether it takes the kitty keyboard protocol: flags are set with the old
-    // ones kept (to give back at the end), read back, and put to none until a pane asks.
-    // The terminal is asked once what its colours are (the two it draws with, its cursor's and its palette),
-    // and last of all what it is: its answer to that ends the wait for the others.
-    // (First a link is closed: whatever ran before may have left one open, and no cell here is part of it.)
-    const START: &str = "\x1b]8;;\x1b\\\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l";
-    const ASKS: &str = "\x1b[>31u\x1b[?u\x1b[=0u\x1b[?2027$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\";
-    match only {
-        // (A viewer of one pane was told, and asks nothing: the flags are set aside for it to set
-        // if the terminal takes any.)
-        Some((_, keyboard)) => {
-            (view.colours, view.keyboard) = (None, keyboard & KEYS);
-            view.write(START.to_string() + if view.keyboard != 0 { "\x1b[>u" } else { "" });
-        }
-        None => {
-            let asked: String = (0..=255).map(|n| format!("\x1b]4;{n};?\x1b\\")).collect();
-            view.write(START.to_string() + ASKS + &asked + "\x1b[c");
-        }
-    }
+    const START: &str = "\x1b]8;;\x1b\\\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u";
+    view.write(START.to_string() + if view.only.is_some() { "" } else { "\x1b[?2027$p\x1b[c" });
     let result = view.run(&ctl, &wrote);
     // The keys leave with the viewer: a key that is down in a pane is let go there.
     view.leave(None);
@@ -423,11 +397,6 @@ impl View {
                 self.unwritten = self.unwritten.saturating_sub(n);
                 active = Instant::now();
             }
-            // The terminal is given ten seconds (a slow line) to say what it is like: after
-            // that a string from it is no answer any more, and what it said is written down.
-            if self.colours.as_ref().is_some_and(|(since, _)| since.elapsed() > Duration::from_secs(10)) {
-                self.told();
-            }
             // (Keys wait for the first look at a workspace: one with no pane gets its shell there, and they are its.)
             if !self.waiting() && self.unsent.is_empty() && !self.carry.is_empty() && self.looked.is_some() {
                 // When the terminal sent nothing more for a moment, a lone ESC is the Escape key.
@@ -508,10 +477,11 @@ impl View {
                 at += END.len();
                 continue;
             }
-            // While the terminal is being asked what it is like, its answers may come in pieces:
-            // nothing is taken for a key until it is whole, and a string is an answer.
-            let asking = self.colours.is_some();
-            let Some((length, name, event)) = keys::next(rest, whole && !asking, asking) else { break };
+            let Some((length, name, event)) =
+                keys::next(rest, whole && !self.asking.is_some_and(|since| since.elapsed() < Duration::from_secs(10)))
+            else {
+                break;
+            };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
             match name.split_once(':').unwrap_or((&name, "")) {
@@ -526,18 +496,11 @@ impl View {
                 ("mouse", report) => self.mouse(report),
                 // (One pane's viewer asked its terminal nothing: what looks like an answer is a key as
                 // any other, the pane's.)
-                ("terminal" | "answer" | "keyboard" | "mode", _) if self.only.is_some() => {
-                    self.key(&name, raw, event, &layout)
-                }
+                ("terminal" | "mode", _) if self.only.is_some() => self.key(&name, raw, event, &layout),
+                // (It was asked last: its answer ends the wait for the one about mode 2027.)
                 ("terminal", _) => {
-                    // It was asked last: the colours the terminal told of before it are all it
-                    // will tell. They go into the session's `colours` file, from which every
-                    // pane's program is answered; the viewer that wrote last is believed.
-                    self.told();
+                    self.asking = None;
                 }
-                ("answer", answer) => self.colour(answer),
-                // The terminal takes the kitty keyboard protocol, and these of the flags it was asked for.
-                ("keyboard", flags) => self.keyboard = flags.parse::<u8>().unwrap_or(0) & KEYS,
                 // The window's own focus: for the pane that has the keys, if it asked to be told.
                 ("focus", way) => {
                     // (To the pane that was told it has the keys, whichever the layout names by now, if it still asks.)
@@ -565,45 +528,6 @@ impl View {
         }
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
-    }
-
-    /// The terminal's answer about a colour (`11;rgb:1c1c/1c1c/1c1c`, `4;1;rgb:cc/00/00`): a
-    /// line for the `colours` file, if it was asked and the answer is one.
-    fn colour(&mut self, answer: &str) {
-        let Some((which, value)) = answer.split_once(";rgb:") else { return };
-        let name = match which.split_once(';') {
-            None if which == "10" => "foreground".to_string(),
-            None if which == "11" => "background".to_string(),
-            None if which == "12" => "cursor".to_string(),
-            Some(("4", index)) if index.parse::<u8>().is_ok_and(|n| n.to_string() == index) => index.to_string(),
-            _ => return,
-        };
-        // Three parts of one to four hex digits each, of which the first eight bits are kept,
-        // or it is no answer; and no more is kept than was asked.
-        if let (Some((_, told)), Some([r, g, b])) = (&mut self.colours, crate::term::colour(&format!("rgb:{value}")))
-            && told.len() < 8 << 10
-        {
-            told.push_str(&format!("{name} #{r:02x}{g:02x}{b:02x}\n"));
-        }
-    }
-
-    /// The terminal has said all it will of what it is like (it answered the last question, or
-    /// ten seconds went by): the colours it told of go into the session's `colours` file, from
-    /// which every pane's program is answered (if it told of none, the file is left as it is),
-    /// and the keyboard flags it takes (none, if it did not say) into `keyboard`: a program in
-    /// a pane that asks is told no more than that. Each is written whole under a name of this
-    /// viewer's own and then given its name, so of two viewers the last to write is believed.
-    fn told(&mut self) {
-        let Some((_, told)) = self.colours.take() else { return };
-        let files = [("colours", told), ("keyboard", format!("{}\n", self.keyboard))];
-        for (name, text) in files.into_iter().filter(|(name, text)| *name == "keyboard" || !text.is_empty()) {
-            let own = self.session.join(format!(".{name}.{}", std::process::id()));
-            let written = crate::write_new(&own, text.as_bytes());
-            if let Err(e) = written.and_then(|()| fs::rename(&own, self.session.join(name))) {
-                let _ = fs::remove_file(&own);
-                self.message = format!("cannot write {}: {e}", self.session.join(name).display());
-            }
-        }
     }
 
     /// Tells the pane that has the keys so, if it asked to be told (mode 1004), and the one
@@ -1033,7 +957,7 @@ impl View {
         self.over = self.only.is_some() && panes.iter().all(|(_, held)| !held);
         let clipboard = self.focus.as_ref().and_then(|name| fs::metadata(directory.join(name).join("clipboard")).ok());
         let clipboard = clipboard.map(stamp);
-        let terminal = (self.joins.is_some(), self.keyboard, self.window, cell_size);
+        let terminal = (self.joins.is_some(), self.window, cell_size);
         let message = self.message.clone();
         let from = (printed, wrong.clone(), message, terminal, panes, clipboard);
         if out.is_empty() && self.menu.is_none() && self.from.as_ref() == Some(&from) {
@@ -1165,7 +1089,7 @@ impl View {
                 }
                 // And tells keys as that program asked (the kitty protocol), if the terminal can.
                 if live {
-                    keys = pane.screen.keys() & self.keyboard;
+                    keys = pane.screen.keys();
                 }
             }
         }
@@ -1306,9 +1230,7 @@ impl View {
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
         self.leave(self.focus.as_ref().map(|name| directory.join(name)).as_deref());
-        if self.keyboard != 0 {
-            cursor.push_str(&format!("\x1b[={keys}u"));
-        }
+        cursor.push_str(&format!("\x1b[={keys}u"));
         let mut style = None;
         let mut at = None;
         // The link the terminal has open (OSC 8) is changed here alone, and only to another.

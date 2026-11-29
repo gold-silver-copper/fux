@@ -49,7 +49,7 @@ About 7,280 production lines (`./sizes.sh`).
 What the library exports, for a program that carries fux (koh; D124): `fux::command(args)`, one command
 line of fux's from its command's word on (`fux::main()` is that with the process's own arguments; the
 carrier's own first word `hold` goes to it too, as `start` runs the program it is in with that word);
-`fux::view(session, workspace, keys)`, the viewer, and `fux::view_pane(pane, keyboard)`, the viewer
+`fux::view(session, workspace, keys)`, the viewer, and `fux::view_pane(pane)`, the viewer
 of one pane for a terminal that is elsewhere: it asks nothing, has no keys, drops nothing that is typed and
 puts nothing back (D128; `fux::LEAVING` is what puts a terminal back, and `fux::key` names a key as the
 viewer would, for the carrier's own); `fux::FORMAT`, the number of the pane folder's format

@@ -17,8 +17,7 @@ START A PANE
     P=$(fux start agent-demo/job -- sh)       # workspace agent-demo, pane job: prints $D/agent-demo/job
     ls "$D" "$D/agent-demo"                   # workspaces; the panes of one
 NAME is WORKSPACE/PANE (or PANE alone: the workspace main, ALSO WHEN YOU TYPE IT IN A PANE OF
-ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not -, layout,
-colours or keyboard; a PANE given as --out alone is the option: write main/--out for a pane of
+ANOTHER WORKSPACE). Letters, digits, . _ - only, 64 at most, no dot first, and not - or layout; a PANE given as --out alone is the option: write main/--out for a pane of
 that name. (A workspace may be a directory's path instead, one that begins with / or
 . : `fux start /some/where/job` puts the pane in /some/where, a session or not, and
 `fux start ./job` MAKES THE PANE'S FOLDER IN THE DIRECTORY YOU ARE IN. What is printed is the
@@ -306,8 +305,7 @@ and its tab is marked; a viewer in a pane has that in its own pane's `notice`, a
 (`N broad: look here`; a bell is passed on as a bell, so there it is the number alone).
 From inside a pane, to the pane's own ctl: its directory is what whoever started the program
 told it, or what .here prints: printf 'notify %s\n' done > "$(sh ~/.config/fux/keys/.here)/ctl".
-A viewer writes in the session `keyboard` and, only if its terminal answered, `colours`
-(what its terminal can do; harmless, left behind), its key scripts in $XDG_CONFIG_HOME/fux/keys,
+A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
 else ~/.config/fux/keys (or the directory named: fux view WORKSPACE KEYS), and while it runs a folder
 `.view.PID` in the session (its FIFO `ctl` among what is in it: `quit` written there ends it).
 

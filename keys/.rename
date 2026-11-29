@@ -19,7 +19,7 @@ fail "usage: .rename WORKSPACE OLD NEW" unless @ARGV == 3;
 my ($w, $old, $new) = @ARGV;
 for my $name ($old, $new) {   # (what fux takes for a pane's name)
     fail "'$name' is not a pane's name"
-        unless $name =~ /\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\z/ && $name !~ /\A(-|layout|colours|keyboard)\z/;
+        unless $name =~ /\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\z/ && $name !~ /\A(-|layout)\z/;
 }
 open(my $lock, '<', $w) or fail "$w: $!";
 flock($lock, LOCK_EX) or fail "$w: $!";

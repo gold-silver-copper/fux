@@ -59,8 +59,6 @@ struct Holder {
     /// How many rounds of writing had a notice: the number in the `notice` file.
     noticed: u32,
     ctl_line: Vec<u8>,
-    /// Which `colours` and `keyboard` of the session were read last.
-    told: (crate::Stamp, crate::Stamp),
     logged: usize,
 }
 
@@ -127,7 +125,6 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         generation: 0,
         noticed: 0,
         ctl_line: Vec::new(),
-        told: (None, None),
         logged: 0,
     };
     holder.term.told().name = format!("{} {}", crate::TERM_PROGRAM, env!("CARGO_PKG_VERSION"));
@@ -392,45 +389,11 @@ impl Holder {
         }
     }
 
-    /// Reads what the terminal outside is like, if it has changed. It is in two files of the
-    /// session, if a viewer (or a person) wrote them: `colours`, and `keyboard` (the flags of
-    /// the kitty protocol that terminal takes, a number). 16 KiB of each at most. The session is
-    /// the folder two above the pane's, which is where the holder stands, wherever it is moved.
-    fn told(&mut self) {
-        let own =
-            |path: &str| fs::metadata(path).is_ok_and(|d| d.is_dir() && d.uid() == sys::uid() && d.mode() & 0o022 == 0);
-        let trusted = own("..") && own("../..");
-        for (name, known) in [("colours", &mut self.told.0), ("keyboard", &mut self.told.1)] {
-            // (A file of this user's that nobody else writes to, in folders nobody else writes to,
-            // read from the descriptor checked: a pane started in `/tmp` is not told by another
-            // user's files.)
-            let file = trusted.then(|| sys::open(Path::new("../..").join(name), false).ok()).flatten().and_then(|f| {
-                let meta = f.metadata().ok()?;
-                let own = meta.is_file() && meta.uid() == sys::uid() && meta.mode() & 0o022 == 0;
-                own.then_some((f, crate::stamp(meta)))
-            });
-            let stamp = file.as_ref().map(|(_, stamp)| *stamp);
-            if stamp != *known {
-                let text = file.map_or_else(String::new, |(file, _)| {
-                    String::from_utf8_lossy(&crate::read(Ok(file), 16 << 10).0).into_owned()
-                });
-                *known = stamp;
-                match name {
-                    "colours" => files::parse_colours(&text, self.term.told()),
-                    _ => self.term.told().keyboard = text.trim().parse().unwrap_or(0),
-                }
-            }
-        }
-    }
-
     /// Feeds the emulator one read of what the program wrote, of no more bytes than are `left`, and takes
     /// them from that; says whether there were any.
     fn read_program(&mut self, buffer: &mut [u8], left: &mut usize) -> bool {
         let buffer = buffer.get_mut(..(*left).min(buffer.len())).unwrap_or_default();
         let Some(n @ 1..) = self.pty.as_ref().and_then(|(m, _)| (&*m).read(buffer).ok()) else { return false };
-        // What the colours are is in the session's `colours` file, two folders up, if a viewer
-        // (or a person) wrote one: read again when it has changed, 16 KiB of it at most.
-        self.told();
         self.term.feed(buffer.get(..n).unwrap_or(&[]));
         self.collect(READ_BUDGET);
         *left = left.saturating_sub(n);

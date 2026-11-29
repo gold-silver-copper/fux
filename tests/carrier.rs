@@ -24,10 +24,8 @@ fn main() -> ExitCode {
     match words.first().and_then(|word| word.to_str()) {
         Some("fux") => fux::command(words.into_iter().skip(1)),
         Some("hold") => fux::command(words),
-        // (As koh has it for a terminal at the far end of a link: one pane, and the keyboard's
-        // flags that terminal takes.)
         Some("show") => match words.get(1..) {
-            Some([pane]) if fux::view_pane(pane.into(), 5).is_ok() => ExitCode::SUCCESS,
+            Some([pane]) if fux::view_pane(pane.into()).is_ok() => ExitCode::SUCCESS,
             _ => ExitCode::FAILURE,
         },
         _ => ExitCode::from(2),
@@ -296,9 +294,6 @@ fn shows(me: &Path, root: &Path) -> Result<(), String> {
     until("two printed", || read(&two.join("shown/screen")).contains("another"))?;
     let mut shown = Shown::of(me, root, &pane)?;
     let first = shown.draws(|drawn| drawn.contains("shown"));
-    // It draws that pane on the alternate screen, and sets the keyboard's flags aside as one that
-    // was told the terminal takes some; it asks nothing: not what the terminal is, its colours, its
-    // keyboard or a mode. And of the workspace's other pane it draws nothing.
     check(
         first.contains("shown") && first.contains("\x1b[?1049h\x1b[2J") && first.contains("\x1b[>u"),
         format!("{first:?}"),
@@ -315,8 +310,7 @@ fn shows(me: &Path, root: &Path) -> Result<(), String> {
     let tell = |line: &[u8]| fuxix::open(&ctl, true).and_then(|mut ctl| ctl.write_all(line)).map_err(|e| e.to_string());
     tell(b"workspace elsewhere\nsome words\n")?;
     // Nothing was written of the terminal or of a layout, and it has no keys anywhere.
-    let made =
-        ["work/layout", "colours", "keyboard", "keys", "fux/keys"].into_iter().find(|name| root.join(name).exists());
+    let made = ["work/layout", "keys", "fux/keys"].into_iter().find(|name| root.join(name).exists());
     check(made.is_none(), format!("the viewer made {made:?}"))?;
     // The pane ends, and the viewer with it, by itself: with the last screen drawn, and nothing
     // written after it (whoever has the terminal puts it back).
@@ -338,7 +332,6 @@ fn shows(me: &Path, root: &Path) -> Result<(), String> {
 /// flag 2). While the paste waits the program asks to be told of the focus, and is: behind what
 /// waits, not in place of it.
 fn types(me: &Path, root: &Path) -> Result<(), String> {
-    std::fs::write(root.join("keyboard"), "31\n").map_err(|e| e.to_string())?;
     // (It reads a piece every two milliseconds: slower than a viewer has what is typed.)
     let slowly = "while (sysread(STDIN, $b, 4096)) { syswrite(STDOUT, $b); select(undef, undef, undef, 0.002) }";
     let reads = format!(

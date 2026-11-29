@@ -212,7 +212,6 @@ fn what_a_program_writes_never_puts_a_control_code_of_its_own_in_a_file() {
 #[test]
 fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     let mut pane = Term::new(4, 2);
-    files::parse_colours("foreground #d0d0d0\nbackground #1c1c1c\n1 #cc0000\n", &mut pane.told);
     let answers = |pane: &mut Term, asks: &str| {
         pane.feed(asks.as_bytes());
         String::from_utf8(pane.take(0).reply).unwrap().replace("\x1b]", " ").replace('\x07', "")
@@ -281,7 +280,7 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     // Given back one by one (104 with numbers, 110, 111, 112), a colour is the terminal's again.
     let asks = "\x1b]4;1;?;2;?;3;?\x07\x1b]10;?;?;?\x07";
     let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07\x1b]112\x07{asks}"));
-    assert_eq!(told, " 4;1;rgb:cccc/0000/0000 4;2;rgb:1111/2222/3333 10;rgb:f0f0/8080/0000 11;rgb:1c1c/1c1c/1c1c");
+    assert_eq!(told, " 4;2;rgb:1111/2222/3333 10;rgb:f0f0/8080/0000");
     assert_eq!(pane.cursor_colour(), None);
     assert_eq!(
         pane.styled().lines().next(),
@@ -294,14 +293,11 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
         answers(&mut pane, &(all + "\x1b]4;255;?;44;?\x07")),
         " 4;255;rgb:0000/0000/ffff 4;44;rgb:0000/0000/2c2c"
     );
-    assert_eq!(
-        answers(&mut pane, &format!("\x1b]104\x07\x1b]110\x07{asks}")),
-        " 4;1;rgb:cccc/0000/0000 10;rgb:d0d0/d0d0/d0d0 11;rgb:1c1c/1c1c/1c1c"
-    );
+    assert_eq!(answers(&mut pane, &format!("\x1b]104\x07\x1b]110\x07{asks}")), "");
     assert_eq!(pane.styled(), before);
     // A full reset gives back all of them.
     let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1b]12;#000003\x07\x1bc{asks}"));
-    assert_eq!(told, " 4;1;rgb:cccc/0000/0000 10;rgb:d0d0/d0d0/d0d0 11;rgb:1c1c/1c1c/1c1c");
+    assert_eq!(told, "");
     assert_eq!((pane.styled(), pane.cursor_colour()), ("\n\n".to_string(), None));
     // A row that leaves the screen is in the history with colours as it was on the screen then,
     // and stays so: one that left before a colour was set, two after (a row of plain text among
@@ -1166,7 +1162,6 @@ fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_
     assert_eq!((base64_decode("AA="), base64_decode("AB=="), base64_decode("b2xk=")), (None, None, None));
     assert_eq!((base64_decode("AB"), base64_decode("AAB"), base64_decode("b2xkb2xk")), (None, None, None));
     let mut flags = Term::new(4, 1);
-    flags.told.keyboard = crate::KEYS;
     flags.feed(b"\x1b[=65536u\x1b[?u\x1b[=65535u\x1b[?u");
     assert_eq!(flags.take(0).reply, b"\x1b[?0u\x1b[?31u");
     // A row that goes on in the next keeps the blank at its end, in both screens; when what a

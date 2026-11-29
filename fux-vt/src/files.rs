@@ -1,12 +1,12 @@
-//! The pane-file codec: turning a terminal's screens, modes, links, marks and
-//! host colours into the text formats fux writes to a pane folder, and reading
+//! The pane-file codec: turning a terminal's screens, modes, links and marks
+//! into the text formats fux writes to a pane folder, and reading
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
 use crate::width::Joiner;
 use crate::{
     BACKGROUND, Cell, Color, FOREGROUND, LINKS_LIST_MAX, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style,
-    Term, colour, continues, text_cells, with_next,
+    Term, continues, text_cells, with_next,
 };
 use std::fmt::Write as _;
 
@@ -110,35 +110,6 @@ pub fn marks(term: &Term) -> String {
         let _ = writeln!(out, "{}", exit.map_or(String::new(), |code| format!(" {code}")));
     }
     out
-}
-
-/// Parses a session `colours` file (`foreground #rrggbb`, `background #rrggbb`, `cursor #rrggbb`,
-/// or `0..255 #rrggbb`; last line for each name wins, and an invalid colour clears it) into `told`.
-pub fn parse_colours(text: &str, told: &mut crate::Told) {
-    told.fg = None;
-    told.bg = None;
-    told.cursor = None;
-    told.palette.clear();
-    for line in text.lines() {
-        let mut words = line.split_whitespace();
-        let Some(name) = words.next() else { continue };
-        let rgb = words.next().filter(|value| value.len() == 7).and_then(colour);
-        match name {
-            "foreground" => told.fg = rgb,
-            "background" => told.bg = rgb,
-            "cursor" => told.cursor = rgb,
-            index => {
-                if let Ok(slot) = index.parse::<u8>()
-                    && slot.to_string() == index
-                {
-                    match rgb {
-                        Some(rgb) => _ = told.palette.insert(slot, rgb),
-                        None => _ = told.palette.remove(&slot),
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// A wrapped row keeps its trailing spaces, except for a wide character's padding cell.

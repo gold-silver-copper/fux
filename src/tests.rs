@@ -6,76 +6,23 @@ use crate::layout::{Layout, Rect, parse};
 use crate::term::{Term, files};
 
 /// The key at the start of the bytes, as the one parser tells it: how long it is and its name.
-fn next(bytes: &[u8], whole: bool, answers: bool) -> Option<(usize, String)> {
-    crate::keys::next(bytes, whole, answers).map(|(length, name, _)| (length, name))
-}
-
-fn term(cols: usize, rows: usize, bytes: &str) -> Term {
-    let mut term = Term::new(cols, rows);
-    term.feed(bytes.as_bytes());
-    term
+fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
+    crate::keys::next(bytes, whole).map(|(length, name, _)| (length, name))
 }
 
 #[test]
-fn a_question_about_a_colour_is_answered_from_what_was_told_and_never_made_up() {
-    // Told nothing, the terminal says nothing: the answer to the next question comes alone.
-    let asks = "\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;1;?;7;?;300;?\x1b\\\x1b[c";
-    let da = "\x1b[?62;22c".to_string();
-    assert_eq!(String::from_utf8(term(20, 2, asks).take(0).reply).unwrap(), da);
-    // Told, it answers in the order asked, each answer ended as its question was, and is silent
-    // about what it was not told (a palette entry, a number that is no entry).
-    let mut told = Term::new(20, 2);
-    files::parse_colours("foreground #d0d0d0\nbackground #1c1c1c\n1 #cc0000\nnonsense\n", told.told());
-    told.feed(asks.as_bytes());
-    let answers = "\x1b]11;rgb:1c1c/1c1c/1c1c\x07\x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\\x1b]4;1;rgb:cccc/0000/0000\x1b\\";
-    assert_eq!(String::from_utf8(told.take(0).reply).unwrap(), answers.to_string() + &da);
-    // `10` with two parts asks for the foreground and then the background, and `11`'s second
-    // part for the cursor's colour, which is told if there is a line for it; a line that is no
-    // colour (not six hex digits) is no answer.
-    told.feed(b"\x1b]10;?;?\x07\x1b]11;?;?\x07");
-    let both = "\x1b]10;rgb:d0d0/d0d0/d0d0\x07\x1b]11;rgb:1c1c/1c1c/1c1c\x07\x1b]11;rgb:1c1c/1c1c/1c1c\x07";
-    assert_eq!(String::from_utf8(told.take(0).reply).unwrap(), both);
-    told.told().cursor = Some([0xff, 0x80, 0x00]);
-    told.feed(b"\x1b]12;?\x07");
-    assert_eq!(String::from_utf8(told.take(0).reply).unwrap(), "\x1b]12;rgb:ffff/8080/0000\x07");
-    files::parse_colours("background #+12345\nforeground #d0d0d\n7 cc0000\n", told.told());
-    told.feed(b"\x1b]11;?\x07\x1b]10;?\x07\x1b]4;7;?\x07");
-    assert!(told.take(0).reply.is_empty());
-    // A person's file: blanks do not matter, capitals neither, and of two lines for a colour the last counts.
-    files::parse_colours("background #000000\n  background\t#FDF6E3  # paper\r\n", told.told());
-    told.feed(b"\x1b]11;?\x07");
-    assert_eq!(String::from_utf8(told.take(0).reply).unwrap(), "\x1b]11;rgb:fdfd/f6f6/e3e3\x07");
-    assert_eq!(files::render(&told, false).map_or(String::new(), |files| files.screen), "\n\n");
-    // The viewer reads its terminal's answers as answers, not as keys.
-    assert_eq!(
-        next(b"\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\x", false, true),
-        Some((25, "answer:11;rgb:1c1c/1c1c/1c1c".into()))
-    );
-    assert_eq!(next(b"\x1b]4;1;rgb:cc/00/00\x07", false, true), Some((19, "answer:4;1;rgb:cc/00/00".into())));
-    // An answer that comes in pieces waits for its end; when nothing was asked, Alt-] is a key at once.
-    assert_eq!((next(b"\x1b]11;rgb:1c", false, true), next(b"\x1b]", false, true)), (None, None));
-    assert_eq!(next(b"\x1b]x\x07", false, false), Some((2, "M-]".into())));
+fn terminal_mode_and_focus_reports_are_not_keys() {
+    assert_eq!(next(b"\x1b]x\x07", false), Some((2, "M-]".into())));
     // The viewer reads its terminal's answer about a mode as an answer.
-    assert_eq!(next(b"\x1b[?2027;2$y", false, false), Some((11, "mode:2027;2".into())));
+    assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "mode:2027;2".into())));
     // And its window's gain and loss of the keys as that, not as a key.
-    assert_eq!(next(b"\x1b[Ox", false, false), Some((3, "focus:O".into())));
+    assert_eq!(next(b"\x1b[Ox", false), Some((3, "focus:O".into())));
 }
 
 #[test]
-fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_terminal_takes() {
-    // With no terminal known to take the protocol, the answer is 0 whatever was asked, and a
-    // program that was told so is not given the flags later, when a terminal that takes them
-    // comes: what it was told stays true until it asks again.
-    let mut early = term(9, 2, "\x1b[>1u\x1b[?u");
-    early.told().keyboard = crate::term::KEYS;
-    early.feed(b"\x1b[?u");
-    assert_eq!((early.take(0).reply.as_slice(), early.shown().keys()), (&b"\x1b[?0u\x1b[?0u"[..], 0));
-    early.feed(b"\x1b[=1u\x1b[?u");
-    early.told().keyboard = 0;
-    assert_eq!((early.take(0).reply.as_slice(), early.shown().keys()), (&b"\x1b[?1u"[..], 1));
+fn a_program_says_how_it_wants_keys_told() {
     let asked = |bytes: &str| {
         let mut term = Term::new(9, 2);
-        term.told().keyboard = crate::term::KEYS;
         term.feed(bytes.as_bytes());
         (String::from_utf8(term.take(0).reply).unwrap(), files::modes(&mut term))
     };
@@ -87,14 +34,9 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
     assert_eq!(asked("\x1b[>1u\x1b[?1049h\x1b[?u\x1b[>4u\x1b[?u\x1b[?1049l\x1b[?u").0, "\x1b[?0u\x1b[?4u\x1b[?1u");
     // All five of the protocol's flags can be in force, and no number past them.
     assert_eq!(asked("\x1b[>31u\x1b[?u\x1b[=256u\x1b[?u\x1b[=127u\x1b[?u").0, "\x1b[?31u\x1b[?0u\x1b[?31u");
-    // A flag the terminal that sends the keys lacks is not in force, and the program is told so.
-    let mut lacking = Term::new(4, 1);
-    lacking.told().keyboard = 5;
-    lacking.feed(b"\x1b[>31u\x1b[?u\x1b[=2;2u\x1b[?u");
-    assert_eq!(lacking.take(0).reply, b"\x1b[?5u\x1b[?5u");
     // What a key's sequence says beyond its name: which key, pressed, held or let go, and
     // whether it is a modifier by itself. Bytes in the old form say none of it.
-    let event = |raw: &[u8]| crate::keys::next(raw, true, false).and_then(|(.., event)| event);
+    let event = |raw: &[u8]| crate::keys::next(raw, true).and_then(|(.., event)| event);
     assert_eq!(event(b"\x1b[97;1:3u"), Some(((97, b'u'), None, 3, false)));
     assert_eq!(event(b"\x1b[98;5u"), Some(((98, b'u'), None, 1, false)));
     assert_eq!(event(b"\x1b[97:65;2:2;65u"), Some(((97, b'u'), Some((65, b'u')), 2, false)));
@@ -103,8 +45,8 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
     assert_eq!(event(b"\x1b[57358u"), Some(((57358, b'u'), None, 1, true)));
     // A key with much text is one key, also when it comes in two pieces.
     let long = format!("\x1b[97;;{}", "97:".repeat(24));
-    assert_eq!(next(long.as_bytes(), false, false), None);
-    assert_eq!(next(format!("{long}97u").as_bytes(), false, false), Some((long.len() + 3, "a".into())));
+    assert_eq!(next(long.as_bytes(), false), None);
+    assert_eq!(next(format!("{long}97u").as_bytes(), false), Some((long.len() + 3, "a".into())));
     assert_eq!(event(b"\x1b[57441;2u"), Some(((57441, b'u'), None, 1, true)));
     assert_eq!(event(b"\x1b[1;5:3A"), Some(((1, b'A'), None, 3, false)));
     assert_eq!(
@@ -112,7 +54,7 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
         (Some(((97, b'u'), None, 1, false)), None, None)
     );
     // Text with no key (number 0, the text after it) is no key: nothing is down, nothing to let go.
-    assert_eq!((event(b"\x1b[0;;229u"), next(b"\x1b[0;;229u", true, false)), (None, Some((9, String::new()))));
+    assert_eq!((event(b"\x1b[0;;229u"), next(b"\x1b[0;;229u", true)), (None, Some((9, String::new()))));
     // Going back takes a count: none given is one, 0 is none.
     assert_eq!(asked("\x1b[=4u\x1b[>1u\x1b[<0u\x1b[?u\x1b[<u\x1b[?u").0, "\x1b[?1u\x1b[?4u");
     // What is kept aside is bounded at 16: of 17, the oldest (4) is gone, and the 16 come back in turn.
@@ -129,7 +71,7 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
     }
     assert!(!asked("x").1.contains("keys"));
     // The viewer still finds its keys in that protocol's forms, and tells apart what the old forms cannot.
-    let name = |bytes: &str| next(bytes.as_bytes(), true, false).map(|(length, name)| (length == bytes.len(), name));
+    let name = |bytes: &str| next(bytes.as_bytes(), true).map(|(length, name)| (length == bytes.len(), name));
     for (bytes, key) in [
         ("\x1b[98;5u", "C-b"),
         ("\x1b[105;5u", "C-i"),
@@ -145,7 +87,6 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
         ("\x1b[3;133~", "C-delete"),
         ("\x1b[97;9u", ""),
         ("\x1b[57441u", ""),
-        ("\x1b[?5u", "keyboard:5"),
         // A key has one name, in the old form and in the new: held keys in one order, a sign
         // that needs Shift by the sign, a letter of another alphabet by the key it shares with
         // ours, the keypad's keys as the keys they double.
@@ -302,7 +243,7 @@ fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
 
 #[test]
 fn keys_have_the_names_of_their_files() {
-    let name = |bytes: &[u8]| next(bytes, true, false);
+    let name = |bytes: &[u8]| next(bytes, true);
     for (bytes, expected) in [
         (&b"\x02"[..], "C-b"),
         (b"v", "v"),
@@ -336,20 +277,17 @@ fn keys_have_the_names_of_their_files() {
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }
-    assert_eq!(next(b"\x1b[20", true, false), None, "half a sequence waits for the rest, however long");
+    assert_eq!(next(b"\x1b[20", true), None, "half a sequence waits for the rest, however long");
     // Alt with a character of several bytes, of which not all have come yet, waits for the rest
     // as the character by itself does.
-    assert_eq!(next(b"\x1b\xc3", false, false), None);
-    assert_eq!(next("\x1bé".as_bytes(), false, false), Some((3, "M-é".to_string())));
+    assert_eq!(next(b"\x1b\xc3", false), None);
+    assert_eq!(next("\x1bé".as_bytes(), false), Some((3, "M-é".to_string())));
     // And so when nothing more came for a moment: half a character is no key, however late its rest
     // is. A byte that is none of its ends the wait, and is a key of its own.
     for half in [&b"\xc3"[..], b"\xe2\x82", b"\xf0\x9f\x98", b"\x1b\xc3"] {
-        assert_eq!(next(half, true, false), None, "{half:?}");
+        assert_eq!(next(half, true), None, "{half:?}");
     }
-    assert_eq!(
-        (next(b"\xe2a", true, false), next(b"\xff", true, false)),
-        (Some((1, String::new())), Some((1, String::new())))
-    );
+    assert_eq!((next(b"\xe2a", true), next(b"\xff", true)), (Some((1, String::new())), Some((1, String::new()))));
 }
 
 #[test]
@@ -358,17 +296,17 @@ fn a_run_of_esc_bytes_is_the_escape_key_again_and_again_and_no_key_of_a_long_nam
     // told at once, until two are left, which are Alt with Escape if nothing more comes.
     let run = [0x1b; 2000];
     for whole in [true, false] {
-        assert_eq!(next(&run, whole, false), Some((1, "esc".to_string())));
+        assert_eq!(next(&run, whole), Some((1, "esc".to_string())));
     }
     let (mut at, mut longest) = (0, 0);
-    while let Some((length, name)) = next(&run[at..], true, false) {
+    while let Some((length, name)) = next(&run[at..], true) {
         (at, longest) = (at + length, longest.max(name.len()));
     }
     assert_eq!((at, longest), (run.len(), "M-esc".len()));
-    assert_eq!((next(b"\x1b\x1b", true, false), next(b"\x1b\x1b", false, false)), (Some((2, "M-esc".into())), None));
+    assert_eq!((next(b"\x1b\x1b", true), next(b"\x1b\x1b", false)), (Some((2, "M-esc".into())), None));
     // Alt with a key that is a sequence is still that.
-    assert_eq!(next(b"\x1b\x1b[A", false, false), Some((4, "M-up".into())));
-    assert_eq!(next(b"\x1b\x1b\x1b[A", false, false), Some((1, "esc".into())));
+    assert_eq!(next(b"\x1b\x1b[A", false), Some((4, "M-up".into())));
+    assert_eq!(next(b"\x1b\x1b\x1b[A", false), Some((1, "esc".into())));
 }
 
 #[test]

@@ -1718,9 +1718,6 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
     fs::write(keys.join("C-b/e"), "#!/bin/sh\nsleep 0.3\nprintf 'echo ' 1<>pane/in\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-b/v")).arg(keys.join("C-b/e")).ended();
     let one = inner.start("one", &["sh"]);
-    // The terminal the viewer runs in says what its colours are: here the outer session's file does.
-    fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("colours"), "foreground #102030\nbackground #fdf6e3\ncursor #0a0b0c\n4 #268bd2\n").unwrap();
     let view = outer.start("view", &viewer(&inner, &keys));
     let screen = || read(&view.join("shown/screen"));
     send(&view.join("in"), "echo o''ne\r");
@@ -1764,17 +1761,6 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
             && screen().contains(&format!("{family}│"))
             && screen().contains("\u{6f22}│")
     });
-    // The viewer asked its terminal once what the colours are and wrote them down for the
-    // session: a program in a pane that asks is told the same, viewer or no viewer.
-    let told = "foreground #102030\nbackground #fdf6e3\ncursor #0a0b0c\n4 #268bd2\n";
-    until("the session knows its colours", || read(&inner.0.join("colours")) == told);
-    send(&view.join("in"), "clear; printf '\\033]11;?\\007\\033]4;4;?\\007\\033]4;5;?\\007'; cat -v\r");
-    let answers = || read(&inner.0.join("main/two/shown/screen")).replace('\n', "");
-    until("the program is told", || answers().contains("^[]11;rgb:fdfd/f6f6/e3e3^G^[]4;4;rgb:2626/8b8b/d2d2^G"));
-    assert!(!answers().contains("]4;5;rgb"));
-    // (The interrupt empties what was typed after it: the next line waits until it is through.)
-    send(&view.join("in"), "\x03");
-    until("the program is interrupted", || answers().contains("^G^C"));
     // A colour a program sets is its pane's: its cells are drawn in it (direct colour: the whole
     // tile in the background it set), and the terminal's cursor has the colour it set while its
     // pane has the keys. The terminal's own colours are never set: the same palette number in
@@ -1825,7 +1811,7 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
     // drew: here it has just been shown another workspace and this one again, in one go, with
     // nothing on the screen changed by it.
     send(&view.join("in"), "\x03");
-    until("the program is interrupted", || read(&inner.0.join("main/two/shown/screen")).matches("^C").count() >= 2);
+    until("the program is interrupted", || read(&inner.0.join("main/two/shown/screen")).contains("^C"));
     send(&view.join("in"), "printf '\\033[?2004hre''ady\\n'; cat -v\r");
     until("the program asks for pastes marked", || read(&inner.0.join("main/two/shown/screen")).contains("\nready\n"));
     until("the pane's modes say so", || fact(&inner.0.join("main/two"), "modes").contains("paste"));
@@ -1842,7 +1828,7 @@ fn the_viewer_shows_panes_as_the_layout_says_and_runs_a_key_script() {
         },
     );
     send(&view.join("in"), "\x03");
-    until("the program is interrupted", || read(&inner.0.join("main/two/shown/screen")).matches("^C").count() >= 3);
+    until("the program is interrupted", || read(&inner.0.join("main/two/shown/screen")).matches("^C").count() >= 2);
     lay(&inner.0, "* one focus=one\n  two focus=two\n");
     until("an edit of the file by hand is followed", || width("one") == Some("80x24".into()));
     // A folder with a screen of someone's own making: what it says reaches the terminal as text only.
@@ -1873,14 +1859,10 @@ fn keys_reach_a_program_as_it_asked_for_them_and_the_viewer_still_finds_its_own(
     fs::create_dir_all(keys.join("C-b")).unwrap();
     fs::write(keys.join("C-b/o"), "#!/bin/sh\n# other\nfux layout ./workspace focus next\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-b/o")).ended();
-    fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("keyboard"), "5\n").unwrap();
-    // A program asks to have keys told apart (on its alternate screen, as an editor does) before
-    // any viewer has said what its terminal takes: it is told that nothing is in force.
     let asking = "stty raw -echo; printf '\\033[?1049h\\033[>1u\\033[?u'; exec cat -vt";
     let early = inner.start("early", &["sh", "-c", asking]);
     let plain = inner.start("plain", &["sh", "-c", "stty raw -echo; exec cat -vt"]);
-    until("the first answer", || read(&early.join("shown/screen")).contains("^[[?0u"));
+    until("the first answer", || read(&early.join("shown/screen")).contains("^[[?1u"));
     // The layout is changed as a person changes it, by `fux layout`, which takes the lock the viewer takes.
     let layout = |edits: &[&[&str]]| {
         for edit in edits {
@@ -1913,10 +1895,6 @@ fn keys_reach_a_program_as_it_asked_for_them_and_the_viewer_still_finds_its_own(
             read(&view.join("shown/screen"))
         )
     };
-    // The viewer learns what its terminal takes and says so for the session. A program that
-    // asks from then on has its flags in force, on its own `modes` and, asked of the terminal,
-    // on the viewer's.
-    until("the session knows", || read(&inner.0.join("keyboard")) == "5\n");
     let asks = inner.start("asks", &["sh", "-c", asking]);
     until("the second answer", || shown(&asks).contains("^[[?1u") && modes(&asks).contains("keys1"));
     let edits: [&[&str]; 4] =
@@ -1941,9 +1919,6 @@ fn keys_reach_a_program_as_it_asked_for_them_and_the_viewer_still_finds_its_own(
     // Back on the pane that asked, they are in force again.
     send(&view.join("in"), "\x02o");
     until_or("the flags are asked for again", seen, || modes(&view).contains("keys1"));
-    // The program that was told "none" before the viewer came still gets keys the old way: what
-    // it was told stays true.
-    assert!(!modes(&early).contains("keys") && shown(&early) == "^[[?0u", "{}", modes(&early));
     // When the viewer leaves, the terminal has the flags it had: 4, on its alternate screen.
     send(&view_fifo(&inner.0), "quit\n");
     until("the terminal is as it was found", || shown(&view).contains("^[[?4u"));
@@ -2320,11 +2295,9 @@ fn a_key_the_viewer_took_is_its_own_to_its_release_and_a_release_follows_its_pre
     fs::write(keys.join("C-b/o"), "#!/bin/sh\n# other\nfux layout ./workspace focus next\n").unwrap();
     Command::new("chmod").arg("+x").arg(keys.join("C-b/o")).ended();
     fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("keyboard"), "31\n").unwrap();
     let raw = "stty raw -echo; exec cat -vt";
     let plain = inner.start("plain", &["sh", "-c", raw]);
     let view = outer.start("view", &viewer(&inner, &keys));
-    until("the session knows what the terminal takes", || read(&inner.0.join("keyboard")) == "31\n");
     // A program asks for escape codes told apart, presses and releases, and every key as a code.
     let asking = "stty raw -echo; printf '\\033[>11u\\033[?u'; exec cat -vt";
     let asks = inner.start("asks", &["sh", "-c", asking]);
@@ -2396,9 +2369,7 @@ fn a_held_key_does_again_what_its_press_did_and_there_only() {
         Command::new("chmod").arg("+x").arg(script).ended();
     }
     fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("keyboard"), "31\n").unwrap();
     fs::create_dir_all(&inner.0).unwrap();
-    fs::write(inner.0.join("keyboard"), "31\n").unwrap();
     let asking = ["sh", "-c", "stty raw -echo; printf '\\033[>11u\\033[?u'; exec cat -vt"];
     let (first, second) = (inner.start("first", &asking), inner.start("second", &asking));
     let layout = |edit: &[&str]| assert!(inner.fux().args(["layout", "main"]).args(edit).ended().success());
@@ -2853,7 +2824,6 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
     let (keys, pane) = (inner.0.join(".keys"), inner.0.join("main/made"));
     fs::create_dir_all(&keys).unwrap();
     fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("keyboard"), "31\n").unwrap();
     // (Made beside the workspace's panes under a name that is no pane's, and then given the name.)
     let make = |count: u8| {
         let new = inner.0.join(format!("main/.made.{count}"));
@@ -2911,9 +2881,7 @@ fn a_viewer_that_may_open_few_files_still_types_into_its_panes() {
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
     fs::create_dir_all(&outer.0).unwrap();
-    fs::write(outer.0.join("keyboard"), "31\n").unwrap();
     fs::create_dir_all(&inner.0).unwrap();
-    fs::write(inner.0.join("keyboard"), "31\n").unwrap();
     let first = inner.start("p1", &["sh", "-c", "stty raw -echo; printf '\\033[>11u'; exec cat -vt"]);
     let names: Vec<String> = (1..=30).map(|n| format!("p{n}")).collect();
     for name in &names[1..] {
@@ -2949,10 +2917,6 @@ fn a_key_held_while_its_pane_is_renamed_is_held_and_let_go_in_that_pane() {
     // it after `.rename`, and its repeat and its release go to the same program.
     let (outer, inner) = (Session::new("heldouter"), Session::new("heldinner"));
     let keys = inner.0.join(".keys");
-    for session in [&outer, &inner] {
-        fs::create_dir_all(&session.0).unwrap();
-        fs::write(session.0.join("keyboard"), "31\n").unwrap();
-    }
     fs::create_dir_all(&keys).unwrap();
     let pane = inner.start("a", &["sh", "-c", "stty raw -echo; printf '\\033[>11u'; exec cat -vt"]);
     let view = outer.start("view", &viewer(&inner, &keys));
@@ -3482,7 +3446,7 @@ fn a_paste_ends_marked_as_it_began_whatever_the_program_asks_by_then() {
     until("the program asks for pastes marked", || fact(&pane, "modes").contains("paste"));
     let view = outer.start("view", &viewer(&inner, &keys));
     // (A terminal says what it is like before anything is pasted into it: its answers are not part of a paste.)
-    until("the terminal has said what it is like", || inner.0.join("keyboard").exists());
+    until("the terminal has said what it is like", || fact(&view, "modes").contains("paste"));
     send(&view.join("in"), "\x1b[200~a");
     until("the program asks for them no more", || !fact(&pane, "modes").contains("paste"));
     send(&view.join("in"), "b\x1b[201~Z");
@@ -3509,7 +3473,7 @@ fn a_paste_larger_than_a_pane_takes_at_once_is_cut_and_said_and_holds_no_key() {
     let pane = inner.start("a", &["sh", "-c", reads]);
     until("the program is raw", || pane.join("ready").exists());
     let view = outer.start("view", &viewer(&inner, &keys));
-    until("the terminal has said what it is like", || inner.0.join("keyboard").exists());
+    until("the terminal has said what it is like", || fact(&view, "modes").contains("paste"));
     let pasted: String = (0..1 << 17).map(|n| format!("{n:07}\n")).collect();
     send(&view.join("in"), format!("\x1b[200~{pasted}\x1b[201~"));
     until("the corner says what was not typed", || read(&view.join("shown/screen")).contains("typed"));
@@ -4074,14 +4038,14 @@ fn workspace_prev_next_wrap_skip_invalid_names_and_new_workspace_is_0700() {
     use std::os::unix::fs::PermissionsExt;
     let session = Session::new("wswrap");
     let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys");
-    for name in ["Alpha", "beta", "bad space", "colours"] {
+    for name in ["Alpha", "beta", "bad space", "layout"] {
         fs::create_dir_all(session.0.join(name)).unwrap();
     }
     let run = |script: &str, ws: &str| {
         let out = session.key(&keys, script, ws, None).env("LC_ALL", "en_US.UTF-8").run();
         String::from_utf8(out.stdout).unwrap()
     };
-    // Wrapping and skipping invalid directory names (`bad space`, `colours`), in byte order (`Alpha` < `beta`).
+    // Wrapping and skipping invalid directory names (`bad space`, `layout`), in byte order (`Alpha` < `beta`).
     assert_eq!(run("C-b/w/l", "Alpha"), "workspace beta\n");
     assert_eq!(run("C-b/w/l", "beta"), "workspace Alpha\n");
     assert_eq!(run("C-b/w/h", "Alpha"), "workspace beta\n");
@@ -4596,38 +4560,9 @@ fn closing_a_pane_ends_one_with_a_terminal_and_one_without_at_once() {
 }
 
 #[test]
-fn a_pane_takes_colours_only_from_folders_nobody_else_writes_and_keeps_its_terminal_with_an_out_file() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let session = Session::new("trust");
-    fs::create_dir_all(&session.0).unwrap();
-    fs::set_permissions(&session.0, fs::Permissions::from_mode(0o700)).unwrap();
-    let shared = session.0.join("shared");
-    fs::create_dir_all(shared.join("work")).unwrap();
-    for folder in [&session.0, &shared] {
-        fs::write(folder.join("colours"), "background #112233\n").unwrap();
-    }
-    // (The answer to what the background is, and then to which keyboard flags are set.)
-    let asks = "stty raw -echo; printf '\\033]11;?\\033\\\\\\033[?u'; exec cat -vt";
-    let answered = |pane: &Path| {
-        until("the answers arrived", || read(&pane.join("shown/screen")).contains("u"));
-        read(&pane.join("shown/screen")).contains("1111/2222/3333")
-    };
-    // Under a folder another user may write to, or with a file another may write, the file is not read.
-    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-    let mut cmd = session.fux();
-    cmd.args(["start", shared.join("work/job").to_str().unwrap(), "--", "sh", "-c", asks]);
-    let untrusted = session.started(&mut cmd);
-    assert!(!answered(&untrusted), "{}", read(&untrusted.join("shown/screen")));
-    send(&untrusted.join("ctl"), "kill\n");
-    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o660)).unwrap();
-    let grouped = session.start("grouped", &["sh", "-c", asks]);
-    assert!(!answered(&grouped), "{}", read(&grouped.join("shown/screen")));
-    send(&grouped.join("ctl"), "kill\n");
-    // The user's own file, in their own folders, is.
-    fs::set_permissions(session.0.join("colours"), fs::Permissions::from_mode(0o600)).unwrap();
-    let pane = session.start("linked_check", &["sh", "-c", asks]);
-    assert!(answered(&pane), "{}", read(&pane.join("shown/screen")));
+fn a_pane_keeps_its_terminal_with_an_out_file() {
+    let session = Session::new("stray");
+    let pane = session.start("linked_check", &["sh"]);
     // A stray `out` file inside a terminal pane: `.restore` still treats it as a terminal pane.
     fs::write(pane.join("out"), "stray\n").unwrap();
     send(&pane.join("ctl"), "kill\n");

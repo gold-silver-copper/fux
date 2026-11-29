@@ -60,6 +60,6 @@ fi
 [ ! -e "$work/fux/agent-demo" ]
 [ ! -e "$work/fux/agent-view" ]
 # (And nothing in the session but what the page says a viewer leaves; its keys are where it says.)
-[ -z "$(ls -A "$work/fux" | grep -v -x -e keyboard -e colours)" ]
+[ -z "$(ls -A "$work/fux")" ]
 [ -x "$work/config/fux/keys/C-b/v" ]
 echo "help-agents: ok ($(wc -l < "$work/page.sh" | tr -d ' ') lines run${perl:+, the perl section among them})"

@@ -460,28 +460,13 @@ impl Default for Screen {
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
-    /// Which keyboard flags the terminal that sends the keys takes (none, until told).
-    pub keyboard: u8,
     /// The size of a cell in pixels, for a program that asks for the screen's.
     pub cell: (usize, usize),
-    /// Host default foreground, background, cursor and 0..=255 palette colours for OSC 4/10/11/12 queries.
-    pub fg: Option<[u8; 3]>,
-    pub bg: Option<[u8; 3]>,
-    pub cursor: Option<[u8; 3]>,
-    pub palette: BTreeMap<u8, [u8; 3]>,
 }
 
 impl Default for Told {
     fn default() -> Self {
-        Told {
-            name: String::new(),
-            keyboard: 0,
-            cell: (10, 20),
-            fg: None,
-            bg: None,
-            cursor: None,
-            palette: BTreeMap::new(),
-        }
+        Told { name: String::new(), cell: (10, 20) }
     }
 }
 
@@ -567,8 +552,7 @@ impl Screen {
         ]
     }
 
-    /// The keyboard flags in force: what the program on the screen shown asked for, as far as
-    /// the terminal that sends the keys took it when the program asked.
+    /// The keyboard flags in force: what the program on the screen shown asked for.
     pub fn keys(&self) -> u8 {
         self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags)
     }
@@ -1665,15 +1649,14 @@ impl Term {
                         // (No answer is looked for that has no room, 28 bytes being the longest:
                         // what the string sets after it is set all the same.)
                         (Some(_), "?") if self.out.reply.len() + 28 > REPLY_MAX => self.refuse(DROPPED),
-                        // Told what the program set; or else what the host told us.
                         (Some(slot), "?") => {
-                            let (which, told) = match slot {
-                                FOREGROUND => ("10".to_string(), self.told.fg),
-                                BACKGROUND => ("11".to_string(), self.told.bg),
-                                CURSOR => ("12".to_string(), self.told.cursor),
-                                n => (format!("4;{n}"), self.told.palette.get(&(n as u8)).copied()),
+                            let which = match slot {
+                                FOREGROUND => "10".to_string(),
+                                BACKGROUND => "11".to_string(),
+                                CURSOR => "12".to_string(),
+                                n => format!("4;{n}"),
                             };
-                            if let Some([r, g, b]) = self.own.get(&slot).copied().or(told) {
+                            if let Some([r, g, b]) = self.own.get(&slot).copied() {
                                 let answer = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
                                 self.respond(&format!("\x1b]{which};{answer}{end}"));
                             }
@@ -1976,7 +1959,7 @@ impl Term {
                 let alt = usize::from(self.screen.alt);
                 // (A number too large to be flags is no flags, not the largest number kept.)
                 let given = if self.csi.huge { 0 } else { self.arg(0, 0) };
-                let (asked, how) = ((given & usize::from(KEYS & self.told.keyboard)) as u8, self.arg(1, 1));
+                let (asked, how) = ((given & usize::from(KEYS)) as u8, self.arg(1, 1));
                 // (A flag in force may be put out of force whatever the terminal takes by now.)
                 let out = (given & usize::from(KEYS)) as u8;
                 // (Going back takes a count: one if none is given, none if it is 0.)

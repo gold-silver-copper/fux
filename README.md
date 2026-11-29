@@ -45,8 +45,7 @@ scripts" says where that is).
 | `fux --help` | prints the command summary and the complete one-page guide (for people, scripts and agents): how to start a pane, type, read, wait, get a command's exit code, tell a live pane from a dead one and clean up, in plain sh, with the hazards said. It is `src/help.txt`, in the binary; its indented lines are run, in order, as one sh session by `tools/help-agents.sh` (CI, both systems; the perl section where perl is) |
 
 Names are ASCII letters, digits, `.`, `_` and `-`, at most 64, not starting
-with a dot, and not `-` alone, `layout`, `colours` or `keyboard`
-(a workspace and a session have files of those names). A PANE given to `fux start` as `--out` alone is the option: write `main/--out` for a pane of that name.
+with a dot, and not `-` alone or `layout`. A PANE given to `fux start` as `--out` alone is the option: write `main/--out` for a pane of that name.
 
 **A name or a path.** A workspace is named by its name, which means the
 folder of that name in the session `fux dir` prints, or by a directory's
@@ -303,36 +302,6 @@ underlines on. And an answer nobody reads is typed text, as on any terminal:
 a program that asks and ends at once leaves it on its last screen (where the terminal echoes: after `stty -echo` nothing shows it), and one
 that asks from a shell's prompt finds it on the command line.
 
-What colours has the terminal? Programs ask (vim, Neovim and others, to
-choose a light or a dark theme), and a pane has no terminal of its own to
-know. The answer is one file, `colours` in the session directory
-(`$(fux dir)/colours` in the default one), plain lines that you may write yourself:
-
-```
-foreground #d0d0d0
-background #1c1c1c
-1 #cc0000
-```
-
-(`foreground`, `background`, `cursor`, or a palette number from 0 to 255, then `#` and
-six hex digits; of two lines for one colour the last counts, also when its value
-is none, which is no answer; any other line counts for nothing, and 16 KiB of the file are read). A holder reads
-it, and `keyboard`, only if the file is yours and nobody else may write to it or to the two folders above the
-pane (a link is followed, and what it leads to is what counts): a pane started in `/tmp` is told nothing by
-another user's files. fux writes its files so that nobody else may read or write them, whatever the umask. (One you write yourself
-under a umask of 002 is your group's to write too, and so is not read: `chmod g-w` it.) The
-viewer asks its terminal once when it starts and, when the terminal has
-answered (or ten seconds have gone by, on a slow line), writes the file with what it was told, in place of the one that was
-there, yours too; a terminal that tells of no colour leaves the file as it
-is. Two viewers on terminals of different colours do not agree: the one that
-wrote last is believed. A pane's holder answers a program's question (OSC
-10, 11, 12, and 4 with `?`) from that file, with or without a viewer, and says
-nothing about a colour the file has no line for: a program is never told a
-colour that someone made up. (To a holder the session is the folder two above
-its pane's own: a pane started by a path that is in no session reads a
-`colours`, and a `keyboard`, from whatever folder that is, if it has one, and a
-pane moved to another session reads that one's.)
-
 A colour a program sets is its pane's, and no other's. It sets one with OSC
 4 (a palette number, any number of pairs in one string), 10 (the
 foreground), 11 (the background) or 12 (the cursor's) and a value: `#` and
@@ -345,7 +314,7 @@ a number that has no value after it; and one string may ask more than is
 answered (the answers past those that may wait are dropped, as above): what
 it sets is set all the same. From then on:
 
-- the program is told what it set when it asks, the file or no file;
+- the program is told what it set when it asks;
 - the pane is shown in it. `screen.styled` (and so the viewer, and the last
   screen a program leaves when it ends) gives a cell that has that palette number,
   or the default foreground or background, the colour that was set, as
@@ -365,7 +334,7 @@ it sets is set all the same. From then on:
   shape is not;
 - the program gives a colour back with OSC 104 (the whole palette, or the
   numbers it names), 110, 111, 112, or a full reset (`ESC c`): then a program that asks is told
-  what the file says again, and the screen is drawn in your terminal's own colour (the two differ only when the file says another colour than your terminal has).
+  nothing, and the screen is drawn in your terminal's own colour.
 
 The pane has one set of colours for its main and its alternate screen: the
 256 palette numbers and these three, no more. The viewer never sets a colour of your terminal other than the
@@ -383,15 +352,7 @@ five of the protocol's flags can be in force: 1, escape codes told apart; 2,
 a key's press, repeat and release; 4, alternate keys; 8, every key as an
 escape code; 16, the text a key gives. `keysN` is their sum.
 
-The keys come from your terminal, so no more is put in force than it takes.
-That is in a second file of the session, `keyboard`: one number, the flags
-the terminal takes. The viewer asks its terminal when it starts and writes
-it (`0` if the terminal does not know the protocol; the viewer that wrote
-last is believed); `echo 5 > "$(fux dir)/keyboard"` writes it by hand. What a
-program sets is in force as far as the file says then, and that stays true
-for it: with no file, or `0`, it is told that no flag is in force and gets
-keys the old way, also after a viewer on a better terminal has come (start
-the program again to have them). While a pane has the keys, the viewer asks
+While a pane has the keys, the viewer asks
 its terminal for that pane's flags, and takes them back when the focus moves
 or the viewer leaves. The keys go to the program as the terminal sends them. (What
 a program was told stays what `modes` says, also when a viewer on a lesser
@@ -516,13 +477,11 @@ it goes to history: its program draws it again. A size that is refused
 changes nothing and leaves a line in `log`.
 
 A program that carries fux and shows a pane on a terminal that is somewhere else (koh, at the far end of a
-link) has a viewer for that, `fux::view_pane(pane, keyboard)`: of one pane by its folder, which fills the
+link) has a viewer for that, `fux::view_pane(pane)`: of one pane by its folder, which fills the
 terminal, with no `layout` read or written. It is not `fux view` with fewer panes:
 
-- **It asks the terminal nothing**, so that no answer comes late (to the next viewer, or as typed text):
-  `keyboard` is the flags the terminal takes (0 if it
-  does not know the protocol), and `colours` and `keyboard` in the session are for whoever knows them to
-  write. What a terminal sends that looks like an answer was typed there, as on any terminal: it goes to the
+- **It asks the terminal nothing**, so that no answer comes late (to the next viewer, or as typed text).
+  What a terminal sends that looks like an answer was typed there, as on any terminal: it goes to the
   pane as it came, and the viewer believes none of it.
 - **It has no keys**: every key is the pane's, there is no menu and no script, and its `ctl` takes `quit`
   and nothing else. (Its carrier has its own keys, on the terminal where they are typed: `fux::key` names
@@ -950,7 +909,7 @@ does something else is a row below with a case that shows it.
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
 | A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
-| What a colour is (OSC 10, 11, 12, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11, 12 with a value, until 104, 110 to 112 or a full reset gives it back); else the session's `colours` file: what the terminal you look at said, or what you wrote. No file or no line, no answer |
+| What a colour is (OSC 10, 11, 12, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11, 12 with a value, until 104, 110 to 112 or a full reset gives it back); otherwise no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
 witnesses, and compares the screen's text and the cursor: xterm (under Xvfb,

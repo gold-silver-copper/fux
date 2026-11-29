@@ -7,7 +7,7 @@ cd session || exit
 prev= found=
 for w in */; do
   w=${w%/}
-  case $w in ''|-|colours|keyboard|layout|.*|*[!A-Za-z0-9._-]*) continue ;; esac
+  case $w in ''|-|layout|.*|*[!A-Za-z0-9._-]*) continue ;; esac
   [ ${#w} -le 64 ] && [ ! -L "$w" ] && [ -d "$w" ] || continue
   [ "$w" = "$now" ] && found=$prev
   prev=$w
