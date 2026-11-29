@@ -3203,9 +3203,9 @@ fn history_that_cannot_be_put_aside_is_kept_whole_and_its_round_fails_until_it_c
 }
 
 #[test]
-fn a_text_whose_marks_cannot_be_written_fails() {
+fn a_text_whose_marks_cannot_be_written_or_whose_history_cannot_be_read_fails() {
     let session = Session::new("textmarks");
-    let pane = session.start("p", &["sh", "-c", "printf '\\033]133;A\\007r''eady\\n'; exec cat"]);
+    let pane = session.start("p", &["sh", "-c", "seq 1 100; printf '\\033]133;A\\007r''eady\\n'; exec cat"]);
     until("the program has printed and marked", || {
         read(&pane.join("shown/screen")).contains("ready") && !read(&pane.join("marks")).is_empty()
     });
@@ -3218,6 +3218,15 @@ fn a_text_whose_marks_cannot_be_written_fails() {
     // (Linux has a device that is always full.)
     if cfg!(target_os = "linux") {
         assert_eq!(text(Path::new("/dev/full")), Some(1), "marks onto a full device");
+    }
+    // An absent `history.1` is none; a `history` that is there and cannot be read fails the read.
+    let history = pane.join("history");
+    assert!(!pane.join("history.1").exists() && read(&history).starts_with("1\n"));
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
+    // (Unless the tests run with every right, as root.)
+    if fs::File::open(&history).is_err() {
+        assert_eq!(text(&session.root().join("marks")), Some(1), "a text without its unreadable history");
     }
 }
 

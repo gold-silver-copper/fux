@@ -8,7 +8,8 @@
 # Exits 0 when the read is whole: the same `run` and the same even `generation` before and after.
 # Otherwise it reads again while the holder holds the pane's lock, 10 ms apart and 50 times at
 # most; a free lock, or the tries run out, and the read is torn: FILE is written all the same, and
-# it exits 2. It exits 1 when PANE is no pane or FILE or MARKS cannot be written. Needs perl (for `held`).
+# it exits 2. It exits 1 when PANE is no pane, a file of it that is there cannot be read (one
+# that is not there is none: `history.1`, say), or FILE or MARKS cannot be written. Needs perl (for `held`).
 p=$1; shift
 umask 077
 held=$(dirname "$0")/held
@@ -24,6 +25,8 @@ m=$p/main; [ -n "$2" ] || [ "$(readlink "$p/shown" 2>/dev/null)" != alt ] || m=$
 # (What is read may be missing or another's by now, and the generations say so; what is written
 # goes through a `cat` of its own, whose failure is the write's.)
 failed() { echo "text: $1: cannot be written" >&2; exit 1; }
+# (A file that is there, and still there once it could not be opened, cannot be read.)
+readable() { [ ! -e "$1" ] || { true < "$1"; } 2>/dev/null || [ ! -e "$1" ] || bad=$1; }
 { read -r top; read -r wraps; } 2>/dev/null < "$m/lines"
 [ -z "$2" ] || cat "$p/marks" 2>/dev/null | cat > "$2" || failed "$2"
 screen=$(awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joined[w[i] + 1] = 1 }
@@ -34,6 +37,8 @@ screen=$(awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joine
 open=; [ "$m" != "$p/main" ] || open=$(tail -c 1 "$p/history" 2>/dev/null)
 case " $wraps " in *" 0 "*) open= ;; esac
 { [ "$m" != "$p/main" ] || cat "$p/history.1" "$p/history" 2>/dev/null; [ -z "$open" ] || echo; } | cat > "$1" || failed "$1"
+bad=; readable "$m/lines"; readable "$m/screen"; [ -z "$2" ] || readable "$p/marks"
+[ "$m" != "$p/main" ] || { readable "$p/history.1"; readable "$p/history"; }
 g2=$(generation) r2=$(run)
 case $g1 in *[!0-9]* | "") even= ;; *[02468]) even=1 ;; *) even= ;; esac
 if [ "$r1" = "$r2" ] && [ "$g1" = "$g2" ] && [ -n "$even" ]; then torn=0; break; fi
@@ -41,6 +46,7 @@ if [ "$r1" = "$r2" ] && [ "$g1" = "$g2" ] && [ -n "$even" ]; then torn=0; break;
 "$held" "$p"; [ $? != 1 ] && [ $n -lt 50 ] || { torn=2; break; }
 n=$((n + 1)); sleep 0.01
 done
+[ -z "$bad" ] || { echo "text: $bad: cannot be read" >&2; exit 1; }
 before=$(($(wc -l < "$1")))
 printf '%s\n' "$screen" >> "$1" || failed "$1"
 echo "$((before - ${top:-0} + 1))" || exit 1
