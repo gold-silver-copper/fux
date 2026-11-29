@@ -5,10 +5,13 @@
 # `marks` has the line numbers. The pane's text is opened in the editor
 # at the last marked prompt but one, wherever the cursor is.
 [ -s pane/marks ] || { echo "no marks here: the shell does not mark its prompts (OSC 133)"; exit; }
-k=$(readlink keys); f=$(mktemp "$(readlink session)/.text.XXXXXX") || exit
-add=$("$(fux lib)/text" pane "$f" "$f.marks"); [ $? != 1 ] || { rm -f "$f" "$f.marks"; exit; }
+# (The text and its marks are each a scratch file of its own, made by mktemp.)
+k=$(readlink keys) s=$(readlink session)
+f=$(mktemp "$s/.text.XXXXXX") || exit
+m=$(mktemp "$s/.text.XXXXXX") || { rm -f "$f"; exit; }
+add=$("$(fux lib)/text" pane "$f" "$m"); [ $? != 1 ] || { rm -f "$f" "$m"; exit; }
 # (The marks of the same read as the text. The only prompt there is, if there is one only.)
-line=$(awk '$3 == "prompt" { before = last; last = $1 } END { print (before != "" ? before : last) }' "$f.marks"; rm -f "$f.marks")
+line=$(awk '$3 == "prompt" { before = last; last = $1 } END { print (before != "" ? before : last) }' "$m"; rm -f "$m")
 [ -n "$line" ] || { rm -f "$f"; echo "no prompt is marked here"; exit; }
 n=$((line + add))
 [ "$n" -ge 1 ] || n=1

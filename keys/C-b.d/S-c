@@ -7,22 +7,26 @@
 # from the last `output` mark to the `end` after it (or to the end of the text,
 # if the command still runs) is opened in the editor.
 [ -s pane/marks ] || { echo "no marks here: the shell does not mark its prompts (OSC 133)"; exit; }
-k=$(readlink keys); f=$(mktemp "$(readlink session)/.text.XXXXXX") || exit
+# (Each scratch file is one of its own, made by mktemp: the text, its marks, the output.)
+k=$(readlink keys) s=$(readlink session)
+f=$(mktemp "$s/.text.XXXXXX") || exit
+m=$(mktemp "$s/.text.XXXXXX") || { rm -f "$f"; exit; }
 umask 077
-add=$("$(fux lib)/text" pane "$f" "$f.marks"); [ $? != 1 ] || { rm -f "$f" "$f.marks"; exit; }
-set -- $(awk '$3 == "output" { from = $1 " " $2; to = "" } $3 == "end" && from != "" && to == "" { to = $1 " " $2 } END { print from, to }' "$f.marks"; rm -f "$f.marks")
+add=$("$(fux lib)/text" pane "$f" "$m"); [ $? != 1 ] || { rm -f "$f" "$m"; exit; }
+set -- $(awk '$3 == "output" { from = $1 " " $2; to = "" } $3 == "end" && from != "" && to == "" { to = $1 " " $2 } END { print from, to }' "$m"; rm -f "$m")
 [ -n "$1" ] || { rm -f "$f"; echo "no command has run here yet"; exit; }
 [ "$1 $2" != "$3 $4" ] || { rm -f "$f"; echo "nothing of the last command's output is here (it printed none, or the screen was cleared)"; exit; }
 # From the output mark's line and byte to the end mark's (bytes, so `LC_ALL=C`:
 # a mark is never inside a character). A line older than the files is the file's first.
 first=$(($1 + add)) last=${3:+$(($3 + add))}
 [ -z "$last" ] || [ "$last" -ge 1 ] || { rm -f "$f"; echo "the last command's output is no longer kept"; exit; }
+o=$(mktemp "$s/.text.XXXXXX") || { rm -f "$f"; exit; }
 LC_ALL=C awk -v first="$first" -v from="$2" -v last="${last:-0}" -v to="${4:-0}" '
   NR < first || (last && NR > last) { next }
   { line = $0 }
   last && NR == last { if (to == 0) next; line = substr(line, 1, to) }
   NR == first && first >= 1 { line = substr(line, from + 1) }
   { print line }
-  END { for (i = (NR < first ? first : NR + 1); i < last; i++) print "" }' "$f" > "$f.out" && mv "$f.out" "$f" || { rm -f "$f" "$f.out"; exit; }
+  END { for (i = (NR < first ? first : NR + 1); i < last; i++) print "" }' "$f" > "$o" && mv "$o" "$f" || { rm -f "$f" "$o"; exit; }
 [ -s "$f" ] || { rm -f "$f"; echo "nothing of the last command's output is here (it printed none, or the screen was cleared)"; exit; }
 exec "$k/.edit" "$(readlink workspace)" "$f" 1

@@ -1585,6 +1585,24 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     };
     // The last command's output, and nothing else.
     assert_eq!(key("S-c"), ("alpha\nbeta\n".to_string(), 1));
+    // What the keys make in the session meanwhile is scratch, each a `.text.XXXXXX` of its own: an
+    // `awk` of the test's notes the session's names each time a key runs it.
+    let (shim, notes) = (session.root().join("shim"), session.root().join("notes"));
+    let awk = String::from_utf8(Command::new("sh").args(["-c", "command -v awk"]).run().stdout).unwrap();
+    let noting = format!("#!/bin/sh\nls -a \"$NOTED\" >> \"$NOTES\"\nexec {} \"$@\"\n", awk.trim());
+    key_script(&shim, "awk", &noting);
+    for name in ["S-c", "S-p"] {
+        clear();
+        let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(&pane));
+        let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
+        script.env("PATH", format!("{}:{bin}:{}", shim.display(), std::env::var("PATH").unwrap()));
+        script.env("NOTED", &session.0).env("NOTES", &notes).env("EDITOR", session.root().join("vim")).env("OUT", &out);
+        assert!(script.ended().success());
+        until("the editor was given the file", || out.exists());
+    }
+    let noted = read(&notes);
+    let scratch: Vec<_> = noted.lines().filter(|name| name.starts_with(".text.")).collect();
+    assert!(!scratch.is_empty() && scratch.iter().all(|name| name.len() == ".text.XXXXXX".len()), "{scratch:?}");
     // The whole text at the prompt before this one; its first command's output is whole, the
     // wrapped line one line, though most of it is in history.
     let (text, line) = key("S-p");
@@ -3226,4 +3244,23 @@ fn history_that_cannot_be_put_aside_is_kept_whole_and_its_round_fails_until_it_c
     // (The last of the lines are on the screen.)
     let lines = all.lines().enumerate().take_while(|(n, line)| *line == (n + 1).to_string()).count();
     assert!(lines == all.lines().count() && lines > 990_000, "history lost lines: {lines} in order");
+}
+
+#[test]
+fn a_text_whose_marks_cannot_be_written_fails() {
+    let session = Session::new("textmarks");
+    let pane = session.start("p", &["sh", "-c", "printf '\\033]133;A\\007r''eady\\n'; exec cat"]);
+    until("the program has printed and marked", || {
+        read(&pane.join("shown/screen")).contains("ready") && !read(&pane.join("marks")).is_empty()
+    });
+    let text = |marks: &Path| {
+        let mut text = session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/text"));
+        text.arg(&pane).arg(session.root().join("text")).arg(marks).stdout(Stdio::null()).ended().code()
+    };
+    assert_eq!(text(&session.root().join("marks")), Some(0));
+    assert_eq!(text(&session.root().join("no/marks")), Some(1), "marks into a folder that is not there");
+    // (Linux has a device that is always full.)
+    if cfg!(target_os = "linux") {
+        assert_eq!(text(Path::new("/dev/full")), Some(1), "marks onto a full device");
+    }
 }
