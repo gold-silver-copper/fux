@@ -687,7 +687,7 @@ impl View {
     /// let go there, so that a press is followed by its release (the terminal, asked for the next
     /// pane's flags or left to itself, may never tell of it, or tell of it in another form), and
     /// what the terminal still tells of that key reaches no pane. Which pane has the keys is which
-    /// folder: a pane that was given another name (`keys/.rename`) still has its keys, those that
+    /// folder: a pane that was given another name still has its keys, those that
     /// are down too, under that name. (A name that has no folder at all was read a moment ago and
     /// is out of date, as when a pane is renamed between a look at the layout and this: nothing
     /// is let go on its word, and the next look says who has the keys.)

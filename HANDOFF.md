@@ -185,7 +185,7 @@ about two minutes.
 ## Decided by the owner (do not reopen without new evidence from use)
 
 - No copy mode: `C-b c` opens the pane's history and screen in an editor (as an executable `.editor` in the keys folder runs it, if there is one, else
-  `$EDITOR`, else `$PAGER`, else `less`). No zoom. No observing viewer.
+  `$EDITOR`, else `$PAGER`, else `less`). No observing viewer.
   Mouse is passed through to programs; no mouse resizing.
 - No command in the binary that a script recipe can do; recipes are plain sh (perl alternatives are
   documented, not required).
@@ -213,7 +213,7 @@ about two minutes.
    Known since the two reviews of PR #483, and left (a line each):
    - `keys/.restore`'s lock is its perl wrapper's: killing that one process by its number frees the lock while the run under it goes on (Ctrl-C and a hangup end both).
    - `keys/.restore` runs itself again with a second word `--alone`, which skips the lock and is in no usage line.
-   - (Closed by D127: the viewer holds no folder open, so a key held before a `.rename` and one pressed after it are no two descriptors; and a folder removed while its tab is not shown, with another made under its name that gets the same inode, is another pane by its `run`. Left of the second: two folders with neither a `run` nor a `generation`, which no holder makes. The README says what the viewer does with them.)
+   - (Closed by D127: the viewer holds no folder open, so a key held before a `mv` and one pressed after it are no two descriptors; and a folder removed while its tab is not shown, with another made under its name that gets the same inode, is another pane by its `run`. Left of the second: two folders with neither a `run` nor a `generation`, which no holder makes. The README says what the viewer does with them.)
    - A pane renamed and its old name taken by another folder, both inside one frame of a viewer, with a key down in it: the key is let go in the renamed pane at once (a release it did not have yet), not held (read from the code, not run).
    - `a_history_that_cannot_be_put_aside_begins_anew_and_the_other_keeps_its_lines` failed for a reviewer alone, 6 of 10 on the base and 9 of 10 on the branch (`55977 lines, 0 put aside`, dash as `sh`); 0 of 20 alone and 0 of 48 sixteen at a time where the branch was built. It asserts that `history` was put aside once when the screen says `done`, which depends on how the output was cut into writes; not looked into further.
    - (Closed by D133 for `a_shell_that_ends_with_127_closes_its_pane_…`, whose shell ended at once and whose `.shell` removed the pane's folder before the holder's first screen, failing `fux start` with `the holder ended without a word`: the holder now logs a failed first round and says the pane is up. Left on this branch until PR A lands: `a_menu_shades_its_group_headings` under 24-way load.)

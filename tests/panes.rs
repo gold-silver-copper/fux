@@ -702,7 +702,7 @@ fn a_pane_that_is_moved_is_held_where_it_went_and_its_name_is_anothers_to_start(
 }
 
 #[test]
-fn every_panes_text_is_searched_and_ended_panes_are_started_again_as_they_were() {
+fn ended_panes_are_started_again_as_they_were() {
     let session = Session::new("recipes");
     fs::create_dir_all(&session.0).unwrap();
     let keys = session.0.join(".keys");
@@ -711,34 +711,12 @@ fn every_panes_text_is_searched_and_ended_panes_are_started_again_as_they_were()
     );
     let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
     let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-    // Two panes with text: one whose line has scrolled into history, one still running. And an
-    // editor for the test, which notes the line it is to open at and the line it finds there.
     let old = session.start("w/old", &["sh", "-c", "echo 'a needle in old'; seq 1 60; exec sleep 600"]);
     // (The other's arguments: what a shell would expand, one with a blank in it, and one that is empty.)
     let other = session.start("v/other", &["printf", "<%s>\\n", "*", "the-needle;$HOME", "two  words", ""]);
     until("both have printed", || {
         read(&old.join("history")).contains("needle") && read(&other.join("shown/screen")).contains("$HOME")
     });
-    fs::write(session.0.join("ed"), "#!/bin/sh\nsed -n \"${1#+}p\" \"$2\" > \"$OUT\"\n").unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(session.0.join("ed")).ended().success());
-    let out = session.0.join("out");
-    // The search, in a pane as the key starts it: the words, then the first line of the list.
-    // (By its key, as a viewer of the workspace `w` runs it; the editor is run as `.editor` says. The
-    // key's folder is gone when the search asks: its pane, and the editor's after it, are started from
-    // where the viewer was started, and a start from a folder that is gone would be refused.)
-    editor(&keys, &format!("exec {} \"+$2\" \"$1\"", session.0.join("ed").display()));
-    let mut search = session.key(&keys, "C-b/f/s", "w", None);
-    // (With no finder, wherever the tests run: the lines are numbered.)
-    search.env("OUT", &out).env("SHELL", "/bin/sh").env("PATH", finderless(&session.0));
-    assert!(search.ended().success());
-    let find = session.0.join("w/1");
-    until("it asks", || read(&find.join("shown/screen")).contains("search every pane for:"));
-    send(&find.join("in"), "NEEDLE\r");
-    until("the lines found are listed", || read(&find.join("shown/screen")).contains("w/old 1:a needle in old"));
-    assert!(read(&find.join("shown/screen")).contains("v/other 2:<the-needle;$HOME>"));
-    send(&find.join("in"), "1\r");
-    until("the editor was opened at the line", || read(&out) == "<the-needle;$HOME>\n");
-    let _ = fs::remove_dir_all(&find);
     // A pane whose program has ended is started anew by `.restore`, from its `command` file: the
     // program and its arguments as they were given, each ended by a zero byte, none of them split,
     // expanded or lost. The folder of the run that is over goes, and what that run had printed is the
@@ -1920,14 +1898,6 @@ fn a_pane_says_where_its_program_is_and_what_it_wants_noticed_and_the_viewer_pas
     until("the frame is shown when it is done", || read(&draws.join("shown/screen")).starts_with("half whole\n"));
     fs::write(draws.join("stuck"), "").unwrap();
     until("a frame that is never done is shown all the same", || read(&draws.join("shown/screen")).contains("stuck"));
-    // The find key lists the panes in a pane of its own (numbered, with no finder): the pane chosen
-    // gets the keys.
-    lay(&inner.0, "* p1 focus=p1\n  p2 focus=p2\n");
-    until("the first tab is shown", || shown(&p1).ends_with("^[[I"));
-    send(&view.join("in"), "\x02fp");
-    until("the list is shown", || read(&view.join("shown/screen")).contains("which (its number or its name)?"));
-    send(&view.join("in"), "p2\r");
-    until("the pane chosen has the keys", || read(&inner.0.join("main/layout")).contains("* p2 focus=p2"));
 }
 
 #[test]
@@ -2739,7 +2709,7 @@ fn a_viewer_that_may_open_few_files_still_types_into_its_panes() {
 #[test]
 fn a_key_held_while_its_pane_is_renamed_is_held_and_let_go_in_that_pane() {
     // The folder is the pane, whatever it is called: a key that went down in it is still down in
-    // it after `.rename`, and its repeat and its release go to the same program.
+    // it after a move, and its repeat and its release go to the same program.
     let (outer, inner) = (Session::new("heldouter"), Session::new("heldinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
@@ -2749,9 +2719,8 @@ fn a_key_held_while_its_pane_is_renamed_is_held_and_let_go_in_that_pane() {
     let key = |letter: u8, kind: u8| format!("\x1b[{letter};1:{kind}u");
     send(&view.join("in"), key(97, 1));
     until("the key is down in the pane", || read(&pane.join("shown/screen")).contains("^[[97;1:1u"));
-    let mut rename = inner.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.rename"));
-    assert!(rename.arg(inner.0.join("main")).args(["a", "renamed"]).ended().success());
     let renamed = inner.0.join("main/renamed");
+    fs::rename(&pane, &renamed).unwrap();
     send(&view.join("in"), key(97, 2) + &key(97, 3) + &key(98, 1) + &key(98, 3));
     let shown = || read(&renamed.join("shown/screen")).replace('\n', "");
     until("the next key has come and gone", || shown().ends_with("^[[98;1:1u^[[98;1:3u"));
@@ -2856,58 +2825,6 @@ fn a_folder_given_the_number_of_the_one_before_it_is_another_pane_by_its_run() {
     // …and while the viewer shows it.
     run(3, "DEE");
     until("the third run is drawn in its tile", || shows("DEE"));
-}
-
-#[test]
-fn rename_gives_a_pane_another_name_and_keeps_its_place_in_the_layout() {
-    use std::os::unix::fs::MetadataExt;
-    let session = Session::new("rename");
-    let main = session.0.join("main");
-    let rename = |old: &str, new: &str| {
-        session.command(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.rename")).arg(&main).args([old, new]).run()
-    };
-    let layout = || String::from_utf8(session.fux().arg("layout").run().stdout).unwrap();
-    // Four panes in a split with shares: one named as the layout's own word, one a number.
-    let build = session.start("build", &["sleep", "600"]);
-    for name in ["log", "row", "2"] {
-        session.start(name, &["sleep", "600"]);
-    }
-    lay(&session.0, "* row(build:50 col(log row:2) 2:50) focus=build\n");
-    let (folder, status) = (fs::metadata(&build).unwrap().ino(), read(&build.join("status")));
-    // The folder is moved and the layout names it anew, in its place, with its share and the keys:
-    // the same folder, its program running on.
-    let renamed = rename("build", "tests");
-    assert!(renamed.status.success(), "{renamed:?}");
-    assert_eq!(layout(), "* row(tests:50 col(log row:2) 2:50) focus=tests\n");
-    assert!(!build.exists() && fs::metadata(main.join("tests")).unwrap().ino() == folder);
-    assert!(read(&main.join("tests/status")) == status && fact(&main.join("tests"), "state") == "running");
-    // A name is a name where a name stands: a share of the same digits is not one, nor is the
-    // layout's own word of the same letters.
-    assert!(rename("2", "50").status.success() && rename("50", "z").status.success());
-    assert_eq!(layout(), "* row(tests:50 col(log row:2) z:50) focus=tests\n");
-    assert!(rename("row", "r2").status.success());
-    assert_eq!(layout(), "* row(tests:50 col(log r2:2) z:50) focus=tests\n");
-    // Refused, and nothing changed: a name that is there, a pane that is not, and a name fux would
-    // not make (a dot first, a line's end in it, a name a workspace has a file of).
-    for (old, new) in [("log", "tests"), ("none", "x"), ("log", ".x"), ("log", "x\n"), ("log", "layout")] {
-        let refused = rename(old, new);
-        assert!(!refused.status.success() && !refused.stderr.is_empty(), "{old} {new:?}: {refused:?}");
-    }
-    assert_eq!(layout(), "* row(tests:50 col(log r2:2) z:50) focus=tests\n");
-    let mut names: Vec<_> = fs::read_dir(&main).unwrap().flatten().map(|entry| entry.file_name()).collect();
-    names.sort();
-    assert_eq!(names, ["layout", "log", "r2", "tests", "z"]);
-    // A layout that cannot be written once the folder is moved (a folder where it is put together):
-    // the script says so and puts nothing back. The pane has its new name, and a tab of its own
-    // when the layout is next settled.
-    fs::create_dir(main.join(".layout.new")).unwrap();
-    let unwritten = rename("log", "moved");
-    let said = String::from_utf8_lossy(&unwritten.stderr).into_owned();
-    assert!(unwritten.status.code() == Some(1) && said.contains("tab of its own"), "{unwritten:?}");
-    assert!(main.join("moved/status").exists() && !main.join("log").exists());
-    assert_eq!(read(&main.join("layout")), "* row(tests:50 col(log r2:2) z:50) focus=tests\n");
-    fs::remove_dir(main.join(".layout.new")).unwrap();
-    assert_eq!(layout(), "* row(tests:50 r2 z:50) focus=tests\n  moved focus=moved\n");
 }
 
 #[test]
@@ -3600,26 +3517,6 @@ fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hun
         assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
     }
     until("the text and the list are gone", || !text.exists() && !list.exists());
-    // `.search` has two files of its own while it looks through the panes: the list it makes, and
-    // each pane's text in turn. Here it never gets past one pane (a folder whose `history` is a FIFO
-    // nobody writes), and is hung up there: both files go.
-    let slow = session.0.join("w/slow");
-    fs::create_dir_all(slow.join("main")).unwrap();
-    fs::write(slow.join("main/lines"), "0\n\n").unwrap();
-    assert!(Command::new("mkfifo").arg(slow.join("history")).ended().success());
-    let mut search = session.fux();
-    search.args(["start", "w/search", "--", "sh", &script(".shell"), here]);
-    let search = session.started(search.args(["sh", &script(".search")]).arg(session.0.join("w")));
-    until("it asks", || read(&search.join("shown/screen")).contains("search every pane for:"));
-    send(&search.join("in"), "x\n");
-    let scratch = || {
-        let files = fs::read_dir(&session.0).unwrap().flatten().map(|file| file.file_name().into_string().unwrap());
-        files.filter(|name| name.starts_with(".pick.") || name.starts_with(".text.")).count()
-    };
-    until("it has its list and a pane's text", || scratch() == 2);
-    let holder = read(&search.join("status")).lines().next().unwrap().trim_start_matches("holder ").to_string();
-    assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
-    until("the list and the text are gone", || scratch() == 0);
 }
 
 #[test]
@@ -4086,9 +3983,9 @@ PY
     let view = outer.started(&mut start);
     let screen = || read(&view.join("shown/screen"));
     until_or("viewer shows PANE_ONE", screen, || screen().contains("PANE_ONE"));
-    // Press C-b f p, and Enter once the finder's pane has the keys and the key's script still runs (its
+    // Press C-b w g, and Enter once the finder's pane has the keys and the key's script still runs (its
     // folder is there), before the finder calls TCSAFLUSH.
-    send(&view.join("in"), "\x02fp");
+    send(&view.join("in"), "\x02wg");
     let layout = || read(&inner.0.join("main/layout"));
     until_or("the finder has started in its pane", layout, || started.exists() && layout().contains("* 1 "));
     send(&view.join("in"), "\r");
@@ -4096,7 +3993,7 @@ PY
     let own = fs::read_dir(view_fifo(&inner.0).parent().unwrap()).unwrap().flatten();
     assert!(own.into_iter().any(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok()), "no script waits");
     fs::write(&flush, "").unwrap();
-    // Picker pane must receive that first Enter, select `one`, and close cleanly!
+    // Picker pane must receive that first Enter, select `main`, and close cleanly!
     until_or("picker closed on first Enter", layout, || read(&picked) == "ok\n" && !layout().contains("* 1 "));
     // (The list's pane was started from where the viewer was started, not from the folder of the key's
     // script, which was gone before the finder had drawn.)

@@ -92,21 +92,6 @@ whose ancestors have all gone (a daemon, `(job &)`), and one in a container or
 behind ssh. Two kept folders whose `status` name one process are no answer:
 it names both and fails.
 
-**Another name for a pane** is a script's too: `keys/.rename WORKSPACE OLD
-NEW` (perl; WORKSPACE is the workspace's directory). A plain `mv` renames a
-pane as well, and its program runs on, but the layout knows panes by name:
-the old name leaves its tab and the new one gets a tab of its own. The
-script moves the folder and rewrites every mention of the name in `layout`,
-both under the lock `fux layout` and a viewer take to write the layout, so
-the pane keeps its tile, its share and the keys. NEW is claimed by making
-its folder first, as `fux start` claims a name: if anything has the name,
-nothing is changed. It reads the layout as fux writes it; one you wrote by
-hand in another form fux also reads (`row (a b)`, with a blank) is settled
-by `fux layout` first. If the layout cannot be written once the folder is
-moved, it says so and puts nothing back: the pane has its new name and a
-tab of its own. A viewer that looks between the two steps draws the new
-name as an empty pane for one frame.
-
 ## A pane's files
 
 | File | What it is |
@@ -363,7 +348,7 @@ stays open, as the resize menu does, a key that did something there does it
 again, while that menu is the one open: in no other.) A key that went to a
 pane is that pane's: its repeats and its release go there too, also while a
 menu is open, unless the pane has ended, another has its name or it has
-stopped asking meanwhile (the folder under the pane's name is looked at then, and its `modes` read: the viewer knows the folder again by its `run`, whatever has the name by then, and asks no `status` for a number. A pane written by another program than a holder, with no `run` and no `status` at all, is known by its folder's device and inode, and gets its releases too. And a pane given another name with `keys/.rename` while a key is down in it is the same folder: the key's repeats and its release go to it under its new name: where the name the key went to has not that folder any more, the viewer looks for the folder among the panes of its workspace. One moved out of its workspace, or to a name with a dot first, is no pane any more, and the release is dropped).
+stopped asking meanwhile (the folder under the pane's name is looked at then, and its `modes` read: the viewer knows the folder again by its `run`, whatever has the name by then, and asks no `status` for a number. A pane written by another program than a holder, with no `run` and no `status` at all, is known by its folder's device and inode, and gets its releases too. And a pane given another name while a key is down in it is the same folder: the key's repeats and its release go to it under its new name: where the name the key went to has not that folder any more, the viewer looks for the folder among the panes of its workspace. One moved out of its workspace, or to a name with a dot first, is no pane any more, and the release is dropped).
 When the keys leave a pane with a key of its still down (another pane or
 workspace gets them, or the viewer leaves), the viewer tells that pane
 itself that the key is let go, since the terminal, asked for the next pane's
@@ -582,14 +567,13 @@ follows an output with no line break; it says so if the command printed
 nothing or its output was cleared away; of a long output that Ctrl-L or `clear` cut in two,
 the part that had scrolled into history is all there is, and it opens that) and `p` the editor at the last marked prompt but one, or at the only one
 (both for a shell that marks its prompts, and both also while the pane shows a
-program's own screen: for these two the text is the main screen's and its history, whichever screen is drawn. For `c` and the search the text of a pane that shows a program's own screen is that screen and no more, which is what is there to be read: a program that fills the screen keeps what it has shown before to itself. For bash from 4.4 on, `PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'; PS0='\e]133;C\a';
+program's own screen: for these two the text is the main screen's and its history, whichever screen is drawn. For `c` the text of a pane that shows a program's own screen is that screen and no more, which is what is there to be read: a program that fills the screen keeps what it has shown before to itself. For bash from 4.4 on, `PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'; PS0='\e]133;C\a';
 PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'`, the `printf` put first in a
 `PROMPT_COMMAND` you have already), `C-b` send C-b itself; `t` then `n` a new tab, `w`
 workspaces (`n` new, `g` choose a workspace, `h` `l`), `r` resize (`h j k l`, repeating), `m` move
 the pane (`h` earlier, `l` later, repeating), `a` pane actions (`n` to a new tab, `k` hang
-up the pane's program), `g` arrange (`r c g m`, `t` turn), `f` find
-(`p` a pane, `t` a tab, `s` search every pane: a list in a pane of its own, chosen
-with fzf, sk or fzy if one is installed and by number or name if none is (a number is a line of the list first, and a name only if the list has no such line)). Whether a pane
+up the pane's program), `g` arrange (`r c g m`, `t` turn). The workspace list is chosen
+with fzf, sk or fzy if one is installed and by number or name if none is (a number is a line of the list first, and a name only if the list has no such line). Whether a pane
 closes when its shell exits is the script's choice too: the defaults start
 not your shell but `keys/.shell`, a few lines that run it and then remove
 the pane's own folder, however the shell ended. Which folder that is, `.shell` asks
@@ -635,65 +619,6 @@ tab shown before it is shown again (the one you came from, unless you looked
 at another meanwhile); an editor that failed first waits for Enter, so that
 what it said can be read.
 
-There is no zoom either: a pane shown alone is a tab with one pane. If you
-want the key, these two scripts are it (`keys/C-b/z` and `keys/C-b/S-z`).
-The first takes the focused pane to a tab of its own and keeps its old tab's
-line in a dot-named file of the session (`.alone.WORKSPACE+PANE`: a script's own
-file is not put into a pane's folder); the second writes that line back and
-removes the file. A pane closed while it is alone leaves that small file: `rm` it. (The
-second script edits the file by hand, which `fux layout` has no edit for, and
-so takes the same lock itself: sh has no way to, and it uses perl for that
-one line. Without perl, leave the line out: the edit is then a hand edit ("Don't" says what that risks).)
-
-```sh
-#!/bin/sh
-# show this pane alone, in a tab of its own
-# The tab's line of the layout is kept in a file of the session; `C-b Z` puts it back.
-[ -L pane ] || exit 0
-alone=$(readlink session)/.alone.$(basename "$(readlink workspace)")+$(basename "$(readlink pane)")
-[ -f "$alone" ] && { echo "already alone: C-b Z puts it back"; exit; }
-fux layout ./workspace | grep '^\*' > "$alone.new" || exit
-fux layout ./workspace break
-# A pane that was alone already has not moved: there is nothing to put back.
-if fux layout ./workspace | grep '^\*' | cmp -s - "$alone.new"
-then rm -f "$alone.new"
-else mv "$alone.new" "$alone"
-fi
-```
-
-```sh
-#!/bin/sh
-# put this pane back where `C-b z` took it from
-# The layout is text: the kept line replaces the line of the tab the pane left,
-# and the pane's own line goes.
-[ -L pane ] || exit 0
-ws=$(readlink workspace) me=$(basename "$(readlink pane)")
-alone=$(readlink session)/.alone.${ws##*/}+$me
-[ -f "$alone" ] || { echo "this pane was not taken out with C-b z"; exit; }
-# Under the lock `fux layout` takes (flock on the workspace's folder), by way of perl (optional: see above).
-[ -n "$LOCKED" ] || LOCKED=1 exec perl -e 'use Fcntl ":flock"; open(D, "<", shift) && flock(D, LOCK_EX) or die; exit(system({ $ARGV[0] } @ARGV) >> 8)' "$ws" "$0"
-awk -v me="$me" '
-  function names(line, into,    n, i, w) {
-    sub(/^[*-] /, "", line); gsub(/row\(|col\(|focus=[^ ]*|[()]|:[0-9]+/, " ", line)
-    n = split(line, w, " "); for (i = 1; i <= n; i++) into[w[i]] = 1
-  }
-  NR == FNR { kept = $0; names($0, near); delete near[me]; next }
-  { split("", here); names($0, here) }
-  (me in here) { own = $0; next }
-  !done { for (p in here) if (p in near) { print kept; done = 1; next } }
-  { print }
-  END { if (!done) print own }
-' "$alone" "$ws/layout" > "$ws/.layout.$$" && mv "$ws/.layout.$$" "$ws/layout" && rm -f "$alone"
-```
-
-Put back: the tab, the pane's place in it, every share, the focus. Not put
-back: a pane closed meanwhile (dropped), a pane opened meanwhile (it keeps
-its own tab), and a share that another viewer or script changed in the old
-tab while the pane was out, which the kept line overwrites. If the pane's
-old neighbours are in different tabs by then, the kept line replaces the
-first tab that holds one of them; with none left, the pane keeps its tab. Closing the pane
-forgets the line.
-
 **The look** is fux 1's. A pane has every cell but the one-cell line between it
 and its neighbour (`│`, `─`, a tee or a cross where lines meet); the lines
 touching the focused pane are green. There are no titles and no bar: while a
@@ -716,16 +641,7 @@ reported at its edge until a button is let go (with two held, the first to be le
 gives that tile the keys and is not passed on. The viewer uses the mouse for nothing else, and when the
 focused program does not ask, your terminal's own selection works as ever.
 
-## Search every pane, and after a reboot
-
-Both are scripts over the files, and yours to change.
-
-**`C-b f s` searches every pane of the session.** It asks for words in a pane
-of its own, lists every line that has them as they are (no pattern; each pane's `history.1`,
-`history` and main screen, not an `--out` pane's `out`, wrapped lines whole, ASCII letters of either case; ended
-panes too; a `history` put aside in the instant it is read can be missed: search again), and opens the pane's text, made anew, at the number of the line you choose, in the editor.
-`keys/.search` does it: `.text` for a pane's text, `grep`, `.pick` for the
-choice, `.edit` to open.
+## After a reboot
 
 **`sh ~/.config/fux/keys/.restore` (in your keys directory) starts anew every pane with a terminal whose program is not running.**
 (A `.restore` written by a fux before 0.44 starts a pane of `--out` anew too, and removes its `out`: before using `--out`
@@ -805,8 +721,7 @@ fux adds nothing to stop these. What happens is what Unix does:
   shows it says that the folder is gone and stays, until you show it another
   (`C-b w g`) or a new tab (`C-b t n`) makes the folder again.
 - **Don't `mv` a live pane across filesystems** (that is a copy and an `rm`).
-  Within one, the pane simply has the new name, in a tab of its own
-  (`keys/.rename` keeps its place: "Commands"). A default shell pane that was
+  Within one, the pane simply has the new name, in a tab of its own. A default shell pane that was
   moved still removes its folder when its shell ends, if it is still a pane of
   its session (`keys/.shell` asks then which folder is its own; it looks, and
   then moves what has the name out of the workspace and removes it, so a pane moved to that name between the two is removed).
@@ -854,10 +769,9 @@ fux adds nothing to stop these. What happens is what Unix does:
 - **Don't expect one shell from two viewers that find a workspace empty at
   once.** Each starts one, as each would on its own: close one.
 - **Don't put other folders in a workspace**: every folder there with a
-  pane's kind of name is shown as a pane. Files are fine. And don't make a workspace folder by hand with `|`, `&` or `\` in its name (fux makes none): the search key's list is garbled by it.
+  pane's kind of name is shown as a pane. Files are fine.
 - **Don't make `SHELL` a script whose interpreter is gone**: the file is there to run, so the default keys take the status of the start that failed for the shell's own, and the pane closes before the error can be read (`fux start -- "$SHELL"` says it and leaves it in the pane's `log`).
 - **Don't take one failed `rm -r` of a busy pane's folder for a refusal**: its holder may write a file in the moment the folder is emptied (`Directory not empty`). Once more removes it.
-- **Don't look for the `-` mark after choosing the tab already shown with `C-b f t`**: the list was a tab of its own and the one shown before it, and it is gone.
 - **Don't edit `layout` by hand just as panes come or go**: the viewer writes
   the file then too, and one of the two edits is lost. `fux layout` takes a
   lock and loses none.
@@ -886,8 +800,7 @@ attaches to one and `C-b d` detaches; a workspace with no pane gets a shell
 each time a viewer comes to show it (`keys/.empty` does that, and is yours to change; with 32 key scripts still running it is not started, the corner says so, and it is not tried again until the workspace is shown anew; a
 keys directory an earlier build wrote has none, and nothing is started), and
 `C-b t n`, in the keys as they come, starts one in a workspace whose last
-pane has ended. Tabs are tmux's windows. The choosers are `C-b f p`, `f t` and
-`f w` (a pane, a tab, a workspace); there is no "last tab" key: it would be a script.
+pane has ended. Tabs are tmux's windows. `C-b w g` chooses a workspace; there is no "last tab" key: it would be a script.
 
 ## Whose rules it follows
 

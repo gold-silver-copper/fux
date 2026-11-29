@@ -43,7 +43,7 @@ for p in "$D"/*/*/; do
   # by the line of `status`.)
   perl -e 'local $/ = "\0"; open(F, "<", shift) or exit 1; chomp(my @given = <F>);
     exit(($given[1] // "") =~ /\A(?:view|hold)\z/ ? 0 : 1)' "$p/command" && continue
-  case $(sed -n 's/^command //p' "$p/status" 2>/dev/null) in *'.edit --in '*|*'.pick '*|*'.search'|*'.search '*) continue ;; esac
+  case $(sed -n 's/^command //p' "$p/status" 2>/dev/null) in *'.edit --in '*|*'.pick '*) continue ;; esac
   kept "$p" && continue
   # (A pane that cannot be moved aside is left as it is: `mktemp` or `mv` has said why, and the end says so too.)
   old=$(mktemp -d "$D/.restore.XXXXXX") && mv "$p" "$old/pane" || { rmdir "$old" 2>/dev/null; left=1; continue; }
