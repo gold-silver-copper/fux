@@ -339,12 +339,14 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     run_of(Path::new(".")).ok_or(format!("{}: not a pane: it has no `run`", Path::new(dir).display()))?;
     let lock = sys::open(".", false).and_then(|lock| lock.lock_shared().map(|()| lock)).map_err(fail)?;
     // What became of the program is in `state`, and its number in `pid`: the holder wrote both, and the
-    // last screen after them, before its lock went. With neither, the pane is lost.
+    // last screen after them, before its lock went. With neither, the pane is lost; and so it is at an odd
+    // `generation`, a round that never ended, whatever its `state` says.
     let fact = |name: &str| text(Path::new(name), 64).trim_end().to_string();
-    let (pid, state) = (fact("pid"), fact("state"));
+    let (pid, state, generation) = (fact("pid"), fact("state"), fact("generation"));
     drop(lock);
     let pid = if pid.parse::<u32>().is_ok() { pid } else { "0".into() };
-    let state = if state.is_empty() { "lost".into() } else { state };
+    let whole = generation.parse::<u64>().is_ok_and(|n| n.is_multiple_of(2));
+    let state = if state.is_empty() || !whole { "lost".into() } else { state };
     say(format!("pid {pid}\nstate {state}").as_bytes())
 }
 

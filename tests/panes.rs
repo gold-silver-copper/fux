@@ -3317,3 +3317,18 @@ printf 'kill\n' 1<>"$two/ctl"; fux wait "$two" > /dev/null; rm -rf "$ui"
         || scratch().is_empty() && screen().starts_with("i-am-one"),
     );
 }
+
+#[test]
+fn wait_on_a_pane_whose_holder_died_in_a_round_says_its_state_is_lost() {
+    // A holder killed while `generation` was odd: the `state` there is of no whole round.
+    let session = Session::new("waitodd");
+    let pane = session.start("p", &["cat"]);
+    let holder = fact(&pane, "holder");
+    assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
+    until("the holder is gone", || !alive(&holder));
+    // (As it had made `generation` odd for a round that was to write this, and never ended.)
+    fs::write(pane.join("generation"), "3\n").unwrap();
+    fs::write(pane.join("state"), "exited 0\n").unwrap();
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert_eq!(String::from_utf8_lossy(&waited.stdout), format!("pid {}\nstate lost\n", fact(&pane, "pid")));
+}
