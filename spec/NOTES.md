@@ -9,7 +9,7 @@ jobs are gone from it, with `TileKept`, `RestoreMovesChecked` and their configs.
 - The gate takes about 7 minutes on 4 cores, under 4 GiB. `F2-bug3` is 5 minutes of it.
 
 Files:
-- `Pane.tla`: the model, 182 lines, plain TLA+.
+- `Pane.tla`: the model, 188 lines, plain TLA+.
 - `gen.sh`: writes the `.cfg` files.
 - `check.sh`: runs the gate, and fails unless each config ends as expected.
 - `trace.py`: prints a TLC counterexample as one line per step.
@@ -37,7 +37,8 @@ workers it and the trace's length change a little from run to run. A FORMAT 2 ru
 | bug 1 | `StartNotRefused`: no start ends `lockfail` | `BlockingLock` | violated: 3 steps, 80 states, <1 s | holds: 13,983 states, depth 33, <1 s |
 | bug 2 | `FrameWhole`: a whole read does not mix two rounds of one run | `StrictTogether` | violated: 13 steps, 3,350 states, <1 s | holds: 2,023,089 states, depth 41, 15 s |
 | bug 3 | `RunWhole`: a whole read is all of the run it read first | `CheckRun` | violated: 18 steps, 328,992 states, 2 s | holds (with `CloseOrder`): 35,126,063 states, depth 44, 5 min |
-| wait | `WaitMeansOver`: `fux wait` says "over" only of a run that will not live afterwards | `WaitNeedsRun` | violated: 6 steps, 272 states, <1 s | holds: 25,547 states, depth 35, <1 s |
+| wait | `WaitMeansOver`: `fux wait` says "over" only of a run that will not live afterwards | `WaitNeedsRun` | violated: 6 steps, 180 states, <1 s | holds (with `WaitTorn`): 25,547 states, depth 35, <1 s |
+| wait at an odd generation (`F1-waitodd`; its FORMAT 2 run is `F2-wait`) | `WaitTorn`: `fux wait` says `lost` of a folder whose `generation` was odd when it read `state` | `WaitOddLost` | violated: 14 steps, 2,164 states, <1 s | holds: as `F2-wait` |
 | rule 4 | `Bracket`: two equal even reads of a folder's `generation` mean its holder changed nothing between them | `LogOdd` | violated: 13 steps, 5,053 states, <1 s | holds: 8,305,652 states, depth 43, 76 s |
 
 Outside the gate, because it is close to the 10-minute cap:
@@ -45,6 +46,9 @@ Outside the gate, because it is close to the 10-minute cap:
 | Config | Invariants | Result |
 |---|---|---|
 | `F2-all`: every actor, one name, `MaxGen = 2` (one round) | all six | holds, exhaustive: 75,151,895 states, depth 40, 9 min 20 s |
+
+That run was before `WaitTorn` and the generation `fux wait` notes (`wt.g`) were added; it was
+not run again, and does not check `WaitTorn`.
 
 With `MaxGen = 4`, `F2-all` did not end in 10 minutes (74.6M states, queue still growing, no
 violation), so only the one-round version is a full result.
@@ -65,6 +69,10 @@ The counterexamples (`./check.sh F1-bug2 && python3 trace.py out/F1-bug2.out`):
 4. **`fux wait` on a folder being born.** `fux wait a` enters a folder made a moment ago and gets
    its shared lock before the starter locks it. It prints `state lost`, and then the start goes
    on. Under FORMAT 2 it refuses a folder with no `run`.
+6. **`fux wait` takes `state` at an odd generation.** The holder makes `generation` odd for its
+   last round (`HRound`), writes `state` = exited (`HState`) and is killed (`HCrash`) before it
+   makes `generation` even. `fux wait` takes the lock and prints `exited`, of a round that never
+   ended. Under FORMAT 2 an odd `generation` makes it print `lost` (3.4 step 4).
 5. **`log` written at an even generation.** The reader reads `generation` = 2. The holder, idle
    between rounds, appends a line to `log`. The reader reads 2 again: equal and even, yet the
    folder changed. Under FORMAT 2 the holder appends only while `generation` is odd.
@@ -108,7 +116,7 @@ The counterexamples (`./check.sh F1-bug2 && python3 trace.py out/F1-bug2.out`):
 | `HCrash` | 3.5; 3.1 step 6 | kill -9 of the holder, or its exit after a failed spawn |
 | `RRun1` … `RRun2`, `RProbe` | 3.3 | `lib/text` (and any script's committed read); the probe is `lib/held` |
 | `Look`, `Unlook` | the `held` row of section 2 | `lib/held DIR`: a shared `flock` for a moment |
-| `WEnter` … `WDone` | 3.4 step 4 | `fux wait` |
+| `WEnter` … `WDone` | 3.4 step 4 | `fux wait`; `WRead` says `lost` at an odd `generation` |
 | `CMove`, `CRm`, `CWait` | 3.4 step 2 | `lib/close`: `mv`, `rm in` and `ctl`, then `fux wait` and `rm -rf` |
 
 ## What the model does not cover

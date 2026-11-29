@@ -14,6 +14,7 @@ CONSTANTS Names,          \* pane names in the workspace
           CheckRun,       \* a committed read also compares run before and after (F2)
           WaitNeedsRun,   \* fux wait refuses a folder with no run (F2)
           LogOdd,         \* the holder appends to log only while generation is odd (F2) vs at any time (F1)
+          WaitOddLost,    \* fux wait says lost at an odd generation (F2) vs whatever state says (F1)
           Actors          \* which of "look" "read" "wait" "close" "log" run (starters and holders always)
 
 Runs  == 1..NR
@@ -56,7 +57,7 @@ Init ==
   /\ lk = [pc |-> "idle", f |-> 0]
   /\ rd = [pc |-> "idle", n |-> "none", run1 |-> 0, g1 |-> <<0, 0>>, a |-> <<0, 0>>, b |-> <<0, 0>>,
            g2 |-> <<0, 0>>, dirty |-> FALSE]
-  /\ wt = [pc |-> "idle", f |-> 0, out |-> "none"]
+  /\ wt = [pc |-> "idle", f |-> 0, out |-> "none", g |-> 0]
   /\ cl = [pc |-> "idle", f |-> 0]
 
 ---------------------------------------------------------------------------
@@ -137,7 +138,10 @@ WSet(w, s) == "wait" \in Actors /\ wt' = w /\ shared' = s
 WEnter == /\ wt.pc = "idle" /\ \E n \in Names : At(n) # 0 /\
              WSet([wt EXCEPT !.f = At(n), !.pc = IF WaitNeedsRun /\ ~hasRun[At(n)] THEN "refused" ELSE "lock"], shared)
 WLock  == wt.pc = "lock" /\ ~excl[wt.f] /\ WSet([wt EXCEPT !.pc = "read"], [shared EXCEPT ![wt.f] = @ \cup {"w"}])
-WRead  == wt.pc = "read" /\ WSet([wt EXCEPT !.pc = "release", !.out = IF state[wt.f] = "none" THEN "lost" ELSE state[wt.f]], shared)
+\* (An odd generation is a round that never ended: its state certifies nothing.)
+WRead  == /\ wt.pc = "read"
+          /\ WSet([wt EXCEPT !.pc = "release", !.g = gen[wt.f],
+                   !.out = IF state[wt.f] = "none" \/ (WaitOddLost /\ ~Even(gen[wt.f])) THEN "lost" ELSE state[wt.f]], shared)
 WDone  == wt.pc = "release" /\ WSet([wt EXCEPT !.pc = "out"], [shared EXCEPT ![wt.f] = @ \ {"w"}])
 
 (* 3.4 step 2, lib/close on a pane (a folder with a run): mv it to .closed.X/pane, rm in and ctl,
@@ -170,6 +174,8 @@ FrameWhole == rd.pc = "whole" /\ rd.a[1] = rd.b[1] => rd.a[2] = rd.b[2]
 RunWhole == rd.pc = "whole" => rd.a[1] = rd.run1 /\ rd.b[1] = rd.run1
 (* fux wait says "over" only of a run that will not live afterwards. *)
 WaitMeansOver == wt.pc = "out" => hpc[wt.f] \notin Alive \cup {"none"} \/ spc[wt.f] \in Ended
+(* 3.4 step 4: fux wait says lost of a folder whose generation was odd when it read state. *)
+WaitTorn == wt.pc \in {"release", "out"} /\ ~Even(wt.g) => wt.out = "lost"
 (* Rule 4: two equal even reads of one folder's generation: its holder changed nothing between them. *)
 Bracket == rd.pc \in {"run2", "probe", "whole", "torn"} /\ rd.g1 = rd.g2 /\ Even(rd.g1[2]) => ~rd.dirty
 (* 3.2 and 3.4: a committed last round has removed in and ctl; lib/close removes only a folder whose holder is gone. *)

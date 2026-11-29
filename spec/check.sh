@@ -4,7 +4,7 @@
 # F1*, none (0) for F2*. Each run is bounded to 10 minutes and 4 GiB. TLA2TOOLS names the jar.
 cd "$(dirname "$0")" || exit
 jar=${TLA2TOOLS:-../tools/tla2tools.jar}
-[ $# -gt 0 ] || set -- F1-bug1 F2-bug1 F1-bug2 F2-bug2 F1-bug3 F2-bug3 F1-wait F2-wait F1-rule4 F2-rule4
+[ $# -gt 0 ] || set -- F1-bug1 F2-bug1 F1-bug2 F2-bug2 F1-bug3 F2-bug3 F1-wait F2-wait F1-waitodd F1-rule4 F2-rule4
 mkdir -p out
 for c in "$@"; do
   c=${c%.cfg}
