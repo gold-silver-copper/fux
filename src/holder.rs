@@ -34,6 +34,7 @@ const READ_BUDGET: usize = 512 << 10;
 const INPUT_MAX: usize = 64 << 10;
 /// `history` becomes `history.1` when it is longer than this.
 const HISTORY_MAX: u64 = 4 << 20;
+const LINE_MAX: usize = 8 << 20;
 const CTL_LINE_MAX: usize = 1280;
 const LOG_MAX: usize = 64 << 10;
 /// The longest a program may hold its screen back while it draws (mode 2026).
@@ -420,6 +421,10 @@ impl Holder {
     /// written first by the next try: `history` is never cut.
     fn history(&mut self) -> io::Result<()> {
         let said = |e: io::Error| io::Error::new(e.kind(), format!("history: {e}"));
+        // (A line that passed 8 MiB is ended before what is owed of it is written.)
+        for _ in 0..end_lines(&mut self.term, &mut self.owed) {
+            self.log("a line that never ends was ended in history: the text has a line's end there");
+        }
         let mut size = fs::metadata("history").map_or(0, |m| m.len());
         // History past 4 MiB that ends a line is put aside before more is written to it: so a
         // rotation that failed is tried again first, and nothing is written past it meanwhile.
@@ -437,11 +442,6 @@ impl Holder {
             return Ok(());
         }
         let aside = size > HISTORY_MAX;
-        // A line that never ends gets a line break the program did not print (marks count from there).
-        if aside && size > 2 * HISTORY_MAX && !self.owed.contains(&b'\n') && self.term.end_line() {
-            self.owed.push(b'\n');
-            self.log("a line that never ends was ended in history: the text has a line's end there");
-        }
         if let Some(end) = self.owed.iter().rposition(|byte| *byte == b'\n').filter(|_| aside) {
             append(&mut self.owed, end + 1).map_err(said)?;
             fs::rename("history", "history.1").map_err(said)?;
@@ -563,6 +563,23 @@ impl Holder {
         }
         Ok(())
     }
+}
+
+/// Ends the line history ends in where it passes 8 MiB, again after each 8 MiB of what follows, in
+/// `owed` (the end of history the emulator gave): a line break the program did not print (marks
+/// count from there), before a character, not in it. Says how many it put in.
+pub(crate) fn end_lines(term: &mut Term, owed: &mut Vec<u8>) -> usize {
+    let mut ended = 0;
+    while let Some(back) = term.open_line().and_then(|open| open.checked_sub(LINE_MAX)).filter(|back| *back > 0) {
+        let first = owed.len().saturating_sub(back);
+        let at = (0..=first).rev().find(|at| owed.get(*at).is_none_or(|byte| byte & 0xC0 != 0x80)).unwrap_or(0);
+        if !term.end_line(owed.len() - at) {
+            break;
+        }
+        owed.insert(at, b'\n');
+        ended += 1;
+    }
+    ended
 }
 
 /// Appends the first `upto` bytes of `text` to `history`, and takes off `text` what was written.

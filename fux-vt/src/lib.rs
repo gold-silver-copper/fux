@@ -670,21 +670,31 @@ impl Term {
         true
     }
 
-    /// Ends the line history has the start of, where history has it: a line break the program did not
-    /// print, which whoever keeps history writes there (it cuts a line that never ends). What the screen
-    /// has of the line is the next line, from its start, and a mark there is on it. False, and nothing
-    /// ended, if history has no such line, or was not given all of it.
-    pub fn end_line(&mut self) -> bool {
+    /// How many bytes history has of the line it ends in, if that goes on in the screen's first row
+    /// and all of history was taken.
+    pub fn open_line(&self) -> Option<usize> {
+        self.tail.open.filter(|_| self.waits() == 0)
+    }
+
+    /// Ends that line `back` bytes before history's end (some, and fewer than the line has): a line break
+    /// the program did not print, which whoever keeps history writes there (it cuts a line that never
+    /// ends). What follows is the next line, and a mark there is on it. False, and nothing ended, if
+    /// history has no such line, or was not given all of it.
+    pub fn end_line(&mut self, back: usize) -> bool {
         let line = self.tail.lines;
-        let Some(cut) = self.tail.open.filter(|_| self.waits() == 0) else { return false };
-        let main = if self.screen.alt { &mut self.other } else { &mut self.screen.grid };
-        main.first_mut().and_then(|row| row.first_mut()).into_iter().for_each(|first| first.style.flags &= !CONT);
-        // (The character printed last may be that cell: the next may still join it. A mark there is on the screen.)
-        let last = self.cluster.as_mut().filter(|_| !self.screen.alt).and_then(|last| last.at.as_mut());
-        last.filter(|at| (at.0, at.1) == (0, 0)).into_iter().for_each(|at| at.2.style.flags &= !CONT);
-        let here = self.marks.iter_mut().filter(|mark| mark.0 == At::Text(line, cut));
-        here.for_each(|mark| mark.0 = At::Screen(0, 0));
-        self.tail = Tail { lines: line + 1, ..Tail::default() };
+        let Some(cut) = self.open_line().and_then(|open| open.checked_sub(back)).filter(|cut| *cut > 0 && back > 0)
+        else {
+            return false;
+        };
+        for mark in &mut self.marks {
+            if let At::Text(at, bytes) = &mut mark.0
+                && *at == line
+                && *bytes >= cut
+            {
+                (*at, *bytes) = (line + 1, *bytes - cut);
+            }
+        }
+        self.tail = Tail { lines: line + 1, open: Some(back) };
         true
     }
 

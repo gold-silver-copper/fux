@@ -251,3 +251,24 @@ fn a_round_of_writing_comes_40_times_a_second_under_output_and_up_to_125_times_w
     assert_eq!(round_due(at(1000), Some(at(100)), at(900), at(1000), 0, true), Some(ms(410)));
     assert_eq!(round_due(at(5010), Some(at(10)), at(900), at(5010), 0, true), Some(Duration::ZERO));
 }
+
+#[test]
+fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_once() {
+    // 17 MiB of one line, given to the holder whole: it is ended after 8 MiB of it, and after 8 MiB
+    // of what follows, before a character rather than in it (`é` would straddle 16 MiB).
+    let mut term = Term::new(80, 2);
+    let line = format!("{}é{}\x1b]133;C\x07MARK\x1b]133;D\x07zz", "x".repeat((16 << 20) - 1), "y".repeat(1 << 20));
+    let mut owed = Vec::new();
+    for piece in line.as_bytes().chunks(1 << 20) {
+        term.feed(piece);
+        owed.extend_from_slice(term.take(0).history.as_bytes());
+    }
+    assert_eq!(crate::holder::end_lines(&mut term, &mut owed), 2);
+    let lines: Vec<&[u8]> = owed.split(|byte| *byte == b'\n').collect();
+    assert_eq!(lines.iter().map(|line| line.len()).collect::<Vec<_>>()[..2], [8 << 20, (8 << 20) - 1]);
+    assert!(lines[2].starts_with("é".as_bytes()) && String::from_utf8(owed.clone()).is_ok());
+    // The mark is where what it marked is in the third line: history's and then the screen's.
+    let third = [lines[2], files::render(&term, false).unwrap().screen.replace('\n', "").as_bytes()].concat();
+    let mark = term.marks().into_iter().find(|mark| matches!(mark.kind, crate::term::MarkKind::Output)).unwrap();
+    assert_eq!((mark.line, &third[mark.byte..mark.byte + 4]), (2, &b"MARK"[..]));
+}

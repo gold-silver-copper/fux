@@ -766,38 +766,27 @@ fn each_screen_is_told_by_its_own_name_whichever_is_shown_and_in_its_own_numberi
 #[test]
 fn a_line_ended_where_history_has_it_is_two_lines_of_the_text_and_its_marks_are_on_the_second() {
     // A line of 12 characters in rows of 4, a mark at its 8th and one at its end: two rows are
-    // in history, and whoever keeps it ends the line there (a line that never ends is cut).
+    // in history, and whoever keeps it ends the line in them (a line that never ends is cut).
     let mark = |kind: &str| format!("\x1b]133;{kind}\x07");
     let printed = format!("abcdefgh{}ijkl{}\r\nz", mark("C"), mark("D"));
     let mut term = term(4, 2, &printed);
     let _ = term.take(0);
     assert_eq!((term.marks_text().as_str(), term.top(), term.wraps().as_str()), ("0 8 output\n0 12 end\n", 0, "0"));
-    assert!(term.end_line() && !term.end_line());
-    // The text is `abcdefgh`, a line's end that whoever keeps history writes, then `ijkl`: the
-    // marks are where what they marked is, and the screen's first row is a line's first.
-    assert_eq!((term.marks_text().as_str(), term.top(), term.wraps().as_str()), ("1 0 output\n1 4 end\n", 1, ""));
-    assert!(term.peek().history.is_empty() && term.plain() == "ijkl\nz\n");
-    // The marks are on the screen's row and go where it goes: a row put in above it, and they are a line on.
-    let mut moved = crate::tests::term(4, 2, &printed);
-    let _ = moved.take(0);
-    assert!(moved.end_line());
-    moved.feed(b"\x1b[H\x1b[LX");
-    assert_eq!((moved.plain().as_str(), moved.marks_text().as_str()), ("X\nijkl\n", "2 0 output\n2 4 end\n"));
+    // It is ended 6 bytes before history's end: none and all of it are not places to end it.
+    assert!(term.open_line() == Some(8) && !term.end_line(0) && !term.end_line(8) && term.end_line(6));
+    // The text is `ab`, a line's end that whoever keeps history writes, then `cdefgh` and `ijkl`:
+    // the marks are where what they marked is, and the screen's first row goes on in the second line.
+    assert_eq!((term.marks_text().as_str(), term.top(), term.wraps().as_str()), ("1 6 output\n1 10 end\n", 1, "0"));
+    assert!(term.open_line() == Some(6) && term.peek().history.is_empty() && term.plain() == "ijkl\nz\n");
     // The text goes on as any: the next rows are that second line's, and the marks stay on it.
     term.feed(b"\r\ny\r\nx");
     assert_eq!(
         (term.peek().history.as_str(), term.marks_text().as_str(), term.top()),
-        ("ijkl\nz\n", "1 0 output\n1 4 end\n", 3)
+        ("ijkl\nz\n", "1 6 output\n1 10 end\n", 3)
     );
-    // A character that joins the one printed last joins it also when the line was ended in between.
-    let mut joined = crate::tests::term(2, 1, "abe");
-    let _ = joined.take(0);
-    assert!(joined.end_line());
-    joined.feed("\u{301}".as_bytes());
-    assert_eq!(joined.plain(), "e\u{301}\n");
     // While not all of the line's start was taken, nothing is ended.
     let mut waits = crate::tests::term(4, 2, "abcdefghij");
-    assert!(!waits.end_line() && waits.top() == 0);
+    assert!(waits.open_line().is_none() && !waits.end_line(1) && waits.top() == 0);
 }
 
 #[test]
