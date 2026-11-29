@@ -1,23 +1,22 @@
-//! The pane-file codec: turning a terminal's screens, modes, links and marks
+//! The pane-file codec: turning a terminal's screens, modes and marks
 //! into the text formats fux writes to a pane folder, and reading
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, FOREGROUND, LINKS_LIST_MAX, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style,
-    Term, continues, text_cells, with_next,
+    BACKGROUND, Cell, Color, FOREGROUND, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style, Term, continues,
+    text_cells, with_next,
 };
 use std::fmt::Write as _;
 
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
-/// 0 on the alternate one, which is in no text), then the rows that go on; its links.
+/// 0 on the alternate one, which is in no text), then the rows that go on.
 pub struct Files {
     pub screen: String,
     pub styled: String,
     pub lines: String,
-    pub links: String,
 }
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
@@ -29,11 +28,11 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     };
     let top = if alt { 0 } else { term.tail.lines };
     let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
-    Some(Files { screen, styled: looks(grid, &term.own), lines, links: links_of(term, grid, top) })
+    Some(Files { screen, styled: looks(grid, &term.own), lines })
 }
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's
-/// side of `render`): cells and looks, and none of what `parse_modes` and `set_link` say.
+/// side of `render`): cells and looks, and none of what `parse_modes` says.
 pub fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
@@ -63,13 +62,6 @@ pub fn read_screen(styled: &str, cols: usize) -> Screen {
         term.screen.cols = term.screen.cols.saturating_sub(1);
     }
     term.screen
-}
-
-/// Says of a cell which link it is part of (for a reader that has the links from a file).
-pub fn set_link(screen: &mut Screen, row: usize, col: usize, link: u16) {
-    if let Some(cell) = screen.grid.get_mut(row).and_then(|cells| cells.get_mut(col)) {
-        cell.link = link;
-    }
 }
 
 /// How input is to be sent to the program, as words: what the `modes` file says.
@@ -164,12 +156,12 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell { style: Style { fg: own(Color::Default, Some(FOREGROUND)), ..plain }, ..Cell::blank(plain) };
-    // (The marks are no looks, and a link is none here: the file has no links. An underline
+    // (The marks are no looks. An underline
     // with no colour of its own has the text's.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, flags } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(FOREGROUND)), own(bg, Some(BACKGROUND)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, link: 0, ..*cell }
+        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = row.last().filter(|cell| goes_on && cell.style.flags & PAD != 0);
@@ -200,31 +192,6 @@ pub(crate) fn row_styled(row: &[Cell], goes_on: bool, screen: bool, own: &Own, j
     if style != plain {
         out.push_str("\x1b[m");
     }
-}
-
-/// The links on a screen, a line each: `LINE COL LEN ADDRESS`. LINE is the line's number, the
-/// first row's being `top`; COL counts cells from the start of that line's first row on the
-/// screen, a whole row for each row before; LEN is how many cells, in reading order.
-fn links_of(term: &Term, grid: &[Vec<Cell>], top: usize) -> String {
-    // (A list that would be longer than a reader reads ends before the run that makes it so.)
-    let (mut out, mut full) = (String::new(), false);
-    for (line, rows) in (top..).zip(grid.chunk_by(|_, next| continues(next))) {
-        // A run is a line's cells of one link, one after the other: no link after the line's
-        // last cell ends the run that reaches it.
-        let (mut start, mut open) = (0, 0);
-        for (at, link) in rows.iter().flatten().map(|cell| cell.link).chain([0]).enumerate() {
-            if link != open && open != 0 {
-                let address = term.link(open);
-                let record = format!("{line} {start} {} {}\n", at - start, address.unwrap_or_default());
-                full |= out.len() + record.len() > LINKS_LIST_MAX;
-                if address.is_some() && !full {
-                    out.push_str(&record);
-                }
-            }
-            (start, open) = if link == open { (start, open) } else { (at, link) };
-        }
-    }
-    out
 }
 
 /// The rows of a screen that go on from the row above (the text wrapped into them), as numbers

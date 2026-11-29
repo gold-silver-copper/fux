@@ -19,8 +19,7 @@ says the same in the same round, of the program). Whether a pane lives:
   file. What a key does: the file of its name. Whether the pane's files
   agree: that `generation` is even. A name is a thing and never a role:
   `main/screen` is the main screen whichever is drawn, and a fact counts in
-  the numbering of the thing it is of (a screen's links in that screen's
-  lines, the marks in the pane's text). In the code as in the
+  the numbering of the thing it is of (the marks in the pane's text). In the code as in the
   files: no field mirrors another, and what is kept of a file is kept under
   that file's stamp and read again when the stamp changes.
 - **What is derived.** The viewer's picture, from the screens and the layout.

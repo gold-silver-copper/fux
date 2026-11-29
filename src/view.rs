@@ -6,7 +6,7 @@
 
 use crate::layout::{self, Layout, Rect};
 use crate::sys::{self, Winsize};
-use crate::term::{BOLD, Cell, Color, DIM, LINKS_LIST_MAX, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files};
+use crate::term::{BOLD, Cell, Color, DIM, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files};
 use crate::width::Joiner;
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
@@ -59,8 +59,6 @@ struct Pane {
     /// Which folder what is known here was read of: kept while the pane is no tile.
     of: Option<Folder>,
     state: String,
-    /// The addresses of the links on the screen: a cell's `link` less one is its place here.
-    addresses: Vec<String>,
     /// The size last asked for (and the cell's, in pixels) of that folder: asked once, not fought over.
     asked: Option<(usize, usize, (u16, u16))>,
     /// The title its program set (the `title` file), without control characters.
@@ -138,9 +136,6 @@ struct View {
     message: String,
     /// While waiting for the device attributes reply, even a lone ESC may start an answer.
     asking: Option<Instant>,
-    /// The addresses of the links of the last frame: a cell's `link` in `front` less one is its
-    /// place here. Each frame makes its own, of its tiles' panes' addresses in turn.
-    links: Vec<String>,
     /// The keys that are down, as far as the terminal tells, and where the press of each went:
     /// those whose press went to a script or a pane. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), Went)>,
@@ -185,7 +180,7 @@ struct View {
 /// its mode is put back after it. (The cursor's shape and colour are put to the terminal's own,
 /// not to what another program may have made them before.) A viewer of one pane (`view_pane`)
 /// does not write it: whoever has its terminal does, as often as it likes.
-pub const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b]112\x1b\\\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
+pub const LEAVING: &[u8] = b"\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b]112\x1b\\\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
 
 /// What a viewer with no terminal says: here, and before a folder is made for a path it was given.
 pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input";
@@ -281,7 +276,6 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<String>
         pause: false,
         menu: None,
         message: String::new(),
-        links: Vec::new(),
         down: Vec::new(),
         joins: None,
         told_focus: None,
@@ -303,7 +297,7 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<String>
         own,
         ctl_line: Vec::new(),
     };
-    const START: &str = "\x1b]8;;\x1b\\\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u";
+    const START: &str = "\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u";
     view.write(START.to_string() + if view.only.is_some() { "" } else { "\x1b[?2027$p\x1b[c" });
     let result = view.run(&ctl, &wrote);
     // The keys leave with the viewer: a key that is down in a pane is let go there.
@@ -979,7 +973,6 @@ impl View {
         });
         let mut cursor = String::new();
         let mut cursor_colour = None;
-        let (mut links, mut numbers): (Vec<String>, HashMap<String, u16>) = (Vec::new(), HashMap::new());
         let mut title = None;
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         let mut wants_focus = None;
@@ -1022,17 +1015,6 @@ impl View {
                     {
                         cell = Cell { ch: '?', more: ['\0'; MORE], ..cell };
                     }
-                    // A drawn link's number is its address's place in this frame's table, an address
-                    // there once (past 65,535 of them, no link).
-                    let address = pane.addresses.get(usize::from(cell.link).wrapping_sub(1));
-                    cell.link = address.map_or(0, |address| match numbers.get(address) {
-                        Some(number) => *number,
-                        None => u16::try_from(links.len() + 1).map_or(0, |number| {
-                            links.push(address.clone());
-                            numbers.insert(address.clone(), number);
-                            number
-                        }),
-                    });
                     if let Some(slot) = back.get_mut((body.y + y) * w + body.x + x) {
                         *slot = cell;
                     }
@@ -1117,7 +1099,7 @@ impl View {
                 (false, false) => '─',
             };
             let near = focus.is_some_and(|f| x + 1 >= f.x && x <= f.x + f.w && y + 1 >= f.y && y <= f.y + f.h);
-            *cell = Cell { ch, more: ['\0'; MORE], style: colour(if near { 2 } else { 240 }, None, 0), link: 0 };
+            *cell = Cell { ch, more: ['\0'; MORE], style: colour(if near { 2 } else { 240 }, None, 0) };
         }
         // A notice sits in the bottom right corner until the next key: what is
         // wrong with the layout file, what a script said, or that there are no panes.
@@ -1233,13 +1215,6 @@ impl View {
         cursor.push_str(&format!("\x1b[={keys}u"));
         let mut style = None;
         let mut at = None;
-        // The link the terminal has open (OSC 8) is changed here alone, and only to another.
-        let mut pen = 0;
-        let mut link = |out: &mut String, next: u16| {
-            if std::mem::replace(&mut pen, next) != next {
-                out.extend(["\x1b]8;;", address(&links, next).unwrap_or_default(), "\x1b\\"]);
-            }
-        };
         // The cells from here to `again` are sent whether they changed or not: a character before
         // them may have been drawn over them.
         let mut again = 0;
@@ -1256,9 +1231,7 @@ impl View {
                 joiner.joins(new.ch);
             }
             new.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
-            // (A link is the same link if its address is: each frame numbers its own.)
-            let same = Cell { link: 0, ..*new } == Cell { link: 0, ..*old }
-                && address(&links, new.link) == address(&self.links, old.link);
+            let same = new == old;
             *old = *new;
             if same && i >= again {
                 continue;
@@ -1273,8 +1246,6 @@ impl View {
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
             if at != Some(i) || !ascii || x == 0 {
-                // (A link is closed before the cursor moves: none is open over cells not drawn.)
-                link(&mut out, 0);
                 out.push_str(&place);
             }
             if style != Some(new.style) {
@@ -1285,24 +1256,15 @@ impl View {
                 out.push('\u{200b}');
             }
             // A wide character that may come out narrower (one of several parts, an emoji) is
-            // drawn over two blanks, of its link as it is (closed again before the cursor goes
-            // back over them); the cells one may come out over are sent after it.
+            // drawn over two blanks; the cells one may come out over are sent after it.
             if new.wide() && !new.plain() {
-                link(&mut out, new.link);
                 out.push_str("  ");
-                link(&mut out, 0);
                 out.push_str(&place);
             }
-            // A cell that is part of a link is drawn inside it (OSC 8): the link is opened before
-            // the first such cell and closed before the next cell that is not part of it, so
-            // none reaches past its tile or over a line between tiles.
-            link(&mut out, new.link);
             out.extend(new.chars());
             again = again.max(i + 1 + usize::from(new.wide()) + new.spill());
             at = ascii.then_some(i + 1);
         }
-        link(&mut out, 0);
-        self.links = links;
         // This terminal's title is the focused pane's; with none, it is what it was before the viewer.
         if title != self.title {
             out.push_str(&title.as_ref().map_or("\x1b[23;2t\x1b[22;2t".into(), |title| format!("\x1b]2;{title}\x07")));
@@ -1341,11 +1303,6 @@ fn cells(text: &str, style: Style) -> Vec<Cell> {
     let mut row = Term::new(2 * text.len() + 1, 1);
     row.feed(bytes.as_bytes());
     (0..row.shown().cursor.col).filter_map(|x| row.shown().cell_at(0, x).copied()).collect()
-}
-
-/// The address of a link of the given number in a frame's table of them.
-fn address(table: &[String], number: u16) -> Option<&str> {
-    table.get(usize::from(number).checked_sub(1)?).map(String::as_str)
 }
 
 /// Puts cells on a row from column `x`, at most `room` of them and none past
@@ -1433,48 +1390,6 @@ impl Pane {
             cursor.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
         self.cursor_colour = cursor.next().filter(|colour| colour.len() == 7).and_then(crate::term::colour);
         self.state = fact("state", 64).trim_end().to_string();
-        // The links (`links`: line, cells into it, how many cells, address) are put on the cells.
-        // `lines` says which line each row is of (the first row's, then the rows that go on); a
-        // row starts as many cells into its line as the rows of that line above it hold. An
-        // address is plain printable text.
-        let lines = fact("shown/lines", 4096);
-        let mut lines = lines.lines().map(&numbers);
-        let (top, rows) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
-        let (mut line, mut base, mut starts) = (top.first().copied().unwrap_or(0), 0, Vec::new());
-        for row in 0..self.screen.rows {
-            (line, base) = if row > 0 && !rows.contains(&row) { (line.saturating_add(1), 0) } else { (line, base) };
-            starts.push((line, base));
-            base += cols;
-        }
-        // (Whole records only: a list cut by the bound ends before its last line's end. A thousand
-        // addresses, as a holder keeps, and no more cells than the screen has.)
-        let list = fact("shown/links", LINKS_LIST_MAX as u64);
-        let whole = list.rfind('\n').and_then(|end| list.get(..end)).unwrap_or_default();
-        let (mut known, mut cells): (HashMap<&str, u16>, usize) = (HashMap::new(), self.screen.rows * cols);
-        for run in whole.lines() {
-            let mut fields = run.splitn(4, ' ');
-            let mut number = || fields.next().and_then(|n| n.parse::<usize>().ok());
-            let (Some(line), Some(from), Some(length)) = (number(), number(), number()) else { continue };
-            let address = fields.next().unwrap_or_default();
-            if address.is_empty() || address.len() > 2048 || !address.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-                continue;
-            }
-            let link = match known.get(address) {
-                Some(link) => *link,
-                None if self.addresses.len() < 1000 => {
-                    self.addresses.push(address.to_string());
-                    known.insert(address, self.addresses.len() as u16);
-                    self.addresses.len() as u16
-                }
-                None => continue,
-            };
-            for (row, (_, base)) in starts.iter().enumerate().filter(|(_, (of, _))| *of == line) {
-                for col in (from.max(*base)..(from.saturating_add(length)).min(base + cols)).take(cells) {
-                    files::set_link(&mut self.screen, row, col - base, link);
-                    cells -= 1;
-                }
-            }
-        }
         let title = fact("title", 1024);
         self.title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)

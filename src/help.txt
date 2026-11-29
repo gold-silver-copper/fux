@@ -129,8 +129,8 @@ status  three lines: holder N / pid N (the program's) / command ... (no pid line
         program runs: none at all if it could not be started)
 command the program and its arguments as given, each ended by a zero byte (absent until the
         program runs): tr '\0' '\n' < command
-main/, alt/, shown   a folder for each screen, the same four names in each (screen,
-        screen.styled, lines, links), in a pane with a terminal: main always, the
+main/, alt/, shown   a folder for each screen, the same three names in each (screen,
+        screen.styled, lines), in a pane with a terminal: main always, the
         screen a shell prints on; alt while a full-screen program has the alternate screen (kept
         if the pane ends under it); shown, a link to the one that is drawn. A name never changes
         which screen it means
@@ -151,10 +151,6 @@ marks   `LINE AT KIND`, a line for each prompt mark of a shell that makes them (
         last thousand
 marks.dropped   a number: how many marks were dropped from the front of `marks` (`0` until
         there were more than a thousand). Line n of `marks` is mark number that + n (below)
-links   (in a screen's folder) `LINE COL LEN ADDRESS` for each link (OSC 8) on that screen,
-        e.g. `24 0 4 https://x.y`: LINE counts as the first line of that folder's `lines`
-        does (screen row = LINE - that number, if no row above wraps), COL is the first cell
-        from 0, LEN the number of cells
 out     (a pane started with --out, and only such a pane: it is made before `run`) what its
         program wrote to its output and errors, as it wrote it, without bound
 log     what the holder refused or lost. (Also: clipboard.)
@@ -228,7 +224,7 @@ leaving it. `alt/` is filled before `shown` is turned to it, and removed after i
 back: wait for the link, not for a file. Send keys as bytes; after each, wait for a changed
 frame or for the text you expect.
     shows() { n=0; until [ "$(readlink "$1/shown")" = "$2" ]; do n=$((n+1)); [ $n -lt "${3:-100}" ] || return 1; sleep 0.1; done; }
-    printf 'less "%s/status"\r' "$P" > "$P/in"; shows "$P" alt; readlink "$P/shown"; ls "$P/alt"     # alt, and its five files
+    printf 'less "%s/status"\r' "$P" > "$P/in"; shows "$P" alt; readlink "$P/shown"; ls "$P/alt"     # alt, and its four files
     grep '<<t1' "$P/main/screen"              # under less: the shell's screen, with the tag printed above
     f=$(frame "$P"); printf '/pid\r' > "$P/in"; changed "$P" "$f"      # search; vim: printf '\033:wq\r'
     printf 'q' > "$P/in"; shows "$P" main; readlink "$P/shown"                                    # main

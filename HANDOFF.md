@@ -82,8 +82,8 @@ generation                      odd while the holder writes a round, even when d
 size, cursor, modes             the terminal: size; the cursor on the screen shown; input modes
 title, cwd, clipboard, notice   what the program said
 shown -> main | alt             the screen being drawn
-main/ screen screen.styled lines links    the main screen, always in a pane with a terminal
-alt/  screen screen.styled lines links    the alternate screen, while a program has it
+main/ screen screen.styled lines    the main screen, always in a pane with a terminal
+alt/  screen screen.styled lines    the alternate screen, while a program has it
 history, history.styled (.1)    the text that scrolled off the main screen
 marks                           OSC 133 prompt marks, in the text's numbering
 marks.dropped                   how many marks `marks` no longer has: its line n is mark number that + n
@@ -93,7 +93,7 @@ out                             with --out alone: the program's output and error
 `alt/` can also remain after a pane ended under a full-screen program. A name is a thing and never a
 role; a fact counts in the numbering of the thing it is of.
 
-Reading: the screens, `lines`, `links`, `cursor`, `size`, `modes`, `state` and the other
+Reading: the screens, `lines`, `cursor`, `size`, `modes`, `state` and the other
 facts the holder publishes are each replaced in one rename, so one of them read alone is always
 whole. `history` (appended, and cut back when a resize takes lines back) is written
 in place, inside a round. `generation` brackets a round: a script that reads several files keeps the
@@ -106,9 +106,9 @@ round: `log`, `cwd` (a program may write it itself), the FIFOs, and files script
 ## Standards
 
 Controls follow xterm (`TERM=xterm-256color`); text segmentation follows UAX #29; widths follow fux's
-own documented rule (modern terminals'); each protocol follows its own spec (kitty keyboard, OSC 8,
+own documented rule (modern terminals'); each protocol follows its own spec (kitty keyboard,
 OSC 133, mode 2026, ...) except where the README says otherwise: its departures are rows in the README,
-and what is left out (among them OSC 8 link ids, clipboard reads, pictures) is in "Left out".
+and what is left out (among them OSC 8 links, clipboard reads, pictures) is in "Left out".
 `tools/referee` runs a corpus of byte streams through this emulator, the old fux-vt, tmux and xterm and
 compares text and cursor; CI fails on a disagreement that is not listed.
 

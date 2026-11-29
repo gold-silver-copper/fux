@@ -10,8 +10,8 @@ use crate::{
 };
 
 impl Term {
-    /// For tests: of the screen shown, its text plain and with its looks, the rows that go on, the
-    /// links, and the lines before it.
+    /// For tests: of the screen shown, its text plain and with its looks, the rows that go on,
+    /// and the lines before it.
     pub fn plain(&self) -> String {
         files::render(self, self.screen.alt).map(|files| files.screen).unwrap_or_default()
     }
@@ -22,9 +22,6 @@ impl Term {
         files::render(self, self.screen.alt)
             .and_then(|files| files.lines.lines().nth(1).map(String::from))
             .unwrap_or_default()
-    }
-    pub fn links(&self) -> String {
-        files::render(self, self.screen.alt).map(|files| files.links).unwrap_or_default()
     }
     pub fn top(&self) -> usize {
         files::render(self, self.screen.alt).and_then(|files| files.lines.lines().next()?.parse().ok()).unwrap_or(0)
@@ -89,15 +86,13 @@ fn every_line_printed_is_on_the_screen_or_in_history_in_order() {
 #[test]
 fn styled_history_has_historys_lines_with_their_looks() {
     // A line with colours, one that wraps (its rows are joined, each from and to the default
-    // style), wide characters, a link (text only: history is text), blanks with a colour to the
+    // style), wide characters, blanks with a colour to the
     // row's end, and a line with none of it: what a plain row costs is its text once more.
-    let link = "\x1b]8;;http://x.example/\x1b\\link\x1b]8;;\x1b\\";
-    let text = format!(
-        "\x1b[1;31mred\x1b[m plain\r\n\x1b[32mgreen wraps\x1b[m\r\n日本 {link}\r\n\x1b[44mbar\x1b[K\x1b[m\r\nbare\r\n"
-    );
+    let text =
+        "\x1b[1;31mred\x1b[m plain\r\n\x1b[32mgreen wraps\x1b[m\r\n日本 wide\r\n\x1b[44mbar\x1b[K\x1b[m\r\nbare\r\n";
     let mut term = term(8, 2, &format!("{text}1\r\n2"));
-    assert_eq!(term.peek().history, "red plain\ngreen wraps\n日本 link\nbar\nbare\n");
-    let styled = "\x1b[0;1;31mred\x1b[0m plain\n\x1b[0;32mgreen wr\x1b[m\x1b[0;32maps\x1b[m\n日本 link\n\x1b[0;44mbar     \x1b[m\nbare\n";
+    assert_eq!(term.peek().history, "red plain\ngreen wraps\n日本 wide\nbar\nbare\n");
+    let styled = "\x1b[0;1;31mred\x1b[0m plain\n\x1b[0;32mgreen wr\x1b[m\x1b[0;32maps\x1b[m\n日本 wide\n\x1b[0;44mbar     \x1b[m\nbare\n";
     assert_eq!(term.peek().styled, styled);
     // Rows a resize sends there go to both, and are taken back from both: from what was not
     // yet taken, and by the count of what was.
@@ -122,14 +117,11 @@ fn styled_history_has_historys_lines_with_their_looks() {
     term.feed(b"\x1bc\x1b[33mafter\r\n\r\n\r\n");
     assert!(same_lines(&term) && term.peek().styled.ends_with("\x1b[0;33mafter\x1b[m\n\n"));
     // Where a line's rows are joined, two characters that were two cells stay two: U+200B is
-    // between them as it is inside a row, also before a row that is copied as it is. A blank
-    // that is only part of a link is no look, and is cut at a line's end as in `history`.
+    // between them as it is inside a row, also before a row that is copied as it is.
     let flag = crate::tests::term(2, 2, "a\u{1f1ef}X\x1b[2;1H\u{1f1f5}\r\n\r\n");
     assert_eq!(flag.peek().styled, "a\u{1f1ef}\u{200b}\u{1f1f5}\n");
     let prepend = crate::tests::term(2, 2, "abX\x1b[1;2H\u{600}\x1b[2;2H\r\n\r\n");
     assert_eq!(prepend.peek().styled, "a\u{600}\u{200b}X\n");
-    let linked = crate::tests::term(4, 1, "x\x1b]8;;https://example.test\x07 \x1b]8;;\x07\r\n");
-    assert_eq!(linked.peek().styled, "x\n");
 }
 
 #[test]
@@ -553,63 +545,6 @@ fn two_readings_of_the_marks_say_what_was_marked_between_them_whatever_moved_or_
 }
 
 #[test]
-fn a_link_is_on_its_cells_through_scrolling_erasing_and_wrapping_and_ends_at_history() {
-    let link = |address: &str, text: &str| format!("\x1b]8;id=1;{address}\x1b\\{text}\x1b]8;;\x07");
-    let mut term = term(10, 3, &format!("a{}b\r\n{}", link("http://x.example/", "link"), link("file:///y", "漢字")));
-    assert_eq!(term.links(), "0 1 4 http://x.example/\n1 0 4 file:///y\n");
-    // The screens stay text and colours: a link is in no screen file.
-    assert!(!term.styled().contains("\x1b]") && term.plain() == "alinkb\n漢字\n\n");
-    // Written over or erased, a cell is no longer part of the link; an address that is not
-    // plain printable text is no link.
-    term.feed(format!("\x1b[1;3HX\x1b[2;3H\x1b[K\x1b[3;1H{}", link("http://bad example/", "no")).as_bytes());
-    // (Nor is one with a control byte in it, which a string loses on its way: what is left of
-    // the address is another address.)
-    term.feed(format!("{}{}", link("http://a\x01b/", "no"), link("http://d\x7fx/", "no")).as_bytes());
-    assert_eq!(term.links(), "0 1 1 http://x.example/\n0 3 2 http://x.example/\n1 0 2 file:///y\n");
-    // A link that wraps is one run of cells in reading order, and still one after the text is
-    // wrapped anew; its line's number is a mark's kind of number.
-    let mut long = crate::tests::term(6, 4, &format!("x\r\nab{}", link("http://w/", "0123456789")));
-    assert_eq!(long.links(), "1 2 10 http://w/\n");
-    long.resize(4, 6);
-    assert!(long.links() == "1 2 10 http://w/\n", "{}", long.links());
-    long.resize(20, 4);
-    assert!(long.links() == "1 2 10 http://w/\n", "{}", long.links());
-    // What scrolls into history takes its links' cells with it: history is text.
-    long.feed(b"\r\n1\r\n2\r\n3\r\n4");
-    assert_eq!((long.links().as_str(), long.top()), ("", 2));
-    // The table of addresses is bounded: those no cell uses any more make room.
-    let mut many = Term::new(10, 2);
-    for n in 0..1500 {
-        many.feed(format!("\r{}", link(&format!("http://h/{n}"), "x")).as_bytes());
-    }
-    assert_eq!((many.links().as_str(), many.peek().refused.len()), ("0 0 1 http://h/1499\n", 0));
-    // A cell that is off the screen for a while keeps its address: a row a resize set aside
-    // comes back with the link it had, however many links were made meanwhile.
-    let mut aside = crate::tests::term(10, 3, &format!("{}\r\n\r\nb", link("http://A/", "a")));
-    aside.resize(10, 1);
-    for n in 0..1200 {
-        aside.feed(format!("\r{}", link(&format!("http://h/{n}"), "x")).as_bytes());
-    }
-    aside.resize(10, 3);
-    assert!(aside.links().starts_with("0 0 1 http://A/\n"), "{}", aside.links());
-    // A blank that is part of a link is text to wrapping anew; a soft reset ends the link that
-    // was being printed.
-    let mut blank = crate::tests::term(4, 2, &format!("{}\r", link("http://s/", "X ")));
-    blank.resize(5, 2);
-    assert!(blank.links() == "0 0 2 http://s/\n", "{}", blank.links());
-    blank.feed(b"\x1b]8;;http://open/\x1b\\\x1b[!pZ");
-    assert_eq!(blank.links(), "0 1 1 http://s/\n");
-    // The list is no longer than a reader reads: it ends before the run that would make it so.
-    let wide = "http://".to_string() + &"w".repeat(2041);
-    let mut full = Term::new(2, 200);
-    full.feed((0..199).map(|n| format!("\x1b[{};1H{}", n + 1, link(&wide, "x"))).collect::<String>().as_bytes());
-    // (And there it ends: a shorter run after that one is not in it either.)
-    full.feed(format!("\x1b[200;1H{}", link("http://s/", "x")).as_bytes());
-    assert_eq!((full.links().len() <= crate::LINKS_LIST_MAX, full.links().lines().count()), (true, 127));
-    assert!(!full.links().contains("http://s/"));
-}
-
-#[test]
 fn queries_are_answered_with_nobody_watching() {
     let term = term(80, 24, "\x1b[c\x1b[>c\x1b[5n\x1b[3;7H\x1b[6n\x1b[?2004$p\x1b[18t");
     assert_eq!(
@@ -892,24 +827,20 @@ fn the_command_being_typed_is_not_wrapped_anew_where_the_shell_marks_its_prompt(
 
 #[test]
 fn each_screen_is_told_by_its_own_name_whichever_is_shown_and_in_its_own_numbering() {
-    // Colours, a colour of the pane's own, a link and a wrapped line, two lines into the text:
+    // Colours, a colour of the pane's own and a wrapped line, two lines into the text:
     // covered, the main screen is told as before; the alternate screen is there only while a
     // program has it.
-    let link = "\x1b]8;;http://m/\x07red\x1b]8;;\x07";
-    let mut term = term(8, 4, &format!("0\r\n1\r\n\x1b]10;#102030\x07\x1b[31m{link}\x1b[m\r\na line that wraps"));
-    let told = |term: &Term, alt: bool| {
-        files::render(term, alt).map(|files| (files.screen, files.styled, files.lines, files.links))
-    };
+    let mut term = term(8, 4, "0\r\n1\r\n\x1b]10;#102030\x07\x1b[31mred\x1b[m\r\na line that wraps");
+    let told = |term: &Term, alt: bool| files::render(term, alt).map(|files| (files.screen, files.styled, files.lines));
     let before = told(&term, false).expect("the main screen is always told");
-    assert_eq!((told(&term, true), before.2.as_str(), before.3.as_str()), (None, "2\n2 3\n", "2 0 3 http://m/\n"));
+    assert_eq!((told(&term, true), before.2.as_str()), (None, "2\n2 3\n"));
     assert_eq!((term.plain(), term.styled()), (before.0.clone(), before.1.clone()));
-    term.feed(b"\x1b[?1049h\x1b[Hfull\r\n\x1b]8;;http://a/\x07screen that wraps\x1b]8;;\x07");
+    term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen that wraps");
     assert_eq!(told(&term, false), Some(before));
-    // The alternate screen is in no text: its lines are counted from its own first row, its
-    // links in them, and the main screen's links are told meanwhile.
+    // The alternate screen is in no text: its lines are counted from its own first row.
     let alt = told(&term, true).expect("a program has it");
     assert!(alt.0.starts_with("full\nscreen t\n") && alt.0 == term.plain() && alt.1 == term.styled());
-    assert_eq!((alt.2.as_str(), alt.3.as_str()), ("0\n2 3\n", "1 0 17 http://a/\n"));
+    assert_eq!(alt.2, "0\n2 3\n");
     // A resize wraps the main screen anew under the program, and it is told anew: as it is
     // shown when the program leaves.
     term.resize(12, 4);
@@ -1508,10 +1439,7 @@ fn in_memory_vt_api_for_external_consumers() {
     );
     assert_eq!(st.underline(), Some(Underline::Curly));
 
-    // OSC 8 link lookup + OSC 4/10/11/12 colour getters + alt screen state.
-    t.feed(b"\x1b]8;;https://example.com\x07L\x1b]8;;\x07");
-    let link_id = t.shown().cell_at(0, 1).unwrap().link;
-    assert_eq!(t.link(link_id), Some("https://example.com"));
+    // OSC 4/10/11/12 colour getters + alt screen state.
     t.feed(b"\x1b]4;5;#123456\x07\x1b]10;#abcdef\x07\x1b]11;#010203\x07\x1b]12;#fedcba\x07");
     assert_eq!(t.palette(5), Some([0x12, 0x34, 0x56]));
     assert_eq!(t.foreground(), Some([0xab, 0xcd, 0xef]));

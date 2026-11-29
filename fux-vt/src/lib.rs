@@ -46,10 +46,6 @@ pub const CAPS: &[(&str, &str)] = &[
     ("Ss", "\x1b[%p1%d q"),
     ("Se", "\x1b[0 q"),
 ];
-/// How many links' addresses are kept at a time.
-const LINKS_MAX: usize = 1000;
-/// How long the list of the links on the screen may be: what a reader reads of it.
-pub const LINKS_LIST_MAX: usize = 256 << 10;
 /// The most cells of rows that a resize sent to history are kept to come back at the next one.
 const ABOVE_MAX: usize = 100_000;
 
@@ -237,14 +233,11 @@ pub struct Cell {
     /// The rest of the character (the cluster): marks, joiners and what they join.
     pub more: [char; MORE],
     pub style: Style,
-    /// The link the character is part of (OSC 8): its number in whoever keeps the cell's table
-    /// of addresses, 0 for none.
-    pub link: u16,
 }
 
 impl Cell {
     pub fn blank(style: Style) -> Cell {
-        Cell { ch: ' ', more: ['\0'; MORE], style: Style { bg: style.bg, ..Style::default() }, link: 0 }
+        Cell { ch: ' ', more: ['\0'; MORE], style: Style { bg: style.bg, ..Style::default() } }
     }
     pub fn wide(&self) -> bool {
         width(self.ch, &self.more) == 2
@@ -482,10 +475,6 @@ pub struct Term {
     last: char,
     /// The character printed last, and what the next one needs to know to join it.
     cluster: Option<Last>,
-    /// The addresses of the links on the two screens (OSC 8), by a cell's `link` less one; and
-    /// the link that what is printed now is part of.
-    links: Vec<String>,
-    link: u16,
     /// The marks a shell put at its prompts (OSC 133): where, kind, exit code. The last thousand.
     marks: Vec<(At, MarkKind, Option<u8>)>,
     /// How many marks were before those: the oldest, dropped as more than a thousand came.
@@ -580,8 +569,6 @@ impl Term {
             cluster: None,
             marks: Vec::new(),
             dropped: 0,
-            links: Vec::new(),
-            link: 0,
             tail: Tail::default(),
             history_max: HISTORY_PENDING_MAX,
             version: 0,
@@ -601,11 +588,6 @@ impl Term {
     /// The screen currently shown (main or alternate).
     pub fn shown(&self) -> &Screen {
         &self.screen
-    }
-
-    /// Resolves a cell's 1-based OSC 8 hyperlink number to its address.
-    pub fn link(&self, id: u16) -> Option<&str> {
-        self.links.get(usize::from(id).checked_sub(1)?).map(String::as_str).filter(|address| !address.is_empty())
     }
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.
@@ -700,8 +682,7 @@ impl Term {
         tail.open = goes_on.then(|| tail.open.unwrap_or(0) + out.len() - start);
         // (Most rows have no looks and no character that could join another: their text is all of it.)
         let looks = |cell: &Cell| Style { flags: cell.style.flags & !MARKS, ..cell.style } != Style::default();
-        let bare =
-            |cell: &Cell| cell.ch.is_ascii() && cell.more.first() == Some(&'\0') && cell.link == 0 && !looks(cell);
+        let bare = |cell: &Cell| cell.ch.is_ascii() && cell.more.first() == Some(&'\0') && !looks(cell);
         let text = out.get(start..).unwrap_or_default();
         let first = text.chars().next().is_some_and(|first| tail.joiner.clone().joins(first));
         // (With a default colour of the program's own no cell is without a look.)
@@ -736,37 +717,6 @@ impl Term {
         here.for_each(|mark| mark.0 = At::Screen(0, 0));
         self.tail = Tail { lines: line + 1, ..Tail::default() };
         true
-    }
-
-    /// The number of a link's address in the table, which keeps at most `LINKS_MAX`: when it is
-    /// full, the addresses no cell uses any more make room; if every one is in use, no link.
-    fn link_number(&mut self, address: &str) -> u16 {
-        if let Some(at) = self.links.iter().position(|known| known == address) {
-            return at as u16 + 1;
-        }
-        if self.links.len() >= LINKS_MAX {
-            let mut used = vec![false; self.links.len()];
-            // (Of both screens, of the rows a resize set aside to bring back, and of the cell
-            // that may be put back under a character still being joined.)
-            let under = self.cluster.and_then(|last| last.at).map(|(.., under)| under);
-            let lent = self.lent.iter().flat_map(|lent| &lent.rows);
-            let cells = self.screen.grid.iter().chain(&self.other).chain(lent).flatten().chain(&under);
-            for cell in cells.filter(|cell| cell.link != 0) {
-                used.get_mut(usize::from(cell.link) - 1).into_iter().for_each(|used| *used = true);
-            }
-            for (known, _) in self.links.iter_mut().zip(used).filter(|(_, used)| !used) {
-                known.clear();
-            }
-        }
-        let free =
-            self.links.iter().position(String::is_empty).or((self.links.len() < LINKS_MAX).then_some(self.links.len()));
-        let Some(at) = free else {
-            self.refuse("a link was not kept: 1000 others are on the screen");
-            return 0;
-        };
-        self.links.resize(self.links.len().max(at + 1), String::new());
-        self.links.get_mut(at).into_iter().for_each(|slot| *slot = address.to_string());
-        at as u16 + 1
     }
 
     /// The main screen's rows, whichever screen is shown.
@@ -1087,7 +1037,7 @@ impl Term {
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
             (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
-            let new = Cell { ch: c, more: ['\0'; MORE], style: self.screen.cursor.style, link: self.link };
+            let new = Cell { ch: c, more: ['\0'; MORE], style: self.screen.cursor.style };
             self.place(new, width(c, &[]) == 2, 0);
         }
         // What the next character must find to go on from this one.
@@ -1180,7 +1130,7 @@ impl Term {
                 *cell = new;
             }
             if let Some(cell) = line.get_mut(col + 1).filter(|_| wide) {
-                *cell = Cell { ch: '\0', more: ['\0'; MORE], style: new.style, link: new.link };
+                *cell = Cell { ch: '\0', more: ['\0'; MORE], style: new.style };
             }
         }
         if let Some(last) = &mut self.cluster {
@@ -1711,14 +1661,6 @@ impl Term {
                     self.notice(&text.replacen(';', ": ", 1));
                 }
             }
-            // A link: `8;PARAMETERS;ADDRESS` starts one for what is printed from here on, and an
-            // empty address ends it. An address is plain printable text, 2,048 bytes at most.
-            "8" => {
-                let address = rest.split_once(';').map_or("", |(_, address)| address);
-                let plain =
-                    !address.is_empty() && address.len() <= 2048 && address.bytes().all(|b| (0x21..=0x7e).contains(&b));
-                self.link = if plain && !self.string_holed { self.link_number(address) } else { 0 };
-            }
             // A shell marks its prompts: `133;A` where a prompt starts, `B` where the command
             // typed begins, `C` where its output begins, `D[;CODE]` where it ended. Each is kept
             // as the place the cursor is at.
@@ -1931,7 +1873,7 @@ impl Term {
             (0, b'$', b'p') => self.respond(&format!("\x1b[{};0$y", self.arg(0, 0))),
             (0, b'!', b'p') => {
                 // A soft reset: modes and the scroll region back to how they start.
-                (self.insert, self.screen.autowrap, self.screen.cursor_shown, self.link) = (false, true, true, 0);
+                (self.insert, self.screen.autowrap, self.screen.cursor_shown) = (false, true, true);
                 (self.screen.app_cursor, self.screen.app_keypad) = (false, false);
                 (self.screen.mouse, self.screen.mouse_sgr) = (0, false);
                 (self.top, self.bottom) = (0, self.screen.rows - 1);

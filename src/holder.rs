@@ -44,8 +44,8 @@ const DRAWING_MAX: Duration = Duration::from_millis(500);
 /// A holder looks this often whether its directory is still there.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
-const MAIN: [&str; 5] = ["main", "main/lines", "main/links", "main/screen", "main/screen.styled"];
-const ALT: [&str; 5] = ["alt", "alt/lines", "alt/links", "alt/screen", "alt/screen.styled"];
+const MAIN: [&str; 4] = ["main", "main/lines", "main/screen", "main/screen.styled"];
+const ALT: [&str; 4] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled"];
 
 struct Holder {
     term: Term,
@@ -545,9 +545,9 @@ impl Holder {
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 5], alt: bool| {
+        let folder = |names: [&'static str; 4], alt: bool| {
             let files = files::render(term, alt)?;
-            let texts = [String::new(), files.lines, files.links, files.screen, files.styled];
+            let texts = [String::new(), files.lines, files.screen, files.styled];
             Some(names.into_iter().zip(texts.map(Some)))
         };
         let (main, alt) = (folder(MAIN, false), folder(ALT, true));

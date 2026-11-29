@@ -915,7 +915,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
     );
-    assert_eq!(folder("main"), ["lines", "links", "screen", "screen.styled"]);
+    assert_eq!(folder("main"), ["lines", "screen", "screen.styled"]);
     assert!(!pane.join("screen").exists() && !pane.join("lines").exists() && !pane.join("screen.main").exists());
     // What the program draws meanwhile is not the main screen's: its files are not written again.
     let stamp = |name: &str| stamp_of(&pane, name);
@@ -2403,53 +2403,6 @@ fn a_held_key_does_again_what_its_press_did_and_there_only() {
     send(&view.join("in"), format!("\x1b[97;1:2u{}", tap("122;1")));
     until("the second pane has the keys", || shown(&second) == "^[[?11u^[[122;1:1u^[[122;1:3u");
     until("the key is let go in the first", || shown(&first) == "^[[?11u^[[97;1:1u^[[97;1:3u");
-}
-
-#[test]
-fn a_link_a_program_makes_is_a_line_of_links_and_the_viewer_draws_it_inside_its_tile() {
-    // The viewer in a pane of an outer session: what it draws as a link is in that pane's `links`.
-    let (outer, inner) = (Session::new("louter"), Session::new("linner"));
-    let keys = inner.0.join(".keys");
-    fs::create_dir_all(&keys).unwrap();
-    let address = "https://example.org/a?b=c#d";
-    // At columns 3 to 6 of its second row, and again where it runs past the tile's right edge.
-    // Above them two characters a terminal would join into one (a flag's two halves, the right
-    // one printed first), each a link of its own, and in the third row's last cell before the
-    // tile's edge a character that takes the next one into itself (U+0600), a link too.
-    let prints = format!(
-        "printf '\\033[1;2H\\033]8;;{address}2\\033\\\\🇧\\033]8;;\\007\\033[1;1H\\033]8;;{address}1\\033\\\\🇦\\033]8;;\\007\\033[3;40H\\033]8;;{address}3\\033\\\\\u{600}\\033]8;;\\007\\033[1;3H\\n  \\033]8;;{address}\\033\\\\link\\033]8;;\\033\\\\ plain\\n\\033[4;35H\\033]8;;{address}\\033\\\\0123456789\\033]8;;\\007'; sleep 600"
-    );
-    let left = inner.start("left", &["sh", "-c", &prints]);
-    inner.start("right", &["sh", "-c", "echo right; sleep 600"]);
-    let above = format!("0 0 1 {address}1\n0 1 1 {address}2\n1 2 4 {address}\n2 39 1 {address}3\n");
-    until("the link is the pane's", || {
-        read(&left.join("shown/links")) == format!("{above}3 34 10 {address}\n")
-            && bare(&read(&left.join("shown/screen.styled"))).contains("link plain")
-    });
-    assert!(!read(&left.join("shown/screen.styled")).contains("\x1b]"));
-    fs::create_dir_all(inner.0.join("main")).unwrap();
-    lay(&inner.0, "* row(left right) focus=right\n");
-    // (Whatever ran before the viewer left a link open on its terminal: no cell of the viewer's is part of it.)
-    let open = "printf '\\033]8;;http://open/\\033\\\\'; exec \"$@\"";
-    let view = outer.start("view", &[&["sh", "-c", open, "sh"].map(String::from)[..], &viewer(&inner, &keys)].concat());
-    // The tile is 40 columns wide and the pane takes that size: the second link's text wraps,
-    // and the link is drawn on its cells in both rows, up to the tile's edge and not on the
-    // line between the tiles. Each cell has its own address and no other: the flag's halves are
-    // two characters still, and the line between the tiles is no part of the character before it.
-    until("the pane has its tile's size", || {
-        read(&left.join("shown/links")) == format!("{above}3 34 10 {address}\n") && fact(&left, "size") == "40 24"
-    });
-    let drawn = format!("{above}3 34 6 {address}\n4 0 4 {address}\n");
-    // (A pane's facts are written before its screen: the one may be read a round ahead of the other.)
-    until("the viewer drew the links", || {
-        read(&view.join("shown/links")) == drawn
-            && read(&view.join("shown/screen")).lines().nth(3).is_some_and(|row| row.contains("012345│"))
-    });
-    // The pane's text scrolls into history and its first link with it; the viewer's terminal
-    // then has that one no more.
-    send(&left.join("ctl"), "resize 40 2\n");
-    until("the first link is in history", || read(&left.join("shown/links")) == format!("3 34 10 {address}\n"));
-    until("the viewer follows", || read(&view.join("shown/links")) == format!("0 34 6 {address}\n1 0 4 {address}\n"));
 }
 
 #[test]
