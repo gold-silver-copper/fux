@@ -1,7 +1,6 @@
 //! The program itself, driven the way a person drives it: with files.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic, clippy::disallowed_methods)]
 
-use fux_vt::sixel;
 use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
@@ -916,7 +915,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
     );
-    assert_eq!(folder("main"), ["lines", "links", "pictures", "screen", "screen.styled"]);
+    assert_eq!(folder("main"), ["lines", "links", "screen", "screen.styled"]);
     assert!(!pane.join("screen").exists() && !pane.join("lines").exists() && !pane.join("screen.main").exists());
     // What the program draws meanwhile is not the main screen's: its files are not written again.
     let stamp = |name: &str| stamp_of(&pane, name);
@@ -1309,17 +1308,7 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     let written = |name: &str| fs::metadata(quiet.join(name)).unwrap().modified().unwrap();
     let wait = session.fux().arg("wait").arg(&quiet).run();
     assert!(String::from_utf8_lossy(&wait.stdout).ends_with("state exited 0\n"));
-    for name in [
-        "size",
-        "cursor",
-        "modes",
-        "state",
-        "status",
-        "main/lines",
-        "main/pictures",
-        "main/screen",
-        "main/screen.styled",
-    ] {
+    for name in ["size", "cursor", "modes", "state", "status", "main/lines", "main/screen", "main/screen.styled"] {
         assert!(written(name) <= written("generation"), "{name} was written after generation");
     }
 
@@ -2493,142 +2482,6 @@ fn a_link_a_program_makes_is_a_line_of_links_and_the_viewer_draws_it_inside_its_
 }
 
 #[test]
-fn a_picture_that_does_not_fit_its_tile_is_drawn_as_the_part_of_it_inside_the_tile() {
-    // The viewer in a pane of an outer session, whose terminal (fux) says it draws sixel: what
-    // the viewer draws is that pane's picture, a file and a line in `pictures`.
-    let (outer, inner) = (Session::new("pouter"), Session::new("pinner"));
-    let keys = inner.0.join(".keys");
-    fs::create_dir_all(keys.join("C-b")).unwrap();
-    fs::write(keys.join("C-b/x"), "#!/bin/sh\n").unwrap();
-    // 600 by 60 pixels, 60 columns and 3 rows of an 80 column pane: red, the last 205 columns
-    // blue, and green for red from the 31st row of pixels on. At a line typed to it the program
-    // scrolls its screen by one row.
-    let bands: Vec<String> = (0..10).map(|band| format!("#{}!395~#1!205~", if band < 5 { 0 } else { 2 })).collect();
-    let picture = format!("q\"1;1;600;60#0;2;100;0;0#1;2;0;0;100#2;2;0;100;0{}", bands.join("-"));
-    let prints = format!(
-        "stty -echo; printf '\\033P%s\\033\\\\' '{picture}'; read line; set -- $(stty size); i=3; while [ $i -lt $1 ]; do echo; i=$((i + 1)); done; sleep 600"
-    );
-    let left = inner.start("left", &["sh", "-c", &prints]);
-    let right = inner.start("right", &["sh", "-c", "echo right; sleep 600"]);
-    until("the picture is the pane's", || fact(&left, "shown/pictures") == "pic-1.sixel 0 0 60 3 10 20");
-    until("the other pane has printed", || read(&right.join("shown/screen")).contains("right"));
-    let whole = fs::read(left.join("pic-1.sixel")).unwrap();
-    assert_eq!(whole, format!("\x1bP{picture}\x1b\\").as_bytes());
-    lay(&inner.0, "* row(left right) focus=right\n");
-    let view = outer.start("view", &viewer(&inner, &keys));
-    // The picture the viewer drew last: where it is and its file; and a picture's pixels in a
-    // rectangle of it, each with its colour.
-    let drawn = || {
-        let pictures = fact(&view, "shown/pictures");
-        let (name, place) = pictures.lines().last().and_then(|line| line.split_once(' ')).unwrap_or_default();
-        let place: Vec<&str> = place.split(' ').take(4).collect();
-        (place.join(" "), fs::read(view.join(name)).unwrap_or_default())
-    };
-    let pixels = |picture: &[u8], rectangle: [usize; 4]| {
-        let inside = picture.strip_prefix(b"\x1bP").and_then(|rest| rest.strip_suffix(b"\x1b\\")).unwrap_or_default();
-        let part = sixel::read(inside, rectangle).ok()?;
-        let pen = |x: usize, y: usize| usize::from(part.pixels[y * part.stride + x]).checked_sub(1);
-        let colours = (0..part.h).flat_map(|y| (0..part.w).map(move |x| pen(x, y))).map(|pen| Some(part.colours[pen?]));
-        Some((part.w, part.h, colours.collect::<Vec<_>>()))
-    };
-    let [red, green, blue] = [[100, 0, 0], [0, 100, 0], [0, 0, 100]].map(|colour| Some(sixel::Colour::Rgb(colour)));
-    // The tile is 40 columns wide and the pane takes that size, with its picture whole. The
-    // viewer draws the 40 columns of it that are in the tile, 400 pixels of each row: the line
-    // between the tiles and the pane beside it are as they were.
-    // (The picture and the text are read as of one round of the viewer's pane.)
-    let (tile, mut part) = (format!("{:40}│right\n{:40}│\n{:40}│\n", "", "", ""), Vec::new());
-    until_or(
-        "the part in the tile is drawn",
-        || read(&view.join("shown/screen")),
-        || {
-            let seen = of_one_round(&view, || (drawn(), read(&view.join("shown/screen"))));
-            let ((place, picture), screen) = seen.unwrap_or_default();
-            part = picture;
-            fact(&left, "size") == "40 24" && place == "0 0 40 3" && screen.starts_with(&tile)
-        },
-    );
-    let (w, h, colours) = pixels(&part, [0, 0, 1000, 100]).expect("the viewer drew a sixel picture");
-    assert_eq!((w, h, colours[394], colours[395], colours[399], colours[30 * 400]), (400, 60, red, blue, blue, green));
-    assert!(Some((w, h, colours)) == pixels(&whole, [0, 0, 400, 60]));
-    assert_eq!(fact(&left, "shown/pictures"), "pic-1.sixel 0 0 60 3 10 20");
-    assert_eq!(fs::read(left.join("pic-1.sixel")).unwrap(), whole);
-    // In a tile wide enough the picture is whole again: the program's own bytes.
-    lay(&inner.0, "* col(left right) focus=right\n");
-    until("the picture is drawn whole", || drawn() == ("0 0 60 3".to_string(), whole.clone()));
-    // A menu that covers no cell of it leaves it drawn.
-    send(&view.join("in"), "\x02");
-    until("the menu is open", || read(&view.join("shown/screen")).contains("C-b …"));
-    assert_eq!(drawn(), ("0 0 60 3".to_string(), whole.clone()));
-    send(&view.join("in"), "\x1b");
-    // Scrolled one row off its pane's top, it is drawn from its 21st row of pixels on.
-    send(&left.join("in"), "\n");
-    until("the pane has it one row up", || fact(&left, "shown/pictures") == "pic-1.sixel -1 0 60 3 10 20");
-    until("the rest of it is drawn", || drawn().0 == "0 0 60 2");
-    let (w, h, colours) = pixels(&drawn().1, [0, 0, 1000, 100]).expect("the viewer drew a sixel picture");
-    assert_eq!((w, h, colours[9 * 600], colours[10 * 600], colours[599]), (600, 40, red, green, blue));
-    assert!(Some((w, h, colours)) == pixels(&whole, [0, 20, 600, 40]));
-    // The file written anew under its name is drawn anew: all of it blue.
-    let anew = |picture: String| {
-        fs::write(left.join("anew"), format!("\x1bP{picture}\x1b\\")).unwrap();
-        fs::rename(left.join("anew"), left.join("pic-1.sixel")).unwrap();
-    };
-    anew(format!("q\"1;1;600;60#1;2;0;0;100{}", ["!600~"; 10].join("-")));
-    let all_blue = |(w, h, colours): (usize, usize, Vec<_>)| (w, h) == (600, 40) && colours.iter().all(|c| *c == blue);
-    until("the new picture is drawn", || pixels(&drawn().1, [0, 0, 1000, 100]).is_some_and(all_blue));
-    // One that cannot be cut is not drawn, and the viewer's corner says why. (It paints every
-    // band in a register past the last: what a picture paints outside its part counts for nothing.)
-    anew(format!("q\"1;1;600;60#256{}", ["!600~"; 10].join("-")));
-    let why = "left: a picture is not drawn: it names a colour register over 255";
-    until("the corner says why", || {
-        read(&view.join("shown/screen")).contains(why) && fact(&view, "shown/pictures").is_empty()
-    });
-    // A link under the picture's name is no picture, wherever it leads (here to one that is drawn
-    // when it has the name itself): nothing of it is drawn.
-    anew(format!("q\"1;1;600;60#1;2;0;0;100{}", ["!600~"; 10].join("-")));
-    until("the picture is drawn again", || pixels(&drawn().1, [0, 0, 1000, 100]).is_some_and(all_blue));
-    // (Put in its place in one step: the name is never without a file.)
-    fs::copy(left.join("pic-1.sixel"), inner.0.join("elsewhere")).unwrap();
-    std::os::unix::fs::symlink(inner.0.join("elsewhere"), left.join("pic-1.sixel.new")).unwrap();
-    fs::rename(left.join("pic-1.sixel.new"), left.join("pic-1.sixel")).unwrap();
-    send(&view.join("in"), "\x02");
-    until("the link is not drawn", || {
-        read(&view.join("shown/screen")).contains("C-b …") && fact(&view, "shown/pictures").is_empty()
-    });
-}
-
-#[test]
-fn a_picture_is_cut_by_the_cells_it_was_laid_out_in_whatever_the_viewers_are() {
-    // A pane told that a cell is 10 by 30 pixels: a picture of 600 by 60, red above and green from
-    // its 31st row of pixels on, is two rows of it. Its program scrolls it one row up and ends:
-    // the list says one row of it is above the screen, and of what cells.
-    let (outer, inner) = (Session::new("couter"), Session::new("cinner"));
-    let keys = inner.0.join(".keys");
-    fs::create_dir_all(&keys).unwrap();
-    let bands: Vec<String> = (0..10).map(|band| format!("#{}!600~", if band < 5 { 0 } else { 2 })).collect();
-    let picture = format!("q\"1;1;600;60#0;2;100;0;0#2;2;0;100;0{}", bands.join("-"));
-    let prints = format!(
-        "stty -echo; read line; printf '\\033P%s\\033\\\\' '{picture}'; set -- $(stty size); i=2; while [ $i -lt $1 ]; do echo; i=$((i + 1)); done"
-    );
-    let pane = inner.start("tall", &["sh", "-c", &prints]);
-    send(&pane.join("ctl"), "resize 80 24 10 30\n");
-    send(&pane.join("in"), "\n");
-    assert!(inner.fux().arg("wait").arg(&pane).ended().success());
-    assert_eq!(fact(&pane, "main/pictures"), "pic-1.sixel -1 0 60 2 10 30");
-    // A viewer whose terminal has cells of 10 by 20 draws what is below that row: 30 rows of
-    // pixels are above the screen, not 20, and what it draws is all green.
-    let view = outer.start("view", &viewer(&inner, &keys));
-    until("the viewer drew a picture", || !fact(&view, "shown/pictures").is_empty());
-    let (name, _) = fact(&view, "shown/pictures").split_once(' ').map(|(name, _)| (name.to_string(), ())).unwrap();
-    let drawn = fs::read(view.join(name)).unwrap();
-    let inside = drawn.strip_prefix(b"\x1bP").and_then(|rest| rest.strip_suffix(b"\x1b\\")).unwrap_or_default();
-    let part = sixel::read(inside, [0, 0, 1000, 100]).expect("the viewer drew a sixel picture");
-    let green = sixel::Colour::Rgb([0, 100, 0]);
-    let colours: Vec<_> =
-        part.pixels.iter().filter_map(|pen| usize::from(*pen).checked_sub(1)).map(|pen| part.colours[pen]).collect();
-    assert!((part.w, part.h) == (600, 30) && colours.len() == 600 * 30 && colours.iter().all(|c| *c == green));
-}
-
-#[test]
 fn a_click_gives_a_tile_the_keys_also_between_programs_that_ask_for_presses_only() {
     // Two programs that ask for the oldest mouse reports (mode 9: presses, no releases), side by side.
     let (outer, inner) = (Session::new("mouter"), Session::new("minner"));
@@ -2884,31 +2737,27 @@ fn a_fifo_where_a_workspace_would_be_is_refused_at_once() {
 
 #[test]
 fn a_link_where_a_file_is_written_anew_is_not_written_through() {
-    // Links where the holder makes its files anew: where `state` and a picture's file are put
-    // together, and under the picture's own name. Each leads to a file that is none of the pane's.
+    // Links where the holder makes its files anew: where `state` and `title` are put together,
+    // and under the title's own name. Each leads to a file that is none of the pane's.
     // The holder writes none of them: what it writes is its own file, made anew.
     let session = Session::new("nolink");
-    let draws =
-        "trap '' HUP; echo r''eady; read x; printf '\\033Pq\"1;1;10;6#0;2;100;0;0#0!10~\\033\\\\drawn\\n'; sleep 600";
+    let draws = "trap '' HUP; echo r''eady; read x; printf '\\033]0;drawn\\007'; sleep 600";
     let pane = session.start("p", &["sh", "-c", draws]);
     until("the program is there", || read(&pane.join("shown/screen")).contains("ready"));
     let kept = |name: &str| session.0.join(name);
-    for (link, file) in
-        [(".state.new", "state-kept"), ("pic-1.sixel", "picture-kept"), (".pic-1.sixel.new", "new-kept")]
-    {
+    for (link, file) in [(".state.new", "state-kept"), ("title", "title-kept"), (".title.new", "new-kept")] {
         fs::write(kept(file), "not the pane's\n").unwrap();
         std::os::unix::fs::symlink(kept(file), pane.join(link)).unwrap();
     }
     send(&pane.join("in"), "\n");
-    until("the picture is drawn", || fact(&pane, "main/pictures").starts_with("pic-1.sixel "));
+    until("the title is written", || fact(&pane, "title") == "drawn");
     send(&pane.join("ctl"), "kill\n");
     until("the program is hung up", || fact(&pane, "state") == "hungup");
-    for file in ["state-kept", "picture-kept", "new-kept"] {
+    for file in ["state-kept", "title-kept", "new-kept"] {
         assert_eq!(read(&kept(file)), "not the pane's\n", "{file} was written through a link");
     }
     let is_file = |name: &str| fs::symlink_metadata(pane.join(name)).is_ok_and(|file| file.is_file());
-    assert!(is_file("state") && is_file("pic-1.sixel"), "a link was given the file's name");
-    assert!(read(&pane.join("pic-1.sixel")).starts_with("\x1bPq\"1;1;10;6"));
+    assert!(is_file("state") && is_file("title"), "a link was given the file's name");
     // A file that cannot be given its name (here a folder has it) does not stay under the name it
     // was put together under: the round fails, and nothing is left of it.
     let titled = session.start("t", &["sh", "-c", "read x; printf '\\033]0;a title\\007'; sleep 600"]);
@@ -2933,35 +2782,6 @@ fn a_link_where_a_file_is_written_anew_is_not_written_through() {
     // Nor is the name of a layout being written one that a pane may not have.
     assert!(session.fux().args(["start", "layout.new", "--", "sleep", "600"]).run().status.success());
     assert!(session.fux().arg("layout").run().status.success() && session.0.join("main/layout.new/state").exists());
-}
-
-#[test]
-fn rounds_of_writing_that_fail_do_not_leave_their_pictures_for_good() {
-    // A program that draws a picture, erases it and draws the next, while the list of them cannot
-    // be written (a directory where its new file would be made): a round that fails still removes
-    // the files of pictures no screen has any more, so they do not grow in number while it lasts.
-    let session = Session::new("picfail");
-    // (One at a time: each when the test says so.)
-    let draws = "i=0; while [ $i -lt 3 ]; do i=$((i + 1)); until [ -e \"$PANE/go$i\" ]; do sleep 0.05; done; \
-        printf '\\033[2J\\033[H\\033Pq\"1;1;10;6#0;2;100;0;0#0!10~\\033\\\\'; done; sleep 600";
-    let pane = session.start("p", &["sh", "-c", draws]);
-    fs::create_dir(pane.join("main/.pictures.new")).unwrap();
-    let files = || {
-        fs::read_dir(&pane)
-            .unwrap()
-            .flatten()
-            .filter(|file| file.file_name().as_encoded_bytes().starts_with(b"pic-"))
-            .count()
-    };
-    for i in 1..=3 {
-        fs::write(pane.join(format!("go{i}")), "").unwrap();
-        until("the picture is drawn in a round that failed", || {
-            let failed = read(&pane.join("log")).matches("cannot write the pane's files").count();
-            failed >= i && pane.join(format!("pic-{i}.sixel")).exists()
-        });
-    }
-    // The last is there, and none of those before.
-    assert_eq!(files(), 1, "picture files after 3 pictures, one at a time");
 }
 
 #[test]
@@ -3571,24 +3391,6 @@ fn what_is_typed_right_after_the_new_workspace_key_goes_to_its_shell() {
         )
     };
     until_or("the letter is typed to the new shell", seen, || read(&shell.join("shown/screen")).contains('Z'));
-}
-
-#[test]
-fn a_picture_below_a_shortened_alternate_screen_is_not_listed_until_its_row_is_back() {
-    // A picture on row 3 of the alternate screen, which is then two rows high: `pictures` has a line
-    // for each picture that has a row on the screen, and this one has none until the screen is higher again.
-    let session = Session::new("altpic");
-    let draws = "printf '\\033[?1049h\\033[4;1H\\033Pq\"1;1;10;20#0;2;100;0;0#0!10~-!10~-!10~\\033\\\\'; sleep 600";
-    let pane = session.start("p", &["sh", "-c", draws]);
-    until("the picture is listed", || fact(&pane, "shown/pictures").starts_with("pic-1.sixel 3 "));
-    let listed = fact(&pane, "shown/pictures");
-    send(&pane.join("ctl"), "resize 10 2\n");
-    // (`size` is written before the screen's `pictures` in the one round: both are waited for.)
-    until("the screen is two rows and lists no picture", || {
-        fact(&pane, "size") == "10 2" && fact(&pane, "shown/pictures").is_empty()
-    });
-    send(&pane.join("ctl"), "resize 80 24\n");
-    until("the picture is listed again", || fact(&pane, "shown/pictures") == listed);
 }
 
 #[test]
@@ -4540,30 +4342,26 @@ PY
 #[test]
 fn a_kitty_graphics_command_leaves_a_pane_as_it_was_and_its_program_is_told_only_what_the_terminal_is() {
     // A program asks whether Kitty graphics are drawn, the way programs do: the question, then
-    // "what are you", and the first answer is the answer to both. It keeps the eleven bytes that
+    // "what are you", and the first answer is the answer to both. It keeps the nine bytes that
     // come first, sends an image to be shown where the cursor is, and prints a word.
     let session = Session::new("nokitty");
     fs::create_dir_all(&session.0).unwrap();
     let answer = session.0.join("answer");
     let asks = format!(
         "stty raw -echo; printf '\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\\033\\\\\\033[c'; \
-         dd bs=1 count=11 2>/dev/null > '{}'; \
+         dd bs=1 count=9 2>/dev/null > '{}'; \
          printf '\\033_Ga=T,i=7,f=24,s=1,v=1;AAAA\\033\\\\word'; sleep 600",
         answer.display()
     );
     let pane = session.start("asks", &["sh", "-c", &asks]);
     // It is told what the terminal is, and nothing about graphics before that.
-    until("the program has its answer", || fs::read(&answer).is_ok_and(|answer| answer.len() == 11));
-    assert_eq!(read(&answer), "\x1b[?62;4;22c");
-    // The image is nothing to the pane: no picture listed, no file for one, no cell taken, the
-    // cursor where the word ends, and not a line in the log.
+    until("the program has its answer", || fs::read(&answer).is_ok_and(|answer| answer.len() == 9));
+    assert_eq!(read(&answer), "\x1b[?62;22c");
+    // The image is nothing to the pane: no cell taken, the cursor where the word ends, and not a
+    // line in the log.
     until("the word is on the screen", || fact(&pane, "shown/screen").contains("word"));
-    let files = || fs::read_dir(&pane).unwrap().filter_map(|file| file.ok()?.file_name().into_string().ok());
-    assert_eq!(
-        (fact(&pane, "shown/screen").as_str(), fact(&pane, "cursor").as_str(), fact(&pane, "shown/pictures").as_str()),
-        ("word", "0 4 shown 0", "")
-    );
-    assert_eq!((files().filter(|name| name.starts_with("pic-")).count(), read(&pane.join("log")).as_str()), (0, ""));
+    assert_eq!((fact(&pane, "shown/screen").as_str(), fact(&pane, "cursor").as_str()), ("word", "0 4 shown 0"));
+    assert_eq!(read(&pane.join("log")), "");
 }
 
 /// Starts a pane whose program has no terminal (`fux start --out`), as `Session::start` starts one that has.
@@ -4716,72 +4514,6 @@ fn fuxix_signals_a_process_or_its_group_refuses_what_is_neither_and_knows_the_us
     assert_eq!(fuxix::signal_to(-pid, 0).unwrap_err().raw_os_error(), Some(3), "no such process");
     let id = Command::new("id").arg("-u").run();
     assert_eq!(String::from_utf8_lossy(&id.stdout).trim(), fuxix::uid().to_string());
-}
-
-/// A terminal that is the test itself: the other end of the one a viewer is started on. It keeps
-/// every byte the viewer writes, and says nothing but what the test types.
-struct Terminal(fs::File, RefCell<Vec<u8>>);
-
-impl Terminal {
-    /// A terminal of 80 by 24 cells of 10 by 20 pixels, and a viewer of the session's `main` started on it.
-    fn with_viewer(session: &Session, keys: &Path) -> (Terminal, Run) {
-        let size = fuxix::Winsize { rows: 24, cols: 80, xpixel: 800, ypixel: 480 };
-        let (terminal, viewers) = fuxix::pty(size).unwrap();
-        let view = session.fux().args(["view", "main"]).arg(keys).stdin(viewers).stdout(Stdio::null()).begin();
-        (Terminal(terminal, RefCell::default()), view)
-    }
-    /// All that the viewer has written so far, as text.
-    fn seen(&self) -> String {
-        let (mut bytes, mut kept) = ([0; 1 << 16], self.1.borrow_mut());
-        while let Ok(n @ 1..) = (&self.0).read(&mut bytes) {
-            kept.extend_from_slice(&bytes[..n]);
-        }
-        String::from_utf8_lossy(&kept).into_owned()
-    }
-}
-
-#[test]
-fn the_viewer_draws_a_sixel_file_where_its_terminal_draws_sixel_and_sends_no_other_picture_to_any() {
-    // A pane whose program drew a sixel picture, printed a word under it and ended. Its list of
-    // pictures is then written by hand, each line the file and its place and no more: first a PNG,
-    // which is no picture to fux, then the sixel picture.
-    let session = Session::new("onlysixel");
-    let keys = session.0.join(".keys");
-    fs::create_dir_all(&keys).unwrap();
-    let picture = "q\"1;1;20;12#1;2;100;0;0!20~-!20~";
-    let pane = session.start("drew", &["sh", "-c", &format!("printf '\\033P%s\\033\\\\DREW' '{picture}'")]);
-    assert!(session.fux().arg("wait").arg(&pane).ended().success());
-    assert_eq!(fact(&pane, "main/pictures"), "pic-1.sixel 0 0 2 1 10 20");
-    // (Ten pixels by twenty, blue: a file any program that reads PNG shows.)
-    let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x0a\0\0\0\x14\x08\x02\0\0\0\x3b\x8c\x3b\x01\0\0\0\x14IDAT\
-        \x78\xda\x63\x60\x60\xf8\x8f\x17\x8d\x4a\x8f\x4a\x53\x49\x1a\0\x87\x14\xc7\x39\x1a\x13\xdb\x92\0\0\0\0IEND\xae\x42\x60\x82";
-    fs::write(pane.join("pic-2.png"), png).unwrap();
-    fs::write(pane.join("main/pictures"), "pic-2.png 3 0\npic-1.sixel 0 0\n").unwrap();
-    // The test is the viewer's terminal: one that says it draws sixel (the 4 in what it is), then
-    // one that says it does not.
-    for (what_it_is, drawn) in [("\x1b[?62;4;22c", vec![picture]), ("\x1b[?62;22c", vec![])] {
-        let (terminal, view) = Terminal::with_viewer(&session, &keys);
-        // What it is is the last thing a viewer asks. After the answer a key is typed, which the
-        // pane cannot take: when the viewer says so, it has read the answer and drawn with it.
-        until("the viewer has asked its terminal what it is", || terminal.seen().contains("\x1b[c"));
-        (&terminal.0).write_all(format!("{what_it_is}x").as_bytes()).unwrap();
-        until_or("the viewer has drawn the pane", || terminal.seen(), || terminal.seen().contains("drew has ended"));
-        send(&view_fifo(&session.0), "quit\n");
-        until("the viewer has given the terminal back", || terminal.seen().contains("\x1b[?1049l"));
-        assert!(view.end().success());
-        // Of all it wrote from its start to its end: no command of the Kitty graphics protocol
-        // (no APC at all), and no picture but the pane's sixel, as the program printed it.
-        let seen = terminal.seen();
-        assert!(seen.contains("DREW"), "{seen:?}");
-        let mut pictures: Vec<&str> = seen
-            .split("\x1bP")
-            .skip(1)
-            .filter_map(|rest| rest.split_once("\x1b\\"))
-            .map(|(picture, _)| picture)
-            .collect();
-        pictures.dedup();
-        assert_eq!((seen.matches("\x1b_").count(), pictures), (0, drawn), "to a terminal that says {what_it_is:?}");
-    }
 }
 
 #[test]

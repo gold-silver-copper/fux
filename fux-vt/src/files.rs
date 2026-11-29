@@ -5,32 +5,31 @@
 
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, FOREGROUND, LINKS_LIST_MAX, MARKS, Mark, MarkKind, Own, PAD, Picture, SIZE_MAX, Screen,
-    Style, Term, colour, continues, text_cells, with_next,
+    BACKGROUND, Cell, Color, FOREGROUND, LINKS_LIST_MAX, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style,
+    Term, colour, continues, text_cells, with_next,
 };
 use std::fmt::Write as _;
 
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
-/// 0 on the alternate one, which is in no text), then the rows that go on; its links; its pictures.
-pub struct Files<'a> {
+/// 0 on the alternate one, which is in no text), then the rows that go on; its links.
+pub struct Files {
     pub screen: String,
     pub styled: String,
     pub lines: String,
     pub links: String,
-    pub pictures: &'a [Picture],
 }
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
-pub fn render(term: &Term, alt: bool) -> Option<Files<'_>> {
-    let (grid, pictures) = match (alt, term.screen.alt) {
-        (false, true) => (&term.other, &term.other_pictures),
+pub fn render(term: &Term, alt: bool) -> Option<Files> {
+    let grid = match (alt, term.screen.alt) {
+        (false, true) => &term.other,
         (true, false) => return None,
-        _ => (&term.screen.grid, &term.screen.pictures),
+        _ => &term.screen.grid,
     };
     let top = if alt { 0 } else { term.tail.lines };
     let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
-    Some(Files { screen, styled: looks(grid, &term.own), lines, links: links_of(term, grid, top), pictures })
+    Some(Files { screen, styled: looks(grid, &term.own), lines, links: links_of(term, grid, top) })
 }
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's

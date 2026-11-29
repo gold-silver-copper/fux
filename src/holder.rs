@@ -5,9 +5,9 @@
 //! the program of a pane with a terminal.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Out, Picture, SIZE_MAX, TERM, Term, files};
+use crate::term::{Out, SIZE_MAX, TERM, Term, files};
 use crate::{Failed, plain, replace};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
@@ -44,8 +44,8 @@ const DRAWING_MAX: Duration = Duration::from_millis(500);
 /// A holder looks this often whether its directory is still there.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
-const MAIN: [&str; 6] = ["main", "main/lines", "main/links", "main/pictures", "main/screen", "main/screen.styled"];
-const ALT: [&str; 6] = ["alt", "alt/lines", "alt/links", "alt/pictures", "alt/screen", "alt/screen.styled"];
+const MAIN: [&str; 5] = ["main", "main/lines", "main/links", "main/screen", "main/screen.styled"];
+const ALT: [&str; 5] = ["alt", "alt/lines", "alt/links", "alt/screen", "alt/screen.styled"];
 
 struct Holder {
     term: Term,
@@ -59,8 +59,6 @@ struct Holder {
     /// How many rounds of writing had a notice: the number in the `notice` file.
     noticed: u32,
     ctl_line: Vec<u8>,
-    /// The numbers of the picture files written and not yet removed.
-    pictures: BTreeSet<u32>,
     /// Which `colours` and `keyboard` of the session were read last.
     told: (crate::Stamp, crate::Stamp),
     logged: usize,
@@ -129,7 +127,6 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         generation: 0,
         noticed: 0,
         ctl_line: Vec::new(),
-        pictures: BTreeSet::new(),
         told: (None, None),
         logged: 0,
     };
@@ -447,8 +444,8 @@ impl Holder {
     }
 
     /// Takes what the emulator produced: answers go to the program and refusals to the log now,
-    /// and history to its files once `over` bytes of it wait. What the program said once (pictures,
-    /// a clipboard, a directory, a notice) comes with `over` 0 alone, and is the caller's to write.
+    /// and history to its files once `over` bytes of it wait. What the program said once (a
+    /// clipboard, a directory, a notice) comes with `over` 0 alone, and is the caller's to write.
     fn collect(&mut self, over: usize) -> Out {
         // (History is written under an odd `generation`: while that cannot be written, it waits where it is.)
         let over = if over > 0 && self.term.waits() >= over && self.turn(true).is_err() { usize::MAX } else { over };
@@ -496,11 +493,7 @@ impl Holder {
                 };
                 let size = Winsize { cols, rows, xpixel: cols * cell.0, ypixel: rows * cell.1 };
                 sys::set_winsize(master, size).map_err(|e| e.to_string())?;
-                if cell != old {
-                    // Pictures were laid out in cells of the old size.
-                    self.term.keep_pictures(|_| false);
-                    self.term.told().cell = (usize::from(cell.0), usize::from(cell.1));
-                }
+                self.term.told().cell = (usize::from(cell.0), usize::from(cell.1));
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
             _ => return Err("not a command (kill, resize COLS ROWS, notify TEXT)".into()),
@@ -561,37 +554,15 @@ impl Holder {
     /// one ends well). `ended` is what became of the program (`exited CODE`, `killed SIGNAL`), once
     /// it has ended: the `state` file, which until then says `running`, or `hungup` once the pty is closed.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
-        // (Nothing is changed while `generation` says the files agree, no picture's file either.)
+        // (Nothing is changed while `generation` says the files agree.)
         self.turn(true)?;
-        let written = self.write(ended);
-        // A picture neither screen has any more has no reader left, after a round that failed too.
-        self.pictures.retain(|id| {
-            let kept = self.term.has_picture(*id);
-            if !kept {
-                let _ = fs::remove_file(format!("pic-{id}.sixel"));
-            }
-            kept
-        });
-        written.and_then(|()| self.turn(false))
+        self.write(ended)?;
+        self.turn(false)
     }
 
     fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
         let out = self.collect(0);
-        for (id, data) in self.term.new_pictures() {
-            // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
-            self.pictures.insert(id);
-            // (As any file of the pane: put together beside its name and then given it, whatever has the name.)
-            if let Err(e) = replace(format!("pic-{id}.sixel"), &data) {
-                self.term.keep_pictures(|kept| kept != id);
-                self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
-            }
-        }
-        // Every file is written when it changes. (A picture's rows that went off the top are counted
-        // still: its first row is then above row 0. Its last two numbers are its cells, in pixels.)
-        let placed = |p: &Picture| {
-            let row = if p.off > 0 { format!("-{}", p.off) } else { p.row.to_string() };
-            format!("pic-{}.sixel {row} {} {} {} {} {}\n", p.id, p.col, p.cols, p.rows + p.off, p.cell.0, p.cell.1)
-        };
+        // Every file is written when it changes.
         let words = files::modes(&mut self.term);
         let (term, screen, at) = (&self.term, self.term.shown(), self.term.shown().cursor);
         let shown = if screen.cursor_shown { "shown" } else { "hidden" };
@@ -609,12 +580,11 @@ impl Holder {
             ("modes", Some(format!("{}\n", words))),
             ("state", Some(format!("{state}\n"))),
         ];
-        // Each screen has a folder, the same five names in each: `main` always, `alt` while a program
+        // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 6], alt: bool| {
+        let folder = |names: [&'static str; 5], alt: bool| {
             let files = files::render(term, alt)?;
-            let pictures = files.pictures.iter().filter(|p| p.row < screen.rows).map(placed).collect();
-            let texts = [String::new(), files.lines, files.links, pictures, files.screen, files.styled];
+            let texts = [String::new(), files.lines, files.links, files.screen, files.styled];
             Some(names.into_iter().zip(texts.map(Some)))
         };
         let (main, alt) = (folder(MAIN, false), folder(ALT, true));

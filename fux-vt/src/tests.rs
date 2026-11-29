@@ -5,8 +5,8 @@
 
 use crate::width::Joiner;
 use crate::{
-    BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, PICTURES_MAX, REVERSE, STRIKE,
-    Screen, Term, UNDERLINE, Underline, continues, files, with_next,
+    BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Screen, Term,
+    UNDERLINE, Underline, continues, files, with_next,
 };
 
 impl Term {
@@ -206,7 +206,7 @@ fn what_a_program_writes_never_puts_a_control_code_of_its_own_in_a_file() {
     for text in [rest, term.plain(), term.peek().history.clone()] {
         assert!(text.chars().all(|c| c == '\n' || !c.is_control()), "a control character reached a file");
     }
-    assert!(term.screen.pictures.len() <= PICTURES_MAX && term.peek().reply.len() <= 4096);
+    assert!(term.peek().reply.len() <= 4096);
 }
 
 #[test]
@@ -618,7 +618,7 @@ fn queries_are_answered_with_nobody_watching() {
     let term = term(80, 24, "\x1b[c\x1b[>c\x1b[5n\x1b[3;7H\x1b[6n\x1b[?2004$p\x1b[18t");
     assert_eq!(
         String::from_utf8_lossy(&term.peek().reply),
-        "\x1b[?62;4;22c\x1b[>70;0;0c\x1b[0n\x1b[3;7R\x1b[?2004;2$y\x1b[8;24;80t"
+        "\x1b[?62;22c\x1b[>70;0;0c\x1b[0n\x1b[3;7R\x1b[?2004;2$y\x1b[8;24;80t"
     );
 }
 
@@ -1128,193 +1128,6 @@ fn a_resize_cuts_the_alternate_screen_and_a_size_no_terminal_has_is_the_nearest_
 }
 
 #[test]
-fn a_picture_is_placed_in_cells_and_leaves_when_it_scrolls_off_or_is_written_over() {
-    // 30 by 12 pixels with 10 by 20 cells: 3 columns, 1 row.
-    let mut term = term(20, 4, "ab\x1bPq\"1;1;30;12#0!30~-!30~\x1b\\");
-    let picture = term.screen.pictures.first().expect("a picture");
-    assert_eq!((picture.row, picture.col, picture.cols, picture.rows), (0, 2, 3, 1));
-    assert!(picture.bytes.as_ref().is_some_and(|d| d.starts_with(b"\x1bPq") && d.ends_with(b"\x1b\\")));
-    assert_eq!((term.screen.cursor.row, term.screen.cursor.col), (1, 0));
-    // It stays through a full-screen program, an erase beside it and a resize that fits it.
-    term.feed(b"\x1b[?1049h\x1b[2Jless\x1b[?1049l\x1b[1;10H\x1b[K\x1b[2;1H");
-    term.resize(10, 3);
-    assert_eq!(term.screen.pictures.len(), 1);
-    term.feed(b"\x1b[1;4Hx");
-    assert!(term.screen.pictures.is_empty());
-    term.feed(b"\x1bPq~~\x1b\\\n\n\n\n\n");
-    assert!(term.screen.pictures.is_empty() && term.peek().refused.is_empty());
-    // Its size is the larger of what it says and what it paints: here 40 pixels, 4 cells, not 1.
-    term.feed(b"\x1b[H\x1bPq\"1;1;10;6!40~\x1b\\");
-    assert_eq!(term.screen.pictures.first().map(|p| (p.cols, p.rows)), Some((4, 1)));
-    // And as high as its lowest painted pixel: 20 rows of pixels in four bands are one row of cells.
-    term.feed(b"\x1b[H\x1bPq~-~-~-A?\x1b\\");
-    assert_eq!(term.screen.pictures.last().map(|p| (p.cols, p.rows)), Some((1, 1)));
-    // It leaves the top row by row and is there while one row of it is: of 5 rows on a screen
-    // of 4 the last 3 stay, with the cursor under them.
-    let mut term = self::term(20, 4, "\x1bPq\"1;1;30;100~\x1b\\");
-    let placed = |term: &Term| term.screen.pictures.first().map(|p| (p.row, p.cols, p.rows, p.off));
-    assert_eq!((placed(&term), term.screen.cursor.row), (Some((0, 3, 3, 2)), 3));
-    term.feed(b"\n\n");
-    assert_eq!(placed(&term), Some((0, 3, 1, 4)));
-    term.feed(b"\n");
-    assert_eq!(placed(&term), None);
-    // A screen too narrow for it keeps it; rows a resize takes from it come back with the resize
-    // that gives them back, and rows that scrolled away do not.
-    term.feed(b"\x1b[H\x1bPq\"1;1;30;60~\x1b\\");
-    term.resize(2, 4);
-    term.resize(20, 2);
-    assert_eq!(placed(&term), Some((0, 3, 1, 2)));
-    term.resize(20, 4);
-    assert_eq!(placed(&term), Some((0, 3, 3, 0)));
-    term.feed(b"\n");
-    term.resize(20, 3);
-    term.resize(20, 4);
-    assert_eq!(placed(&term), Some((0, 3, 2, 1)));
-    // Rows of it below a screen made lower are its own still when the screen is made higher; and
-    // one beside no text keeps its column on a screen too narrow to show it, and is there again
-    // on a wider one.
-    let mut term = self::term(20, 6, "\x1b[2;1H\x1bPq\"1;1;10;60~\x1b\\\x1b[H");
-    term.resize(20, 2);
-    assert_eq!(placed(&term), Some((1, 1, 3, 0)));
-    term.resize(20, 6);
-    assert_eq!(placed(&term), Some((1, 1, 3, 0)));
-    let mut term = self::term(20, 4, "\x1b[1;8H\x1bPq\"1;1;20;1!20@\x1b\\");
-    for cols in [5, 20] {
-        term.resize(cols, 4);
-        assert_eq!(term.screen.pictures.first().map(|p| (p.row, p.col, p.cols)), Some((0, 7, 2)), "{cols} columns");
-    }
-    // A screen filled with E's (ESC # 8) is written over whole, as by any other fill: the picture goes.
-    term.feed(b"\x1b#8");
-    assert!(term.plain().starts_with("EEEEE") && term.screen.pictures.is_empty(), "{:?}", term.screen.pictures);
-    // Its bytes go when it goes: placed and erased a hundred times with nothing taken between, none waits.
-    let mut gone = self::term(4, 3, &"\x1b[H\x1bPq~\x1b\\\x1b[2J".repeat(100));
-    assert_eq!(gone.new_pictures().len(), 0);
-}
-
-fn drawn(w: usize, h: usize, colours: &[&str], rule: impl Fn(usize, usize) -> Option<usize>) -> String {
-    let mut out = format!("q\"1;1;{w};{h}");
-    for band in 0..h.div_ceil(6) {
-        for (colour, defined) in colours.iter().enumerate() {
-            out.push_str(&format!("#{colour}{defined}"));
-            let painted = |x: usize, k: usize| band * 6 + k < h && rule(x, band * 6 + k) == Some(colour);
-            let sixel = |x: usize| (0..6).fold(0, |bits, k| bits | u8::from(painted(x, k)) << k);
-            let sixels: Vec<u8> = (0..w).map(|x| b'?' + sixel(x)).collect();
-            for run in sixels.chunk_by(|a, b| a == b) {
-                out.push_str(&format!("!{}{}", run.len(), char::from(run[0])));
-            }
-            out.push('$');
-        }
-        out.push('-');
-    }
-    out
-}
-
-/// The pixels of a part of a picture, each with its colour.
-fn pixels(part: &crate::sixel::Part) -> Vec<Option<crate::sixel::Colour>> {
-    let pen = |x: usize, y: usize| usize::from(part.pixels[y * part.stride + x]).checked_sub(1);
-    (0..part.h).flat_map(|y| (0..part.w).map(move |x| pen(x, y).map(|pen| part.colours[pen]))).collect()
-}
-
-#[test]
-fn a_part_cut_out_of_a_picture_has_exactly_its_pixels_and_too_much_is_refused() {
-    use crate::sixel::{Colour, cut, read};
-    let all = [0, 0, 1000, 1000];
-    // Three pictures from rules: stripes of three colours with holes, 47 by 30 pixels (five
-    // bands, odd sizes); colours said as hue, lightness and saturation; and one with a register
-    // it never gave a colour. Each part read back is the rule's pixels of that rectangle.
-    let rgb = [";2;100;0;0", ";2;0;100;0", ";2;0;0;100"];
-    let hls = [";1;120;50;100", ";1;240;50;100", ";1;0;50;100", ";1;77;100;0", ";1;300;25;50"];
-    let seen: Vec<Colour> =
-        [[100, 0, 0], [0, 100, 0], [0, 0, 100], [100, 100, 100], [13, 38, 38]].map(Colour::Rgb).into();
-    let own = [seen[0], seen[1], Colour::Register(2)];
-    let stripes = |x: usize, y: usize| Some((x / 5 + y / 7) % 4).filter(|c| *c < 3);
-    let squares = |x: usize, y: usize| Some((x / 3 + 2 * (y / 4)) % 5);
-    type Picture<'a> = (usize, usize, &'a [&'a str], &'a [Colour], &'a dyn Fn(usize, usize) -> Option<usize>);
-    let pictures: [Picture; 4] = [
-        (47, 30, &rgb, &seen, &stripes),
-        (31, 17, &hls, &seen, &squares),
-        (20, 13, &[rgb[0], rgb[1], ""], &own, &stripes),
-        (1, 1, &rgb, &seen, &|_, _| Some(1)),
-    ];
-    for (w, h, colours, seen, rule) in pictures {
-        let picture = drawn(w, h, colours, rule);
-        for [left, top, width, height] in [all, [0, 0, 23, 18], [0, 12, 47, 18], [5, 7, 20, 13], [46, 29, 9, 9]] {
-            let (right, bottom) = (w.min(left + width), h.min(top + height));
-            let part = cut(picture.as_bytes(), [left, top, width, height], 1 << 20).expect("a part");
-            if left >= w || top >= h {
-                assert_eq!(part, "", "{w} by {h}: nothing of it is at {left} {top}");
-                continue;
-            }
-            let part = read(part.as_bytes(), all).expect("the part is a picture");
-            assert_eq!((part.w, part.h), (right - left, bottom - top), "{w} by {h} at {left} {top}");
-            let rule = |y: usize| (left..right).map(move |x| rule(x, y).map(|colour| seen[colour]));
-            assert!(pixels(&part) == (top..bottom).flat_map(rule).collect::<Vec<_>>(), "{w} by {h} at {left} {top}");
-        }
-    }
-    // Written by hand: a row painted over, a colour changed after it was used, a repeat past the
-    // part's edge, and nothing said of the size.
-    let by_hand = "0;0q#0;2;0;0;0!12~$#1;2;100;100;0!6?!6~-#0;2;100;0;0!3~#0;2;0;0;100!999999999999~";
-    let part =
-        read(cut(by_hand.as_bytes(), [4, 0, 4, 12], 1 << 20).expect("a part").as_bytes(), all).expect("a picture");
-    let (black, yellow, blue) = (Colour::Rgb([0, 0, 0]), Colour::Rgb([100, 100, 0]), Colour::Rgb([0, 0, 100]));
-    let rows = [[black, black, yellow, yellow]; 6].into_iter().chain([[blue; 4]; 6]);
-    assert!(pixels(&part) == rows.flatten().map(Some).collect::<Vec<_>>(), "{:?}", pixels(&part));
-    // Whatever the bytes, a part read back is what was read of the picture there, and no larger
-    // than was allowed.
-    let (mut next, mut compared) = (numbers(3), 0);
-    for _ in 0..400 {
-        let letters = b"q\"#!$-;;0123456789??@AFN^no~~ ";
-        let picture: Vec<u8> = (0..next(200)).map(|_| letters[next(letters.len())]).collect();
-        let part = [next(8), next(20), 1 + next(40), 1 + next(40)];
-        let (whole, cut) = (read(&picture, part), cut(&picture, part, 300));
-        let (Ok(whole), Ok(cut)) = (&whole, &cut) else {
-            assert!(whole.is_err() || whole.is_ok_and(|whole| whole.write(1 << 20).is_ok_and(|all| all.len() > 300)));
-            continue;
-        };
-        let again = read(cut.as_bytes(), all).expect("the part is a picture");
-        let sizes = [(again.w, again.h), (whole.w, whole.h)].map(|(w, h)| (w.min(h * w), h.min(w * h)));
-        assert!(cut.len() <= 300 && sizes[0] == sizes[1] && pixels(&again) == pixels(whole));
-        compared += usize::from(!cut.is_empty());
-    }
-    assert!(compared > 100, "{compared}");
-    // What a part is charged for is what is painted inside it. The last row of a picture 1200
-    // pixels high, 100 of the 600 rows of one with six colours in every band, a row under 81
-    // paintings of the rows above it and 300 colours used only above it, and 16 paintings of one
-    // band are all drawn; a part of no pixels is no picture, and not refused.
-    let tall = format!("q#0;2;100;0;0{}", ["!600~"; 200].join("-"));
-    let band: String = (0..6).map(|k| format!("#{k}!600{}$", char::from(b'?' + (1 << k)))).collect();
-    let above: String = (0..300).map(|n| format!("#1;2;{};{};0!10~$", n % 101, n / 101)).collect();
-    let drawn_all = [
-        (tall, [0, 1180, 600, 20], 600 * 20),
-        (format!("q{}", [band.as_str(); 100].join("-")), [0, 500, 600, 100], 600 * 100),
-        (format!("q{above}{}----#2;2;0;0;100!10~", "!10~$".repeat(81)), [0, 20, 10, 20], 60),
-        (format!("q{}", "!10~$".repeat(16)), [0, 0, 10, 6], 60),
-    ];
-    for (picture, part, painted) in drawn_all {
-        let part = read(cut(picture.as_bytes(), part, 1 << 20).expect("a part").as_bytes(), all).expect("a picture");
-        assert_eq!(part.pixels.iter().filter(|pen| **pen != 0).count(), painted);
-    }
-    assert_eq!(cut(b"q~", [0, 0, 0, 6], 100), Ok(String::new()));
-    // (A register past the last that paints only outside the part is no part of it either.)
-    let under = read(cut(b"q#256~-#1@", [0, 6, 1, 1], 100).expect("a part").as_bytes(), all).expect("a picture");
-    assert_eq!(pixels(&under), [Some(Colour::Register(1))]);
-    // What is too much is refused in a few words: pixels, colours, a register past the last,
-    // painting over and over, and more sixel than a picture may be.
-    let colours: String = (0..257).map(|n| format!("#0;2;{};{};0~", n % 101, n / 101)).collect();
-    let refused = [
-        (String::from("q~"), [0, 0, 4096, 4096], "pixels"),
-        (format!("q{colours}"), [0, 0, 300, 6], "256 colours"),
-        (String::from("q#256~"), all, "register"),
-        (format!("q{}", "!10~$".repeat(100)), [0, 0, 10, 6], "too many times"),
-        (drawn(47, 30, &rgb, stripes), [0, 0, 47, 30], "4 MiB"),
-    ];
-    for (picture, part, why) in refused {
-        let max = if why == "4 MiB" { 100 } else { 1 << 20 };
-        assert!(cut(picture.as_bytes(), part, max).is_err_and(|said| said.contains(why)), "{why}");
-    }
-}
-
-#[test]
 fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_told() {
     let mut term = Term::new(12, 4);
     term.feed("\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[4 q\x1b[31m漢x\x1b[m e\u{301}\x1b[2;3H".as_bytes());
@@ -1586,16 +1399,13 @@ fn the_test_pattern_leaves_the_shells_marks_at_the_screens_start_and_the_rows_a_
 }
 
 #[test]
-fn erasing_half_a_wide_character_erases_it_whole_for_the_marks_and_the_pictures_too() {
-    // (Both cells of the character are blanked: the mark after it and the picture on its first cell
-    // are on what was erased, as its cells are.)
-    let term = term(8, 3, "\x1b]133;C\x07日\x1b]133;D\x07x\x1b[H\x1bPq~\x1b\\\x1b[1;2H\x1b[X");
+fn erasing_half_a_wide_character_erases_it_whole_for_the_marks_too() {
+    // (Both cells of the character are blanked: the mark after it is on what was erased, as its cells are.)
+    let term = term(8, 3, "\x1b]133;C\x07日\x1b]133;D\x07x\x1b[1;2H\x1b[X");
     assert_eq!((term.plain().as_str(), term.marks_text().as_str()), ("  x\n\n\n", "0 0 output\n0 0 end\n"));
-    assert!(term.shown().pictures.is_empty());
     // And from the other side: erased up to its first cell, the mark right after its second is at the start.
-    let term = self::term(8, 3, "ab日\x1b]133;D\x07x\x1b[1;4H\x1bPq~\x1b\\\x1b[1;3H\x1b[1K");
+    let term = self::term(8, 3, "ab日\x1b]133;D\x07x\x1b[1;3H\x1b[1K");
     assert_eq!((term.plain().as_str(), term.marks_text().as_str()), ("    x\n\n\n", "0 0 end\n"));
-    assert!(term.shown().pictures.is_empty());
 }
 
 #[test]
@@ -1670,87 +1480,12 @@ fn a_wrap_that_waits_on_the_alternate_screen_is_forgotten_when_its_row_is_cut() 
 }
 
 #[test]
-fn a_picture_on_the_alternate_screen_keeps_its_column_on_a_screen_too_narrow_to_show_it() {
-    let mut term = term(10, 4, "\x1b[?1049h\x1b[1;8H\x1bPq@\x1b\\");
-    for cols in [5, 10] {
-        term.resize(cols, 4);
-        assert_eq!(term.screen.pictures.first().map(|p| (p.row, p.col)), Some((0, 7)), "{cols} columns");
-    }
-}
-
-#[test]
-fn a_picture_drawn_at_the_bottom_of_a_scroll_region_is_above_the_cursor_as_at_the_screens() {
-    // A screen of 10 rows with cells of 10 by 20 pixels: the picture is `height` pixels high and
-    // is drawn at row `at` (counted from 1) of the scroll region `region`.
-    let placed = |region: &str, at: usize, height: usize| {
-        let term = term(20, 10, &format!("{region}\x1b[{at};1H\x1bP0;0;0q\"1;1;10;{height}#0!10~-!10~\x1b\\"));
-        (term.screen.pictures.first().map(|p| (p.row, p.rows, p.off)), term.screen.cursor.row)
-    };
-    // The region is the whole screen: the picture's two rows are above the cursor.
-    assert_eq!(placed("", 10, 40), (Some((7, 2, 0)), 9));
-    // The region ends above the screen's last row (apt's progress bar sets such a one): the same.
-    assert_eq!(placed("\x1b[1;9r", 9, 40), (Some((6, 2, 0)), 8));
-    assert_eq!(placed("\x1b[3;9r", 9, 40), (Some((6, 2, 0)), 8));
-    // One as high as the room above the region's last row fills it; one with room below it scrolls nothing.
-    assert_eq!(placed("\x1b[3;9r", 6, 120), (Some((2, 6, 0)), 8));
-    assert_eq!(placed("\x1b[1;9r", 3, 40), (Some((2, 2, 0)), 4));
-    // One taller than the region lies across its edge when it scrolls, and goes; below the region
-    // nothing scrolls, and its rows past the screen's last are only not shown.
-    assert_eq!(placed("\x1b[1;9r", 9, 200), (None, 8));
-    assert_eq!(placed("\x1b[1;9r", 10, 40), (Some((9, 2, 0)), 9));
-}
-
-#[test]
 fn a_program_that_asks_about_a_mode_that_is_not_private_is_answered() {
     // Insert mode (4) has a state, 2 for reset and 1 for set; no other is known (0), and each is
     // answered by the number it was asked with, 0 too. Unanswered, the program waits.
     let asked = term(8, 1, "\x1b[4$p\x1b[4h\x1b[4$p\x1b[4l\x1b[4$p\x1b[2$p\x1b[1049$p\x1b[0$p\x1b[$p");
     let told = "\x1b[4;2$y\x1b[4;1$y\x1b[4;2$y\x1b[2;0$y\x1b[1049;0$y\x1b[0;0$y\x1b[0;0$y";
     assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
-}
-
-#[test]
-fn a_picture_kept_past_the_edge_of_a_smaller_screen_goes_with_what_is_erased_up_to_that_edge() {
-    // A picture at column 70 of 80 is kept when the screen has 40: each erase is fed there, and
-    // what is left is asked on 80 columns again.
-    let after = |erase: &str| {
-        let mut term = term(80, 4, "\x1b[1;71H\x1bPq~\x1b\\");
-        term.resize(40, 4);
-        term.feed(erase.as_bytes());
-        let narrow = term.screen.pictures.len();
-        term.resize(80, 4);
-        (narrow, term.screen.pictures.first().map(|p| (p.row, p.col)))
-    };
-    // The whole screen cleared (`clear` sends this) and its row erased to the end: it is gone, and stays gone.
-    assert_eq!(after("\x1b[H\x1b[2J"), (0, None));
-    assert_eq!(after("\x1b[1;5H\x1b[K"), (0, None));
-    // Not erased, it comes back: another row's erase, an erase that ends before its row's end and
-    // a character on its row's last cell do not reach it.
-    assert_eq!(after("\x1b[2;1H\x1b[K\x1b[1;5H\x1b[1K\x1b[1;40Hx"), (1, Some((0, 70))));
-    // On the alternate screen, one below the last row of a screen made lower: an erase up to the
-    // cursor leaves it, the whole screen cleared takes it.
-    let mut term = term(10, 6, "\x1b[?1049h\x1b[5;1H\x1bPq~\x1b\\");
-    term.resize(10, 2);
-    term.feed(b"\x1b[2;3H\x1b[1J");
-    assert_eq!(term.screen.pictures.first().map(|p| p.row), Some(4));
-    term.feed(b"\x1b[2J");
-    term.resize(10, 6);
-    assert_eq!(term.screen.pictures.first().map(|p| p.row), None);
-    // From the last row: the display erased from the cursor on takes it, whatever the cursor's
-    // column (the rows below are whole rows); the line erased leaves it, as the line's end is not the display's.
-    let below = |erase: &str| {
-        let mut term = self::term(10, 6, "\x1b[?1049h\x1b[5;1H\x1bPq~\x1b\\");
-        term.resize(10, 2);
-        term.feed(erase.as_bytes());
-        term.resize(10, 6);
-        term.screen.pictures.first().map(|p| p.row)
-    };
-    assert_eq!(
-        (below("\x1b[2;3H\x1b[J"), below("\x1b[2;1H\x1b[2K"), below("\x1b[2;1H\x1b[99X")),
-        (None, Some(4), Some(4))
-    );
-    // (Erased up to the first half of a wide character in the last cells, the display is erased to its end.)
-    assert_eq!(below("\x1b[2;9H\u{754c}\x1b[2;9H\x1b[1J"), None);
 }
 
 #[test]
@@ -1806,8 +1541,7 @@ fn in_memory_vt_api_for_external_consumers() {
         ]
     );
 
-    // Host sixel capability toggle in DA1 and set_history_max(0) disables string history buffering.
-    t.told().sixel = false;
+    // DA1, and set_history_max(0) disables string history buffering.
     let _ = t.take(0);
     t.feed(b"\x1b[c");
     assert_eq!(t.take(0).reply, b"\x1b[?62;22c");
@@ -1819,14 +1553,13 @@ fn in_memory_vt_api_for_external_consumers() {
 }
 
 #[test]
-fn leaving_the_alternate_screen_by_1047_takes_its_picture_with_its_text() {
-    // `CSI ? 1047 l` clears the alternate screen as it leaves it: neither its text nor its picture
-    // is there when the screen is shown again.
-    let mut term = term(20, 10, "\x1b[?1047h\x1bPq#1;2;100;0;0!10~\x1b\\x");
-    assert_eq!((term.shown().pictures.len(), term.plain().trim()), (1, "x"));
+fn leaving_the_alternate_screen_by_1047_takes_its_text() {
+    // `CSI ? 1047 l` clears the alternate screen as it leaves it: its text is not there when the
+    // screen is shown again.
+    let mut term = term(20, 10, "\x1b[?1047hx");
+    assert_eq!(term.plain().trim(), "x");
     term.feed(b"\x1b[?1047l\x1b[?47h");
-    let shown = term.shown();
-    assert_eq!((shown.is_alt(), shown.pictures.len(), term.has_picture(1), term.plain().trim()), (true, 0, false, ""));
+    assert_eq!((term.shown().is_alt(), term.plain().trim()), (true, ""));
 }
 
 #[test]
@@ -1842,16 +1575,15 @@ fn a_kitty_graphics_command_is_read_to_its_end_and_is_nothing() {
         ("a deletion", b"\x1b_Ga=d,d=A\x1b\\"),
         ("a part that is broken off", b"\x1b_Ga=t,i=3,f=24,s=2,v=1,m=1;AAAA\x18"),
     ];
-    // What a command could change: the screen's text, the cursor, the pictures and their bytes,
+    // What a command could change: the screen's text, the cursor,
     // what is answered, what is said for the log, and what is kept of a string that has ended.
     let mut term = term(20, 3, "\x1b[2;5Hab");
     let state = |term: &mut Term| {
         let (out, at, kept) = (term.take(0), term.shown().cursor, term.string.capacity());
-        let pictures = (term.shown().pictures.len(), term.new_pictures().len());
-        (term.plain(), (at.row, at.col), pictures, String::from_utf8(out.reply).unwrap(), out.refused, kept)
+        (term.plain(), (at.row, at.col), String::from_utf8(out.reply).unwrap(), out.refused, kept)
     };
     let before = state(&mut term);
-    assert_eq!(before, ("\n    ab\n\n".to_string(), (1, 6), (0, 0), String::new(), vec![], 0));
+    assert_eq!(before, ("\n    ab\n\n".to_string(), (1, 6), String::new(), vec![], 0));
     for (what, command) in commands {
         term.feed(command);
         assert_eq!(state(&mut term), before, "{what}");
@@ -1859,7 +1591,7 @@ fn a_kitty_graphics_command_is_read_to_its_end_and_is_nothing() {
     // A program asks that question and then what the terminal is, and takes the first answer for
     // both: it is told what the terminal is, and so knows at once that no picture of this kind is drawn.
     term.feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
-    assert_eq!(String::from_utf8(term.take(0).reply).unwrap(), "\x1b[?62;4;22c");
+    assert_eq!(String::from_utf8(term.take(0).reply).unwrap(), "\x1b[?62;22c");
     // 4 MiB of such commands, one after the other, leave the terminal as it was too.
     let all: Vec<u8> = commands.iter().flat_map(|(_, command)| command.iter().copied()).collect();
     term.feed(&all.repeat((4 << 20) / all.len() + 1));

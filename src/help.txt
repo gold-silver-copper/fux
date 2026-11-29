@@ -130,8 +130,8 @@ status  three lines: holder N / pid N (the program's) / command ... (no pid line
         program runs: none at all if it could not be started)
 command the program and its arguments as given, each ended by a zero byte (absent until the
         program runs): tr '\0' '\n' < command
-main/, alt/, shown   a folder for each screen, the same five names in each (screen,
-        screen.styled, lines, links, pictures), in a pane with a terminal: main always, the
+main/, alt/, shown   a folder for each screen, the same four names in each (screen,
+        screen.styled, lines, links), in a pane with a terminal: main always, the
         screen a shell prints on; alt while a full-screen program has the alternate screen (kept
         if the pane ends under it); shown, a link to the one that is drawn. A name never changes
         which screen it means
@@ -158,9 +158,7 @@ links   (in a screen's folder) `LINE COL LEN ADDRESS` for each link (OSC 8) on t
         from 0, LEN the number of cells
 out     (a pane started with --out, and only such a pane: it is made before `run`) what its
         program wrote to its output and errors, as it wrote it, without bound
-log     what the holder refused or lost. (Also: clipboard; and in a screen's folder `pictures`,
-        a line `pic-N.sixel ROW COL COLS ROWS CELL-WIDTH CELL-HEIGHT` for each picture on that
-        screen, the file being in the pane's folder.)
+log     what the holder refused or lost. (Also: clipboard.)
 One file read by itself is always whole. Two files read one after the other may be of two
 writings of the files (a `lines` one scroll behind its `screen`). Where they must agree,
 read `generation`, the files, and `generation` again, and keep what you read only if both

@@ -7,11 +7,10 @@
 use crate::layout::{self, Layout, Rect};
 use crate::sys::{self, Winsize};
 use crate::term::{
-    BOLD, Cell, Color, DIM, KEYS, LINKS_LIST_MAX, MORE, PICTURE_MAX, SIZE_MAX, Screen, Style, Term, base64_encode,
-    files,
+    BOLD, Cell, Color, DIM, KEYS, LINKS_LIST_MAX, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files,
 };
 use crate::width::Joiner;
-use crate::{Stamp, is_name, keys, sixel, stamp, text};
+use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -40,58 +39,12 @@ const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// A key of a menu: its name, what it does, and the heading it is listed under (or none).
 type Entry = (String, String, String);
 
-/// The most bytes of pictures in one frame, and so in a viewer's memory.
-const FRAME_PICTURES_MAX: usize = 4 * PICTURE_MAX;
-
-/// Which part of which picture: the file, as it was written, and the pixels its tile has for
-/// it, counted in this terminal's cells: how many rows of its pixels are above the tile, and
-/// how many pixels wide and high the tile is from the picture's corner on.
-type Part = (PathBuf, Stamp, [usize; 3]);
-
-/// What is drawn of a picture: the sixel, and how many pixels wide and high it is; or nothing.
-type Sixel = Option<(String, usize, usize)>;
-
-/// A picture on the terminal: its part, and the column, row, columns and rows of what is drawn
-/// of it.
-type Drawn = (Part, usize, usize, usize, usize);
-
-/// What is drawn of a picture in the pixels its tile has for it, and how many pixels wide and
-/// high that is: the picture as it is, unread, if its pixels are square and all of them are in
-/// the tile, and else the part of it that is, cut out of it. Nothing, if the file is not one
-/// whole sixel picture or none of it is in the tile; or why it is not drawn, in a few words.
-pub fn part((path, _, [top, wide, high]): &Part) -> Result<Sixel, &'static str> {
-    if *wide == 0 || *high == 0 {
-        return Err("the terminal does not say how many pixels a cell has");
-    }
-    let (bytes, Ok(_)) = crate::read(sys::open_regular(path), PICTURE_MAX as u64 + 9) else { return Ok(None) };
-    if bytes.len() > PICTURE_MAX + 8 {
-        return Err("its file is over 4 MiB");
-    }
-    // Only one whole sixel picture is passed on: nothing else in the file can reach the terminal.
-    let inside = bytes.strip_prefix(b"\x1bP").and_then(|rest| rest.strip_suffix(b"\x1b\\"));
-    let inside = inside.filter(|inside| Term::is_sixel(inside));
-    let Some(inside) = inside else { return Ok(None) };
-    let (w, h, square) = sixel::size(inside);
-    let (wide, high) = (w.min(*wide), h.saturating_sub(*top).min(*high));
-    let sixel = match square && (*top, wide, high) == (0, w, h) {
-        true => String::from_utf8_lossy(inside).into_owned(),
-        false => sixel::cut(inside, [0, *top, wide, high], PICTURE_MAX)?,
-    };
-    Ok((wide > 0 && high > 0 && !sixel.is_empty()).then_some((sixel, wide, high)))
-}
-
-/// When a picture's file was written, to draw it anew when it is another: of the file that has the
-/// name, and of nothing a link of that name leads to (which is no picture: `sys::open_regular`).
-pub fn written(file: &Path) -> Stamp {
-    fs::symlink_metadata(file).ok().filter(fs::Metadata::is_file).map(stamp)
-}
-
 /// What a frame is drawn from, other than the terminal's size and the workspace (another one
 /// forgets it): the layout and what is wrong with it, the message, what the terminal is like and
 /// whether its window has the keys, each tile's `generation` file (as `Pane::seen`: a holder writes
 /// it anew last in each round of writing, after every file it changed) and whether its holder lives,
-/// the focused pane's `clipboard` file, and each picture's file.
-type From = (String, Option<String>, String, (bool, bool, u8, bool, (u16, u16)), Vec<(Stamp, bool)>, Stamp, Vec<Stamp>);
+/// and the focused pane's `clipboard` file.
+type From = (String, Option<String>, String, (bool, u8, bool, (u16, u16)), Vec<(Stamp, bool)>, Stamp);
 
 /// What the viewer knows of a pane: its last screen, read from the file.
 #[derive(Default)]
@@ -110,8 +63,6 @@ struct Pane {
     state: String,
     /// The addresses of the links on the screen: a cell's `link` less one is its place here.
     addresses: Vec<String>,
-    /// Pictures on the screen: file, row, column, and how many rows of its pixels are above the screen.
-    pictures: Vec<(String, [usize; 3])>,
     /// The size last asked for (and the cell's, in pixels) of that folder: asked once, not fought over.
     asked: Option<(usize, usize, (u16, u16))>,
     /// The title its program set (the `title` file), without control characters.
@@ -187,8 +138,6 @@ struct View {
     /// The open menu: its directory and its entries.
     menu: Option<(PathBuf, Vec<Entry>)>,
     message: String,
-    /// Whether the terminal said it draws sixel pictures.
-    sixel: bool,
     /// The kitty keyboard flags the terminal takes, of those fux passes on.
     keyboard: u8,
     /// The addresses of the links of the last frame: a cell's `link` in `front` less one is its
@@ -209,12 +158,6 @@ struct View {
     /// While the terminal is still being asked what it is like: since when, and the colours it
     /// has told of.
     colours: Option<(Instant, String)>,
-    /// The pictures on the terminal now.
-    drawn: Vec<Drawn>,
-    /// What the last frame had of each picture of its tiles, by its part: the sixel to draw (the
-    /// picture's own if all of it is in the tile, else what was cut out of it) and how many
-    /// pixels wide and high that is; or nothing, if nothing of it is drawn.
-    parts: Vec<(Part, Sixel)>,
     cursor: String,
     /// The colour this viewer gave its terminal's cursor, if any: the focused pane's own.
     cursor_colour: Option<[u8; 3]>,
@@ -261,7 +204,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
 /// written. It has no keys of its own: every key is the pane's, and what its `ctl` takes is `quit`.
 ///
 /// It asks the terminal nothing, so no answer can come late, to another viewer or as typed text:
-/// pictures are drawn as on a terminal that draws sixel, `keyboard` is the kitty keyboard flags
+/// `keyboard` is the kitty keyboard flags
 /// the terminal takes (0: it does not know the protocol), and `colours` and `keyboard` in the
 /// session are whoever knows them's to write. What a terminal sends that looks like an answer
 /// was typed there, as on any terminal, and goes to the pane as it came.
@@ -344,8 +287,6 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         pause: false,
         menu: None,
         message: String::new(),
-        sixel: false,
-        parts: Vec::new(),
         keyboard: 0,
         links: Vec::new(),
         down: Vec::new(),
@@ -354,7 +295,6 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         notices: HashMap::new(),
         looked: None,
         colours: Some((Instant::now(), String::new())),
-        drawn: Vec::new(),
         cursor: String::new(),
         cursor_colour: None,
         modes: String::new(),
@@ -371,7 +311,7 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
         own,
         ctl_line: Vec::new(),
     };
-    // The alternate screen, pastes marked, and "what are you" (for sixel). On the way the
+    // The alternate screen and pastes marked. On the way the
     // terminal is asked whether it takes the kitty keyboard protocol: flags are set with the old
     // ones kept (to give back at the end), read back, and put to none until a pane asks.
     // The terminal is asked once what its colours are (the two it draws with, its cursor's and its palette),
@@ -381,9 +321,9 @@ fn show(session: PathBuf, workspace: String, keys: PathBuf, only: Option<(String
     const ASKS: &str = "\x1b[>31u\x1b[?u\x1b[=0u\x1b[?2027$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\";
     match only {
         // (A viewer of one pane was told, and asks nothing: the flags are set aside for it to set
-        // if the terminal takes any, and a terminal is taken to draw pictures.)
+        // if the terminal takes any.)
         Some((_, keyboard)) => {
-            (view.colours, view.sixel, view.keyboard) = (None, true, keyboard & KEYS);
+            (view.colours, view.keyboard) = (None, keyboard & KEYS);
             view.write(START.to_string() + if view.keyboard != 0 { "\x1b[>u" } else { "" });
         }
         None => {
@@ -589,8 +529,7 @@ impl View {
                 ("terminal" | "answer" | "keyboard" | "mode", _) if self.only.is_some() => {
                     self.key(&name, raw, event, &layout)
                 }
-                ("terminal", told) => {
-                    self.sixel = told.split([':', '?', ';']).any(|n| n == "4");
+                ("terminal", _) => {
                     // It was asked last: the colours the terminal told of before it are all it
                     // will tell. They go into the session's `colours` file, from which every
                     // pane's program is answered; the viewer that wrote last is believed.
@@ -1029,7 +968,7 @@ impl View {
             return Ok(false);
         }
         let mut size = sys::winsize(&self.tty)?;
-        // (A cell is 100 pixels at most, here as in a holder: its pictures are laid out in such cells.)
+        // (A cell is 100 pixels at most, here as in a holder.)
         let cell_size = ((size.xpixel / size.cols.max(1)).min(100), (size.ypixel / size.rows.max(1)).min(100));
         // A terminal larger than the largest pane is drawn in its top left corner.
         (size.cols, size.rows) = (size.cols.min(SIZE_MAX as u16), size.rows.min(SIZE_MAX as u16));
@@ -1039,7 +978,6 @@ impl View {
         if size != self.size || self.front.len() != w * h {
             self.size = size;
             self.front = vec![Cell { ch: '\u{1}', ..Cell::blank(Style::default()) }; w * h];
-            self.drawn.clear();
             out.push_str("\x1b[m\x1b[2J");
         }
         let directory = self.session.join(&self.workspace);
@@ -1095,13 +1033,9 @@ impl View {
         self.over = self.only.is_some() && panes.iter().all(|(_, held)| !held);
         let clipboard = self.focus.as_ref().and_then(|name| fs::metadata(directory.join(name).join("clipboard")).ok());
         let clipboard = clipboard.map(stamp);
-        let terminal = (self.sixel, self.joins.is_some(), self.keyboard, self.window, cell_size);
-        let picture = |file: PathBuf| written(&file);
-        let known = tiles.iter().filter_map(|(name, _)| Some((name, self.panes.get(name)?)));
-        let known = known.flat_map(|(name, pane)| pane.pictures.iter().map(move |(file, _)| (name, file)));
-        let known: Vec<Stamp> = known.map(|(name, file)| picture(directory.join(name).join(file))).collect();
+        let terminal = (self.joins.is_some(), self.keyboard, self.window, cell_size);
         let message = self.message.clone();
-        let from = (printed, wrong.clone(), message, terminal, panes, clipboard, known);
+        let from = (printed, wrong.clone(), message, terminal, panes, clipboard);
         if out.is_empty() && self.menu.is_none() && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
@@ -1119,8 +1053,7 @@ impl View {
             pane.folder = pane.folder.take().filter(|_| tiles.iter().any(|(tile, _)| tile == name));
             layout.tabs.iter().any(|tab| tab.panes().contains(&name.as_str()))
         });
-        let (mut cursor, mut pictures): (String, Vec<Drawn>) = (String::new(), Vec::new());
-        let (mut parts, mut refused, mut bytes) = (Vec::new(), Vec::<String>::new(), 0);
+        let mut cursor = String::new();
         let mut cursor_colour = None;
         let (mut links, mut numbers): (Vec<String>, HashMap<String, u16>) = (Vec::new(), HashMap::new());
         let mut title = None;
@@ -1235,43 +1168,8 @@ impl View {
                     keys = pane.screen.keys() & self.keyboard;
                 }
             }
-            for (file, [row, col, above]) in &pane.pictures {
-                // The cells the tile has for it, from its corner on, and what they are in pixels
-                // of this terminal's cells: what the pane counted its cells from is not asked.
-                // None is drawn on the terminal's last row: a terminal may put the cursor under a
-                // picture, and scroll everything to do so.
-                let below = body.h.min(h.saturating_sub(body.y + 1)).saturating_sub(*row);
-                let (beside, cell) =
-                    (body.w.saturating_sub(*col), (usize::from(cell_size.0), usize::from(cell_size.1)));
-                if !self.sixel || !file.ends_with(".sixel") || beside == 0 || below == 0 {
-                    continue;
-                }
-                let path = pane_directory.join(file);
-                let key: Part = (path.clone(), picture(path), [*above, beside * cell.0, below * cell.1]);
-                // A part of this file made before is drawn again as it was made then, and one
-                // refused is not looked at again. What is refused is said in the corner, each once.
-                let known = self.parts.iter().position(|(known, _)| *known == key);
-                let mut part = known.map_or_else(|| part(&key), |known| Ok(self.parts.swap_remove(known).1));
-                bytes += part.as_ref().ok().and_then(Option::as_ref).map_or(0, |(sixel, ..)| sixel.len());
-                if bytes > FRAME_PICTURES_MAX && part.as_ref().is_ok_and(Option::is_some) {
-                    part = Err("the pictures on the terminal are over 16 MiB together");
-                }
-                if let Err(why) = part {
-                    refused.push(format!("{name}: a picture is not drawn: {why}"));
-                }
-                let part = part.ok().flatten();
-                if let Some((_, wide, high)) = &part {
-                    let cells = (wide.div_ceil(cell.0.max(1)), high.div_ceil(cell.1.max(1)));
-                    pictures.push((key.clone(), body.x + col, body.y + row, cells.0, cells.1));
-                }
-                parts.push((key, part));
-            }
         }
-        (self.parts, self.from) = (parts, (self.menu.is_none() && !resize_pending).then_some(from));
-        if !refused.is_empty() {
-            refused.dedup();
-            self.message = refused.join("; ");
-        }
+        self.from = (self.menu.is_none() && !resize_pending).then_some(from);
         // The lines between panes: `│` and `─`, a tee or a cross where they
         // meet, and green where they touch the focused pane.
         let focus = tiles.iter().find(|(name, _)| self.focus.as_ref() == Some(name)).map(|(_, body)| *body);
@@ -1322,7 +1220,7 @@ impl View {
         };
         // (The last row, the bar's and a notice's, is lent apart from the rows above it, the keys': what is given
         // one cannot write on the other, nor past a row's end.)
-        let (last, mut covered) = (h.saturating_sub(1), None);
+        let last = h.saturating_sub(1);
         let (above, foot) = back.split_at_mut_checked(last * w).unwrap_or_default();
         if !note.is_empty() && self.menu.is_none() {
             let note = cells(&format!(" {note} "), style);
@@ -1403,26 +1301,13 @@ impl View {
                     put(row, right + from, *width, line.map_or(&[], |line| line));
                 }
             }
-            (cursor, cursor_colour, covered) = (String::new(), None, Some((right, last.saturating_sub(height))));
+            (cursor, cursor_colour) = (String::new(), None);
         }
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
         self.leave(self.focus.as_ref().map(|name| directory.join(name)).as_deref());
         if self.keyboard != 0 {
             cursor.push_str(&format!("\x1b[={keys}u"));
-        }
-        // A menu is drawn over the panes: a picture it covers a cell of is not drawn while it is open.
-        pictures.retain(|p| !covered.is_some_and(|(left, top)| p.1 + p.3 > left && p.2 + p.4 > top));
-
-        // Pictures are pixels over cells: when one comes, goes or is written
-        // over, the cells under the old ones are sent again and all are redrawn.
-        let mut redraw = pictures != self.drawn;
-        if redraw {
-            for (_, x, y, cols, rows) in &self.drawn {
-                for cell in (0..*rows).flat_map(|r| (0..*cols).map(move |c| (y + r) * w + x + c)) {
-                    self.front.get_mut(cell).into_iter().for_each(|cell| cell.ch = '\u{1}');
-                }
-            }
         }
         let mut style = None;
         let mut at = None;
@@ -1456,7 +1341,6 @@ impl View {
             if same && i >= again {
                 continue;
             }
-            redraw |= pictures.iter().any(|p| (p.1..p.1 + p.3).contains(&x) && (p.2..p.2 + p.4).contains(&y));
             if new.ch == '\0' {
                 continue;
             }
@@ -1497,14 +1381,6 @@ impl View {
         }
         link(&mut out, 0);
         self.links = links;
-        if redraw {
-            for (key, x, y, ..) in &pictures {
-                if let Some((_, Some((sixel, ..)))) = self.parts.iter().find(|(known, _)| known == key) {
-                    out.push_str(&format!("\x1b[{};{}H\x1bP{sixel}\x1b\\", y + 1, x + 1));
-                }
-            }
-            self.drawn = pictures;
-        }
         // This terminal's title is the focused pane's; with none, it is what it was before the viewer.
         if title != self.title {
             out.push_str(&title.as_ref().map_or("\x1b[23;2t\x1b[22;2t".into(), |title| format!("\x1b]2;{title}\x07")));
@@ -1635,19 +1511,6 @@ impl Pane {
             cursor.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
         self.cursor_colour = cursor.next().filter(|colour| colour.len() == 7).and_then(crate::term::colour);
         self.state = fact("state", 64).trim_end().to_string();
-        // A picture is kept only if it lies on a screen of the largest size there is. A first row
-        // below 0 says how many of its rows are above the screen, each as high as the line's last
-        // number says (the cells it was laid out in, not this terminal's: a line that does not say is none).
-        for line in fact("shown/pictures", 4096).lines() {
-            let mut words = line.split_whitespace();
-            let Some(name) = words.next().filter(|name| is_name(name)) else { continue };
-            let mut cell = || words.next()?.parse::<i16>().ok().filter(|n| usize::from(n.unsigned_abs()) <= SIZE_MAX);
-            let (Some(row), Some(col @ 0..)) = (cell(), cell()) else { continue };
-            let high = words.nth(3).and_then(|high| high.parse().ok()).filter(|high| (1..=100).contains(high));
-            let Some(high) = high.or((row >= 0).then_some(0)) else { continue };
-            let above = usize::from(row.min(0).unsigned_abs()) * high;
-            self.pictures.push((name.into(), [row.max(0) as usize, col as usize, above]));
-        }
         // The links (`links`: line, cells into it, how many cells, address) are put on the cells.
         // `lines` says which line each row is of (the first row's, then the rows that go on); a
         // row starts as many cells into its line as the rows of that line above it hold. An

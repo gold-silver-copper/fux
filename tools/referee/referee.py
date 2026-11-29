@@ -13,7 +13,7 @@ a session of the referee's own) and to each witness:
 All three are needed unless --witness names fewer. What is compared is the screen's text, row
 by row with blanks at the end cut, and the cursor's row and column as the terminal answers
 `CSI 6 n` (in origin mode that is counted from the region's top, and not by every witness);
-not colours, answers to questions, modes, the bell, the clipboard or pictures. A difference is known if the README's table of
+not colours, answers to questions, modes, the bell or the clipboard. A difference is known if the README's table of
 departures has a row for the case and the witness that says where it is (`text`, `cursor`, or
 both; `or` between what different versions of a witness do); any other makes the run fail, and so does a case that a witness could not be played.
 Witnesses change between versions, so the table has a row if any version the referee was run

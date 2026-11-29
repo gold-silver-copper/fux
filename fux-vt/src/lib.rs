@@ -1,11 +1,10 @@
 //! The terminal emulator: bytes in, a grid of cells out. It answers the
-//! queries programs wait on, keeps the lines that scroll off the top, and
-//! takes sixel pictures whole. It knows nothing of files or processes.
+//! queries programs wait on and keeps the lines that scroll off the top.
+//! It knows nothing of files or processes.
 #![forbid(unsafe_code)]
 
 mod base64;
 pub mod files;
-pub mod sixel;
 #[cfg(test)]
 mod tests;
 pub mod width;
@@ -14,10 +13,8 @@ use crate::width::{Joiner, plain, spread, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// The most bytes one picture may have; a longer one is dropped and noted.
-pub const PICTURE_MAX: usize = 4 << 20;
-/// The most pictures a screen keeps; a new one past it drops the oldest.
-const PICTURES_MAX: usize = 8;
+/// The most bytes one control string may have; a longer one is dropped and noted.
+pub const STRING_MAX: usize = 4 << 20;
 /// The most columns and the most rows a screen may have.
 pub const SIZE_MAX: usize = 500;
 /// The most history kept between two looks by the holder; lines past it are dropped and noted.
@@ -269,21 +266,6 @@ impl Cell {
     }
 }
 
-/// A picture the program drew: where what the screen has of it is, in cells, and how many of
-/// its rows have gone off the screen's top (`row` is 0 then); the size in pixels of the cells it
-/// was laid out in; and its bytes, until they are taken.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Picture {
-    pub id: u32,
-    pub row: usize,
-    pub col: usize,
-    pub cols: usize,
-    pub rows: usize,
-    pub off: usize,
-    pub cell: (usize, usize),
-    bytes: Option<Vec<u8>>,
-}
-
 /// The kind of an OSC 133 shell prompt mark.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MarkKind {
@@ -418,7 +400,7 @@ enum State {
     EscapeInter(u8),
     Csi,
     /// A string (OSC, DCS, APC, SOS, PM), kept in `string` up to its ST (or, for
-    /// OSC alone, a BEL): a title, a clipboard or a sixel picture if it says so.
+    /// OSC alone, a BEL): a title or a clipboard if it says so.
     Str,
     /// ESC seen inside a string: `\` ends it, anything else starts anew.
     StrEscape,
@@ -448,7 +430,6 @@ pub struct Screen {
     pub mouse: u16,
     pub mouse_sgr: bool,
     autowrap: bool,
-    pub pictures: Vec<Picture>,
 }
 
 impl Default for Screen {
@@ -471,7 +452,6 @@ impl Default for Screen {
             mouse: 0,
             mouse_sgr: false,
             autowrap: false,
-            pictures: Vec::new(),
         }
     }
 }
@@ -482,10 +462,8 @@ pub struct Told {
     pub name: String,
     /// Which keyboard flags the terminal that sends the keys takes (none, until told).
     pub keyboard: u8,
-    /// The size of a cell in pixels, to know how many cells a picture covers.
+    /// The size of a cell in pixels, for a program that asks for the screen's.
     pub cell: (usize, usize),
-    /// Whether DA1 advertises sixel graphics (4).
-    pub sixel: bool,
     /// Host default foreground, background, cursor and 0..=255 palette colours for OSC 4/10/11/12 queries.
     pub fg: Option<[u8; 3]>,
     pub bg: Option<[u8; 3]>,
@@ -499,7 +477,6 @@ impl Default for Told {
             name: String::new(),
             keyboard: 0,
             cell: (10, 20),
-            sixel: true,
             fg: None,
             bg: None,
             cursor: None,
@@ -545,9 +522,6 @@ pub struct Term {
     /// (A control byte came inside it and was dropped: what is left is not what was sent.)
     string_holed: bool,
     out: Out,
-    /// The pictures of the screen not shown (the main one while the alternate is).
-    other_pictures: Vec<Picture>,
-    next_picture: u32,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8.
     title: String,
     titles: Vec<String>,
@@ -634,8 +608,6 @@ impl Term {
             string: Vec::new(),
             string_holed: false,
             out: Out::default(),
-            other_pictures: Vec::new(),
-            next_picture: 1,
             title: String::new(),
             titles: Vec::new(),
             own: BTreeMap::new(),
@@ -685,23 +657,6 @@ impl Term {
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
     pub fn told(&mut self) -> &mut Told {
         &mut self.told
-    }
-
-    /// The pictures on either screen whose bytes were not taken yet: the number of each and its bytes.
-    pub fn new_pictures(&mut self) -> Vec<(u32, Vec<u8>)> {
-        let pictures = self.screen.pictures.iter_mut().chain(&mut self.other_pictures);
-        pictures.filter_map(|p| Some((p.id, p.bytes.take()?))).collect()
-    }
-
-    /// Whether either screen has the picture of this number.
-    pub fn has_picture(&self, id: u32) -> bool {
-        self.screen.pictures.iter().chain(&self.other_pictures).any(|p| p.id == id)
-    }
-
-    /// Of the pictures on both screens, those whose number `keep` says to keep stay.
-    pub fn keep_pictures(&mut self, keep: impl Fn(u32) -> bool) {
-        self.screen.pictures.retain(|p| keep(p.id));
-        self.other_pictures.retain(|p| keep(p.id));
     }
 
     /// Whether history's last rows are a resize's, which the next one may take back.
@@ -998,8 +953,8 @@ impl Term {
         }
     }
 
-    /// Blanks the cells from `from` up to `to`, each a row and a column: the rows between whole. Says where its end came to be.
-    fn erase(&mut self, mut from: (usize, usize), mut to: (usize, usize)) -> (usize, usize) {
+    /// Blanks the cells from `from` up to `to`, each a row and a column: the rows between whole.
+    fn erase(&mut self, mut from: (usize, usize), mut to: (usize, usize)) {
         let (blank, cols) = (self.blank(), self.screen.cols);
         // (Half a wide character erased is the character erased: its other cell is of the erased part.)
         let half = |(row, at)| usize::from(self.screen.cell_at(row, at).is_some_and(|cell| cell.ch == '\0'));
@@ -1015,48 +970,12 @@ impl Term {
             if let Some(cells) = self.screen.grid.get_mut(row).and_then(|r| r.get_mut(start..end)) {
                 cells.fill(blank);
             }
-            self.uncover(row..row + 1, start, if end == cols { usize::MAX } else { end });
         }
         self.screen.cursor.wrap = false;
         // (The marks on what is erased are, in their order, where the erased part begins: what
         // they marked is gone, and they mark nothing of what is written there next. The place
         // right after it is its end too.)
         self.move_marks(|r, c| if (from..=to).contains(&(r, c)) { from } else { (r, c) });
-        to
-    }
-
-    /// The pictures that lie on cells `from` to `to` of the rows `rows` are written over: they go. (A row erased to its
-    /// end is erased past it, and the display erased to its end below it too. Asked first, as in `scroll_pictures`: a flood prints over none.)
-    fn uncover(&mut self, rows: std::ops::Range<usize>, from: usize, to: usize) {
-        let on = |p: &Picture| p.row < rows.end && rows.start < p.row + p.rows && p.col < to && from < p.col + p.cols;
-        let Some(_) = self.screen.pictures.iter().position(on) else { return };
-        self.screen.pictures.retain(|p| !on(p));
-    }
-
-    /// Pictures move with rows `from..=bottom` when those scroll by `n`; one
-    /// that would leave those rows, or lies across their edge, goes. Off the
-    /// screen's top a picture goes row by row: it stays while it has one left.
-    /// Past the screen's last row it is only not shown.
-    fn scroll_pictures(&mut self, from: usize, n: usize, up: bool) {
-        let Some(_) = self.screen.pictures.first() else { return };
-        let bottom = self.bottom;
-        let low = if bottom + 1 == self.screen.rows { usize::MAX } else { bottom + 1 };
-        self.screen.pictures.retain_mut(|p| {
-            let end = p.row + p.rows;
-            if end <= from || p.row > bottom {
-                return true;
-            }
-            let inside = p.row >= from && end <= low;
-            if up {
-                let gone = if from == 0 { (n - n.min(p.row)).min(p.rows) } else { 0 };
-                let stays = inside && p.row + gone >= from + n && gone < p.rows;
-                (p.row, p.rows, p.off) = (p.row.saturating_sub(n), p.rows - gone, p.off + gone);
-                stays
-            } else {
-                p.row += n;
-                inside && p.off == 0 && end.saturating_add(n) <= low && p.row <= bottom
-            }
-        });
     }
 
     /// Moves rows `from..=bottom` up by `n`, blank rows coming in below.
@@ -1103,7 +1022,6 @@ impl Term {
             row.iter_mut().take(used).for_each(|cell| *cell = blank);
         }
         region.rotate_left(n);
-        self.scroll_pictures(from, n, true);
         // The rows have new neighbours at both ends of what moved. (The row now at the top of
         // the main screen may go on from the line that history has the start of.)
         if !kept {
@@ -1130,7 +1048,6 @@ impl Term {
         };
         region.rotate_right(n);
         region.iter_mut().take(n).for_each(|row| row.fill(blank));
-        self.scroll_pictures(from, n, false);
         // Rows have new neighbours at both ends of what moved.
         self.parts(from + n);
         self.parts(self.bottom + 1);
@@ -1282,7 +1199,6 @@ impl Term {
                 *cell = Cell { ch: '\0', more: ['\0'; MORE], style: new.style, link: new.link };
             }
         }
-        self.uncover(row..row + 1, col, col + cells);
         if let Some(last) = &mut self.cluster {
             last.at = Some((row, col, new, under));
         }
@@ -1311,7 +1227,6 @@ impl Term {
             std::mem::swap(&mut self.screen.grid, &mut self.other);
             // (A character still being joined is of the screen it was printed on.)
             self.cluster = None;
-            std::mem::swap(&mut self.screen.pictures, &mut self.other_pictures);
             self.screen.alt = alt;
         }
         if alt && clear {
@@ -1321,7 +1236,6 @@ impl Term {
 
     fn fill(&mut self, cell: Cell) {
         self.screen.grid.iter_mut().for_each(|row| row.fill(cell));
-        self.uncover(0..usize::MAX, 0, usize::MAX);
     }
 
     /// Takes a new size (the nearest a terminal may have, as `new`). The main screen's
@@ -1348,29 +1262,20 @@ impl Term {
         self.mark_texts(0..usize::MAX);
         let blank = Cell::blank(Style::default());
         let last = self.going_on().and_then(|last| last.at).filter(|_| !self.screen.alt);
-        let shown = (&mut self.screen.grid, &mut self.screen.pictures);
-        let hidden = (&mut self.other, &mut self.other_pictures);
-        let ((main, main_pictures), (cut, _)) = if self.screen.alt { (hidden, shown) } else { (shown, hidden) };
+        let (shown, hidden) = (&mut self.screen.grid, &mut self.other);
+        let (main, cut) = if self.screen.alt { (hidden, shown) } else { (shown, hidden) };
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
         // stands (behind the alternate screen, the saved cursor is the one that will come back);
-        // then the saved cursor, the character printed last, and two corners of each picture (the
-        // upper one on the highest of its rows that is kept still).
+        // then the saved cursor and the character printed last.
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.saved.first().copied().unwrap_or_default()), waits(self.screen.cursor));
         let mut places = vec![if self.screen.alt { saved } else { cursor }, saved];
         places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
-        // (A picture's rows below the screen's last are counted on from the last.)
-        let low = |p: &Picture| (p.row + p.rows - 1).min(main.len().saturating_sub(1));
-        places.extend(main_pictures.iter().flat_map(|p| [(p.row, p.col, false), (low(p), p.col, false)]));
         // The rows the last resize sent to history are wrapped along: they come back if there is room.
         let lent = self.lent.take();
         let held = lent.as_ref().map_or(0, |lent| lent.rows.len());
         places.iter_mut().for_each(|place| place.0 += held);
-        // (Of a picture's rows that are off the top, the last resize's are among them.)
-        for (i, picture) in main_pictures.iter().enumerate() {
-            places.get_mut(3 + 2 * i).into_iter().for_each(|place| place.0 -= picture.off.min(held));
-        }
         let old = lent.iter().flat_map(|lent| &lent.rows).chain(main.iter());
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
@@ -1387,7 +1292,7 @@ impl Term {
         });
         // (Its rows are one line still when each has been cut.)
         let mut wrapped = reflow(old, cols, &mut places, typed.unwrap_or(0..0));
-        // (A cursor beside its line's text is kept inside the row; a picture keeps its column.)
+        // (A cursor beside its line's text is kept inside the row.)
         let place = |i: usize| places.get(i).copied().unwrap_or_default();
         let at = |i: usize| (place(i).0, if place(i).2 { place(i).1.min(cols - 1) } else { place(i).1 });
         // Blank rows below the cursor go first; a row with something on it is never dropped:
@@ -1427,24 +1332,7 @@ impl Term {
             }
             row.resize(cols, blank);
         }
-        // A picture stays with the cells it was over, if they are still one under the other and
-        // one of its rows is on the screen: the rows above the screen are off it, and those the
-        // last resize took are back with their text. Past the right edge and the last row it is
-        // only not shown.
-        let mut kept: Vec<Picture> = Vec::new();
-        for (i, picture) in main_pictures.drain(..).enumerate() {
-            let ((row, col, _), (below, under, _)) = (place(3 + 2 * i), place(4 + 2 * i));
-            let below = below + picture.row + picture.rows - 1 - low(&picture);
-            let back = picture.off.min(held);
-            let (off, gone) = (picture.off - back, up.saturating_sub(row));
-            let stacked = under == col && below == row + back + picture.rows - 1;
-            // (One that has lost rows for good has its next row on the screen's first.)
-            if stacked && below >= up && row < up + rows && (off == 0 || row <= up) {
-                let rows = below + 1 - row - gone;
-                kept.push(Picture { row: row.saturating_sub(up), col, rows, off: off + gone, ..picture });
-            }
-        }
-        (*main, *main_pictures) = (wrapped, kept);
+        *main = wrapped;
         let fit = |(row, col): (usize, usize)| (row.saturating_sub(up).min(rows - 1), col);
         let ((row, col), saved_at) = (fit(at(0)), fit(at(1)));
         let [main, _] = &mut self.saved;
@@ -1524,12 +1412,12 @@ impl Term {
                 0x07 if self.string.first() == Some(&b']') => self.end_string(Some("\x07")),
                 0x18 | 0x1a => self.end_string(None),
                 0x00..=0x1f | 0x7f => self.string_holed = true,
-                _ if self.string.len() <= PICTURE_MAX => self.string.push(byte),
+                _ if self.string.len() <= STRING_MAX => self.string.push(byte),
                 // Past its bound a string is dropped, and said so at once: it may never end.
                 // (The one byte too many is kept: the string's length says that it is dropped.)
-                _ if self.string.len() == PICTURE_MAX + 1 => {
+                _ if self.string.len() == STRING_MAX + 1 => {
                     self.string.push(byte);
-                    self.refuse("a control string over 4 MiB (a picture, a clipboard, a title) was dropped");
+                    self.refuse("a control string over 4 MiB (a clipboard, a title) was dropped");
                 }
                 _ => {}
             },
@@ -1648,8 +1536,7 @@ impl Term {
             b'=' => self.screen.app_keypad = true,
             b'>' => self.screen.app_keypad = false,
             b'c' => {
-                // A full reset. What was produced stays to be taken, and picture
-                // numbers go on, so no file's name is used twice.
+                // A full reset. What was produced stays to be taken.
                 let (told, out, title) =
                     (std::mem::take(&mut self.told), std::mem::take(&mut self.out), std::mem::take(&mut self.title));
                 *self = Term {
@@ -1657,7 +1544,6 @@ impl Term {
                     out,
                     title,
                     titles: std::mem::take(&mut self.titles),
-                    next_picture: self.next_picture,
                     tail: self.tail,
                     history_max: self.history_max,
                     version: self.version,
@@ -1685,7 +1571,7 @@ impl Term {
             }
             (b'#', b'8') => {
                 // (A screen erased whole, as by every other erase of it, then written over.)
-                _ = self.erase((0, 0), (self.screen.rows - 1, self.screen.cols));
+                self.erase((0, 0), (self.screen.rows - 1, self.screen.cols));
                 self.fill(Cell { ch: 'E', ..Cell::blank(Style::default()) });
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
                 (self.top, self.bottom, self.screen.cursor.origin) = (0, self.screen.rows - 1, false);
@@ -1699,20 +1585,13 @@ impl Term {
     fn end_string(&mut self, end: Option<&str>) {
         self.state = State::Ground;
         let string = std::mem::take(&mut self.string);
-        let Some(end) = end.filter(|_| string.len() <= PICTURE_MAX + 1) else { return };
+        let Some(end) = end.filter(|_| string.len() <= STRING_MAX + 1) else { return };
         match string.as_slice() {
             [b'P', b'$', b'q', data @ ..] if !self.string_holed => self.report_setting(data),
             [b'P', b'+', b'q', data @ ..] if !self.string_holed => self.report_caps(data),
-            [b'P', data @ ..] if Term::is_sixel(data) => self.picture(data),
             [b']', data @ ..] => self.command(&String::from_utf8_lossy(data), end),
             _ => {}
         }
-    }
-
-    /// Whether what is between a DCS and its ST is a sixel picture: numbers, `q`, printable bytes.
-    pub fn is_sixel(data: &[u8]) -> bool {
-        let numbers = data.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
-        matches!(data.get(numbers..), Some([b'q', rest @ ..]) if rest.iter().all(|b| (0x20..=0x7e).contains(b)))
     }
 
     /// Report the selector's *current* setting. DECRPSS carries one CSI body.
@@ -1913,7 +1792,7 @@ impl Term {
                 // Setting only: a program is never told what is on the clipboard.
                 Some("?") => self.refuse("a program asked to read the clipboard: that is refused"),
                 // (A string is 4 MiB at most, so what it says in base64 is under that too.)
-                what => match what.and_then(|text| base64::decode_base64(text.as_bytes(), PICTURE_MAX).ok()) {
+                what => match what.and_then(|text| base64::decode_base64(text.as_bytes(), STRING_MAX).ok()) {
                     Some(bytes) if bytes.len() <= 1 << 20 => self.out.clipboard = Some(bytes),
                     Some(_) => self.refuse("a clipboard over 1 MiB was dropped"),
                     None => self.refuse("a clipboard that was not base64 was dropped"),
@@ -1921,32 +1800,6 @@ impl Term {
             },
             _ => {}
         }
-    }
-
-    /// Places a sixel picture at the cursor and moves the cursor below it.
-    fn picture(&mut self, data: &[u8]) {
-        let (width, height, _) = sixel::size(data);
-        let cols = width.div_ceil(self.told.cell.0.max(1)).max(1);
-        let rows = height.div_ceil(self.told.cell.1.max(1)).max(1);
-        if cols > SIZE_MAX || rows > SIZE_MAX {
-            return self.refuse("a picture over 500 cells wide or high was dropped");
-        }
-        if self.screen.pictures.len() >= PICTURES_MAX {
-            self.screen.pictures.remove(0);
-            self.refuse("a screen keeps 8 pictures: the oldest was dropped for a new one");
-        }
-        let bytes = Some([b"\x1bP", data, b"\x1b\\"].concat());
-        let Cursor { row, col, .. } = self.screen.cursor;
-        // The picture scrolls with the text; of one taller than the screen the last rows stay. For one the
-        // scroll region has room for, the room is made first: scrolled there, it lies across the region's end.
-        let room = if (self.top..=self.bottom).contains(&row) && rows <= self.bottom - self.top { rows } else { 0 };
-        (0..room).for_each(|_| self.linefeed(false));
-        let row = self.screen.cursor.row.saturating_sub(room);
-        let (id, cell) = (self.next_picture, self.told.cell);
-        self.screen.pictures.push(Picture { id, row, col, cols, rows, off: 0, cell, bytes });
-        self.next_picture = self.next_picture.wrapping_add(1);
-        (room..rows).for_each(|_| self.linefeed(false));
-        self.move_to_col(0);
     }
 
     fn csi(&mut self, byte: u8) {
@@ -2016,7 +1869,7 @@ impl Term {
             (0, 0, b'd') => self.move_to(n - 1, col),
             (0, 0, b'I' | b'Z') => self.tab(n, last == b'Z'),
             (0 | b'?', 0, b'J' | b'K') => {
-                // (CSI J is the screen's rows, CSI K the cursor's: from the cursor on, up to it, or all; J to the end takes the rows below too.)
+                // (CSI J is the screen's rows, CSI K the cursor's: from the cursor on, up to it, or all.)
                 let (first, end) = if last == b'J' { (0, self.screen.rows - 1) } else { (row, row) };
                 let (first, end) = ((first, 0), (end, self.screen.cols));
                 let (from, to) = match self.arg(0, 0) {
@@ -2025,10 +1878,9 @@ impl Term {
                     2 => (first, end),
                     _ => return,
                 };
-                let below = if self.erase(from, to) == end && last == b'J' { usize::MAX } else { 0 };
-                self.uncover(self.screen.rows..below, 0, usize::MAX);
+                self.erase(from, to);
             }
-            (0, 0, b'X') => _ = self.erase((row, col), (row, col.saturating_add(n).min(self.screen.cols))),
+            (0, 0, b'X') => self.erase((row, col), (row, col.saturating_add(n).min(self.screen.cols))),
             (0, 0, b'@' | b'P') => {
                 self.shift(row, col, n, last == b'@', col);
                 self.screen.cursor.wrap = false;
@@ -2051,7 +1903,7 @@ impl Term {
                 }
                 self.interrupt();
             }
-            (0, 0, b'c') => self.respond(if self.told.sixel { "\x1b[?62;4;22c" } else { "\x1b[?62;22c" }),
+            (0, 0, b'c') => self.respond("\x1b[?62;22c"),
             (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
                 self.respond(&format!("\x1bP>|{}\x1b\\", self.told.name));
             }

@@ -1,5 +1,4 @@
-//! Properties of the layout, of the key names beside the emulator they agree with, and of what
-//! the viewer draws of a picture.
+//! Properties of the layout and of the key names beside the emulator they agree with.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -21,7 +20,7 @@ fn term(cols: usize, rows: usize, bytes: &str) -> Term {
 fn a_question_about_a_colour_is_answered_from_what_was_told_and_never_made_up() {
     // Told nothing, the terminal says nothing: the answer to the next question comes alone.
     let asks = "\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;1;?;7;?;300;?\x1b\\\x1b[c";
-    let da = "\x1b[?62;4;22c".to_string();
+    let da = "\x1b[?62;22c".to_string();
     assert_eq!(String::from_utf8(term(20, 2, asks).take(0).reply).unwrap(), da);
     // Told, it answers in the order asked, each answer ended as its question was, and is silent
     // about what it was not told (a palette entry, a number that is no entry).
@@ -170,63 +169,6 @@ fn a_program_says_how_it_wants_keys_told_and_is_answered_no_more_than_the_termin
         assert_eq!(name(bytes), Some((true, key.to_string())), "{bytes:?}");
     }
 }
-
-#[test]
-fn a_picture_is_passed_on_unread_only_if_its_own_pixels_are_square_and_all_in_its_tile() {
-    // A picture's file, and what is drawn of it where its tile has so many pixels for it (rows
-    // of its pixels above the tile, then the tile's width and height from its corner on).
-    let file = std::env::temp_dir().join(format!("fux-part-{}.sixel", std::process::id()));
-    let part = |picture: &str, room: [usize; 3]| {
-        std::fs::write(&file, format!("\x1bP{picture}\x1b\\")).unwrap();
-        crate::view::part(&(file.clone(), None, room))
-    };
-    // 80 pixels wide: its own bytes where the tile has 80 pixels, whatever cells a pane counted
-    // it in; 64 of them, written anew, where the tile has 64. And so with its height.
-    let red = "0;1q\"1;1;80;1#0;2;100;0;0!80@";
-    assert_eq!(part(red, [0, 80, 20]), Ok(Some((red.to_string(), 80, 1))));
-    let cut = part(red, [0, 64, 20]).unwrap().unwrap();
-    assert!(cut.0.starts_with("0;1q\"1;1;64;1#") && (cut.1, cut.2) == (64, 1), "{cut:?}");
-    let high = part("0;1q\"1;1;1;20~-~-~-A", [0, 80, 12]).unwrap().unwrap();
-    assert!(high.0.starts_with("0;1q\"1;1;1;12#") && (high.1, high.2) == (1, 12), "{high:?}");
-    // One that asks for pixels twice as high as wide is written anew with square ones.
-    let tall = part("0;1q\"2;1;10;12!10~-!10~", [0, 80, 20]).unwrap().unwrap();
-    assert!(tall.0.starts_with("0;1q\"1;1;10;12#"), "{tall:?}");
-    // Nothing of it in the tile, or not one whole picture: nothing is drawn, and nothing said.
-    assert_eq!(part(red, [20, 80, 20]), Ok(None));
-    assert_eq!(part("0;1q~\x1b\\\x1bPq~", [0, 80, 20]), Ok(None));
-    // No pixels to count in, or a file over a picture's bound: not drawn, and why is said.
-    assert!(part(red, [0, 0, 0]).is_err_and(|why| why.contains("pixels a cell has")));
-    let long = format!("q~{}", "$".repeat(crate::term::PICTURE_MAX + 5));
-    assert!(part(&long, [0, 80, 20]).is_err_and(|why| why.contains("4 MiB")));
-    std::fs::remove_file(&file).unwrap();
-}
-
-#[test]
-fn a_picture_is_read_only_if_its_name_is_a_file_and_no_link_to_one() {
-    // A pane's folder may be written by another than its holder, so a picture's name is no proof
-    // of the file. A link under it (to a picture or to anything else), a FIFO and a folder are no
-    // picture: none is read, none is waited at, and none is asked when it was written.
-    let dir = std::env::temp_dir().join(format!("fux-named-{}", std::process::id()));
-    // (What a run that failed left under that name, of a process of this number, goes first.)
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let red = "0;1q\"1;1;80;1#0;2;100;0;0!80@";
-    std::fs::write(dir.join("real.sixel"), format!("\x1bP{red}\x1b\\")).unwrap();
-    std::os::unix::fs::symlink(dir.join("real.sixel"), dir.join("link.sixel")).unwrap();
-    std::fs::create_dir(dir.join("folder.sixel")).unwrap();
-    drop(crate::sys::fifo(dir.join("fifo.sixel")).unwrap());
-    let part = |name: &str| crate::view::part(&(dir.join(name), None, [0, 80, 20]));
-    assert_eq!(part("real.sixel"), Ok(Some((red.to_string(), 80, 1))));
-    assert!(crate::view::written(&dir.join("real.sixel")).is_some());
-    for name in ["link.sixel", "folder.sixel", "fifo.sixel", "none.sixel"] {
-        assert_eq!(part(name), Ok(None), "{name}");
-        assert_eq!(crate::view::written(&dir.join(name)), None, "{name}");
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// A sixel picture written from a rule (the colour of each pixel, or none), plainly: for each
-/// band each colour's row, every run with its count. And its pixels, as the rule gives them.
 
 #[test]
 fn a_layout_reads_back_as_written_and_its_tiles_fill_the_area_without_overlap() {

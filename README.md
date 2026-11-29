@@ -114,7 +114,7 @@ name as an empty pane for one frame.
 |---|---|
 | `in` | FIFO. Bytes written here are typed to the program |
 | `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`): `kill` (hang up the program), `resize COLS ROWS [CELL-WIDTH CELL-HEIGHT]`, `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`) |
-| `main/`, `alt/` | a folder for each of the terminal's two screens, the same five names in each: `screen`, `screen.styled`, `lines`, `links`, `pictures` (below). `main/` is there always in a pane with a terminal: the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
+| `main/`, `alt/` | a folder for each of the terminal's two screens, the same four names in each: `screen`, `screen.styled`, `lines`, `links` (below). `main/` is there always in a pane with a terminal: the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
 | `shown` | a link to `main` or to `alt` (relative, so it holds in a copy of the folder): the screen that is drawn. `cat shown/screen` is what the pane shows, `readlink shown` says which screen that is. Replaced in one step, as a file is: when a program takes the alternate screen, `alt/` is filled first and `shown` turned to it after; when it leaves, `shown` is turned back first and `alt/` removed after, with all that is in it (a reader standing in `alt/` then is told: "No such file or directory") |
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
 | `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
@@ -130,28 +130,26 @@ name as an empty pane for one frame.
 | `marks` | where a shell that marks its prompts (OSC 133) put its marks, a line each: `LINE AT KIND`, KIND being `prompt`, `command` (where what is typed begins), `output` or `end` (with the command's exit code after it, if the shell gave one from 0 to 255). LINE is counted from the pane's first line, as the first line of `main/lines` is, a line being what was printed up to its line break however many rows it takes: the line of that number is the screen's first, a smaller number is in `history`, in `history.1` or older than both. AT is how many bytes of the line's text are before the mark, as `history` and `main/screen` (its rows joined as `main/lines` says) have that text (and the blanks `screen` cuts from a row's end, for a mark that stands past them): `cut -b` and `LC_ALL=C awk` cut there, and never inside a character. In a file made of `history.1`, `history` and the main screen, one after the other (rows that go on joined), the line LINE is line LINE + 1 + N - T, sed's count: N the line ends `history.1` and `history` have, T the first line of `main/lines` (`keys/.text` makes that file and prints 1 + N - T); below 1, it is older than the files. A mark stays on its text: when lines are scrolled, inserted, deleted or wrapped anew its numbers follow. What is erased takes its marks to where the erased part begins, in their order (so does a prompt drawn again higher up, for the marks after it): an output that was cleared away is a pair of marks at one place, and nothing. The marks are in the pane's text, so they are at the pane's root and not in a screen's folder: the alternate screen has none, and `marks` are the shell's while it is shown. Where a line that never ends was ended in `history` (below), the marks after that count from there, in the next line. The last thousand (`marks.dropped` says how many were before them); empty when the shell marks nothing |
 | `marks.dropped` | one number: how many marks were dropped from the front of `marks`, which keeps the last thousand (`0` until a pane has had more, and in one whose shell marks nothing). So the mark in line n of `marks`, counted from 1 (awk's `NR`), is the pane's mark number N + n, and that is its number for as long as it is listed: nothing that moves a mark gives it another (a scroll, a line inserted or deleted, a clear, a reset, a resize, its line older than the files). N never goes back while the pane lives. It is written in the round `marks` is: read the two as files that agree (below), and two such readings say exactly what was marked between them, which neither the file's count (a thousand, once it is full) nor the marks' places (they move, and after a clear many are at one place) can. With E the number of the last `end` read before (N of then, if none was listed): the `end`s now numbered above E are the commands that ended since, each once and in their order; and when N is by now above the number of the last mark read before (N of then and its lines), over a thousand marks were made between the two readings and that many came and went unread: the reader knows that it missed some, and how many marks. Count a kind from the last of that kind, not from the file's last mark: a prompt drawn again in its place is one prompt, so a `prompt` and the `command` after it, where they end the file, are taken back, and what is marked next has their numbers (an `output` and an `end` are never taken back, nor any mark before one). A pane kept by a fux from before there was this file has none, and its marks cannot be numbered |
 | `links` (in a screen's folder) | the links on that screen (a program makes one with OSC 8, as `ls --hyperlink` does), a line each: `LINE COL LEN ADDRESS`. LINE is the line's number as that folder's `lines` counts (in `main/links`, as in `marks`; in `alt/links`, from 0 at the alternate screen's first row), COL how many cells from the start of the line's first row on the screen the link begins (a whole row for each row the line has above it there), LEN how many cells it has, in reading order (a row counts as many cells as `size` says, also where a wide character that did not fit left its last cell empty, which `screen` does not show; a wide character is two cells); a link that goes over a line break is a line for each line. ADDRESS is printable ASCII without blanks, 2,048 bytes at most: anything else is no link, an address with a control byte in it among them. A cell keeps its link when it scrolls on the screen and when the text is wrapped anew, and loses it when it is erased or written over; text in `history` has none. The main screen's links stay listed in `main/links` while a program covers it. At most a thousand different addresses at a time (one more is no link, with a line in `log`), and a list of 256 KiB at most (the runs past that are left out); empty when there are none |
-| `pictures` (in a screen's folder) | a line `pic-N.sixel ROW COL COLS ROWS CELL-WIDTH CELL-HEIGHT` for each picture that has a row on that screen: the file (in the pane's folder: a picture's bytes are the pane's, where it is placed is a screen's), where its first row and column are on the screen, its size in cells, and the size in pixels of the cells it was laid out in (what the program's terminal was told then: 10 by 20 until a `resize` says otherwise). COLS and ROWS are the whole picture's, also where it goes past the screen's right edge or its last row; ROW is below 0 when rows of it have scrolled off the top (`-2`: its third row is on the screen's first), and those rows are CELL-HEIGHT pixels each, whatever a reader's own cells are: the viewer cuts by that number, so one picture is cut the same in every terminal. The holder writes all seven; the viewer reads the first three and, of a picture with rows above the screen, the last, and measures the picture itself, so it draws a line of a `pictures` you wrote that has only the first three and a ROW of 0 or more. A line that names anything but a `.sixel` file is passed over. The main screen's pictures stay listed in `main/pictures` while a program covers it |
 | `history` | plain text of the lines that scrolled off the top: whole lines, however the screen had wrapped them (the last may be unfinished: its rest is on the screen still). Past 4 MiB it becomes `history.1` and a new one starts, where a line ends. A line that never ends is ended when a file is past 8 MiB: the text gets a line's end there that the program did not print (in both files, with a line in `log`), what follows is the next line, and `main/lines` and `marks` count so: the files hold whole lines whatever a program prints, and a mark points at text that is there. That is looked at when lines are written, so a file gets longer than that (Bounds says by how much), and not while its last rows are those a resize sent there and may take back. When what the last line went on in is erased from the screen, the line is ended in `history` too |
 | `history.styled` | the same lines in the same order with their colours: text and SGR codes only, as `screen.styled` is beside `screen` (each row a line was wrapped in starts and ends in the default style; a blank that has a colour is kept at a line's end; U+200B where two characters that were two cells would read as one, as in `screen.styled`, also where two rows are joined; no links). Without the codes, those U+200B and the blanks at line ends it is `history`: `marks` count bytes in `history`, not in this one. It becomes `history.styled.1` when `history` becomes `history.1`, at the same line, which is when either file is past 4 MiB: lines full of colour codes are put aside sooner. A colour the program set is the pane's here too: a row is told as `screen.styled` had it when it left the screen (with a background of the program's own it is as wide as the pane was), and it is a record, not told again when a colour is set or given back later; only what a resize takes back is told anew, in the colours of then. What a resize takes back from `history` is taken back from it too. What cannot be written to one of the two files is lost to that file and `log` says so: the other has those lines all the same, and what a resize sent to history just before is then not taken back from it. A file that cannot be put aside (its `.1` cannot be replaced) begins anew: its lines up to there are lost, `log` says so, and the other is put aside as always. A line without colours is its text a second time (`seq 1 2000000` writes 14 MiB to each file) |
-| `pic-N.sixel` | a picture the program drew, whole, for as long as a screen places it: `cat` it in a sixel terminal |
 | `title` | the window title the program set (OSC 0 or 2), one line, at most 256 characters, control characters taken out; rewritten only when it changes, and not there while the program has set none, or an empty one |
 | `clipboard` | the bytes the program last put on the clipboard (OSC 52), at most 1 MiB, replaced in one step: `cat clipboard \| wl-copy`. A program that asks to read the clipboard is refused, with a line in `log` |
 | `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`keys/.here` says which that is): `pwd > "$P/cwd"` |
 | `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
 | `out` | in a pane started with `--out`, and only there (it is made before `run`): what the program wrote to its standard output and error, one file opened once to append, so both in the order written, byte for byte and without bound; the holder never reads it. There `ctl` takes one command, `kill [SIGNAL]`: the holder, the program's parent, sends the signal (1, a hangup, if none is named) to the program's process group, and removing the folder is that hangup too, and so is the program's end (what should outlive it is started with `nohup` or `setsid`, as under a terminal; what such a survivor writes still lands in `out` after `fux wait`). Killed outright, the holder leaves the program running: no terminal hangs it up. `generation` does not speak for `out`. A pane with a terminal has `main/`, and stays one with an `out` file beside it: the viewer and `.restore` take only a pane with `out` and no `main/` for one without |
-| `log` | what this holder refused or lost and why (a command it does not know, a picture that is too large, history it could not write); stops at 64 KiB |
+| `log` | what this holder refused or lost and why (a command it does not know, history it could not write); stops at 64 KiB |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
 else about a pane is a small file of its own. The files are flat, but for a
 folder for each screen: the one thing a pane has two of that has several
 files. A dot and a word after a name say only how a file is told or how old
-it is (`.styled`, `.1`, a picture's format), never which thing it is
+it is (`.styled`, `.1`), never which thing it is
 of. Each file is written when it changes and
 not otherwise (`clipboard`, `cwd` and `notice`: each round in which the program said one, the last it said in it), replaced in one step (written as `.NAME.new` beside it, then renamed: a name with a dot first is no fact's, and `ls` passes it over),
 so a reader sees a whole old one or a whole new one (`history` and `history.styled` are added to
-in place; a picture's file is replaced as any other, before `pictures` names it). The file put together under `.NAME.new` is made anew each time: whatever had that name goes unless it is a folder, and a link under it or under the file's own name is not written through. (A folder of that name does not go: the file cannot be replaced until it does, and `log` says so.) A file that could not be written is written in the next round, which the
-program's next output, a command on `ctl`, the program's end or (while `generation` is odd) the holder's look every two seconds brings; a clipboard, a directory, a
-notice or a picture that a failed round did not write is lost, as history is; `log`
+in place). The file put together under `.NAME.new` is made anew each time: whatever had that name goes unless it is a folder, and a link under it or under the file's own name is not written through. (A folder of that name does not go: the file cannot be replaced until it does, and `log` says so.) A file that could not be written is written in the next round, which the
+program's next output, a command on `ctl`, the program's end or (while `generation` is odd) the holder's look every two seconds brings; a clipboard, a directory or a
+notice that a failed round did not write is lost, as history is; `log`
 says so for each round that failed.
 
 **The format's number** is 1 (`fux::FORMAT`, for a program that carries a pane's folder elsewhere and compares the fux at each end): it is raised when a reader of a folder written by the fux before would misread one written by this one (a file's meaning or shape changed, a file a reader needs is gone), and not when a file is added. No file in a pane says it: a pane kept by a holder of an older build has that build's files.
@@ -205,8 +203,8 @@ any 25 ms), and past that the program waits, as on any slow terminal. The holder
 reading; past that it stops reading `in`, and once the FIFO's own buffer
 (the kernel's) is full, writers to `in` wait. A screen is at most 500 by 500
 cells. A program that says it is in the middle of drawing (mode 2026) is not
-written out until it says it is done, or what is not yet written (output, or a line on `ctl`) has waited half a second (history may be added to meanwhile): so one that draws frame after frame without a pause is shown about twice a second, in the middle of a frame if that is where the half second ends. A screen keeps at most 8 pictures of at most 4 MiB of data and 500 cells each way; a ninth drops the
-oldest, with a line in `log`. At most 4 MiB of history and one row wait to be written,
+written out until it says it is done, or what is not yet written (output, or a line on `ctl`) has waited half a second (history may be added to meanwhile): so one that draws frame after frame without a pause is shown about twice a second, in the middle of a frame if that is where the half second ends.
+At most 4 MiB of history and one row wait to be written,
 counted on the longer of `history` and `history.styled`: rows past that (one
 write of the program or one resize that makes more, with what still waits from before; rows a resize takes back and gives again are counted once) are not kept, in either
 file, with a line in `log`, and the line they were part of ends there in
@@ -267,7 +265,7 @@ itself and for itself, with nobody watching:
 | Asked | Answered |
 |---|---|
 | `CSI > q` (XTVERSION) | `fux VERSION` |
-| `CSI c`, `CSI > c` (device attributes) | `CSI ? 62;4;22 c` (a VT220 with sixel and colour) and `CSI > 70;0;0 c`: a kind of terminal no other gives (xterm is 41, tmux 84, Ghostty 1 with version 10), so nothing a program knows of another terminal's versions is turned on |
+| `CSI c`, `CSI > c` (device attributes) | `CSI ? 62;22 c` (a VT220 with colour) and `CSI > 70;0;0 c`: a kind of terminal no other gives (xterm is 41, tmux 84, Ghostty 1 with version 10), so nothing a program knows of another terminal's versions is turned on |
 | `DCS $ q … ST` (DECRQSS) | what the emulator keeps: `m` (the colours and looks in force, in the form with colons), `r` (the scroll region), `SP q` (the cursor's shape); "not valid" for anything else |
 | `DCS + q NAMES ST` (XTGETTCAP) | each name by itself, from the table below; "not valid" for every other name, so a name fux does not know never hides one it does (answers past the 16 KiB of them the emulator lets wait at once are dropped, with a line in `log`; what waits for the program, typed bytes and answers together, is 64 KiB at most) |
 
@@ -522,7 +520,7 @@ link) has a viewer for that, `fux::view_pane(pane, keyboard)`: of one pane by it
 terminal, with no `layout` read or written. It is not `fux view` with fewer panes:
 
 - **It asks the terminal nothing**, so that no answer comes late (to the next viewer, or as typed text):
-  pictures are drawn as on a terminal that draws sixel, `keyboard` is the flags the terminal takes (0 if it
+  `keyboard` is the flags the terminal takes (0 if it
   does not know the protocol), and `colours` and `keyboard` in the session are for whoever knows them to
   write. What a terminal sends that looks like an answer was typed there, as on any terminal: it goes to the
   pane as it came, and the viewer believes none of it.
@@ -767,42 +765,6 @@ reported at its edge until a button is let go (with two held, the first to be le
 gives that tile the keys and is not passed on. The viewer uses the mouse for nothing else, and when the
 focused program does not ask, your terminal's own selection works as ever.
 
-Pictures: when the terminal says it draws sixel, a pane's picture is drawn in
-its tile; in a terminal that does not say so, none is. A picture is a file in
-the pane's folder, `pic-N.sixel`. The viewer reads the file that has that name and nothing a link of that name leads to: a link there (or a FIFO, or a folder) is no picture, and none is drawn. The viewer measures every picture itself, in pixels: the picture's
-own size (the larger of what it says and what it paints) against the pixels
-its tile has for it, counted in your terminal's cells (the cells a pane
-counted it in say where it starts and, of one with rows above the pane's top, how many of its pixels those rows are). One whose pixels are square and
-all in the tile is passed on as the program wrote it. Of any other (wider or
-taller than the tile, with rows scrolled off the pane's top, or asking in its raster attributes for
-pixels that are not square) the part inside the tile is drawn, at its place
-and never over the line between tiles or a neighbour: the viewer reads the
-picture (`fux-vt/src/sixel.rs`: raster attributes, colours in RGB and HLS,
-repeats), takes the pixels the tile has for it and writes those as a sixel
-picture of its own. The file stays whole, so the picture is whole again in a
-wider tile; a file written anew under its name is drawn anew. What is drawn
-of a picture is made once and kept for as long as it is drawn. A part has
-square pixels, and a pixel the program never painted stays unpainted in it
-(the part says that such pixels keep what is under them, whatever the
-picture said: which colour a terminal fills them with is its own).
-No picture is drawn on your terminal's last row: a terminal
-may put the cursor under a picture and scroll everything to do so. While a
-menu is open, a picture it covers a cell of is not drawn. A cell counts as
-100 pixels wide and high at most, in a pane and in the viewer alike.
-
-A picture is cut within bounds, and the bounds are on the part in the tile:
-what a picture paints outside it is read (the 4 MiB a picture's file may
-have, a step for each byte) and counts for nothing else. The part is at most
-8,388,608 pixels (a screen of 3840 by 2160 has fewer); what is painted in it
-may name colour registers 0 to 255 and 256 different colours, and may paint
-each of its pixels 16 times over on average; 4 MiB of sixel are written for
-it. All the pictures on the terminal are 16 MiB together at most (counted as the panes are drawn, under a menu too; one left out for this stays out when others go, until its file or its tile changes or its tab is shown anew). A picture
-past one of these is not drawn (no stand-in is), and the viewer's corner
-says which, until the next key: once for each part, and every one of a
-frame. So is every picture in a terminal that does not say how many pixels a
-cell has: nothing then tells whether one stays in its tile. One that was
-refused is looked at again when its file or its tile changes, or it was not shown for a frame.
-
 ## Search every pane, and after a reboot
 
 Both are scripts over the files, and yours to change.
@@ -987,7 +949,7 @@ does something else is a row below with a case that shows it.
 | What a control sequence does | xterm. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), OSC 7, 8, 9, 777, 99 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's and the cursor's, OSC 4, 12, 104 and 112) |
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
-| A newer protocol (sixel, OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
+| A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
 | What a colour is (OSC 10, 11, 12, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11, 12 with a value, until 104, 110 to 112 or a full reset gives it back); else the session's `colours` file: what the terminal you look at said, or what you wrote. No file or no line, no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
@@ -1115,29 +1077,10 @@ would be a script); a copy mode (`C-b c` is the
 editor on the pane's text, `C-b M-c` is `less` on it in colour); Windows. `clear` clears the screen, not the
 `history` file (`CSI 3 J` is ignored).
 
-Pictures: sixel is the one picture format, in a pane and in the viewer. A
-command of the Kitty graphics protocol (`ESC _ G … ESC \`) is read to its end
-and ignored, with no answer, so a program that asks whether such pictures are
-drawn (`a=q`, then `CSI c`) is told only what the terminal is and falls back at
-once: taking that protocol needs a reader of its commands, an inflate and a PNG
-decoder, some 2,300 lines that read bytes a program chooses, beside an emulator
-of 3,100. (A program that draws with Kitty graphics
-alone, as `kitten icat` does, shows nothing in a pane; a terminal that draws no
-sixel, as kitty and Ghostty, shows no picture of a pane's.)
-A pixel shape other than square (sixel can ask for pixels twice
-as high as wide) is not kept: cells are counted as if pixels were square. Text
-written over any cell of a picture takes the whole picture away, in the pane
-and in the viewer (a sixel terminal keeps the pixels the text did not
-cover): a pane's picture is one rectangle of cells, not pixels. A picture
-keeps its place through a resize where the text beside it does: one on rows
-that wrap anew at the new width goes; one past the right edge or the last
-row of a smaller screen is kept, and shown again on a larger one (unless what is erased meanwhile reaches that edge: an erase to a row's end takes the pictures past it, one to the screen's end those below it); a resize
-that tells of cells of another size in pixels takes every picture away.
-After a picture
-the cursor goes to the start of the line below it (a VT340 and xterm leave it on the
-picture's last row), so that a prompt does not write over it; a picture
-therefore needs a free row under it, and one as tall as the pane loses its
-first rows off the top (it is drawn without them).
+Pictures: neither sixel nor the Kitty graphics protocol. A sixel picture (`DCS … q … ST`) and a
+command of Kitty graphics (`ESC _ G … ESC \`) are read to their end and ignored, with no answer, so
+a program that asks whether pictures are drawn (`a=q`, or the 4 in `CSI c`) is told only what the
+terminal is and falls back at once.
 
 `TERM=xterm-256color` is the nearest honest name: the keys that are not the viewer's
 reach the program as your terminal sends them, and what that terminal description
