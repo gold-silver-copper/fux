@@ -252,8 +252,14 @@ impl Holder {
                 (self.pty.as_ref().map(|(master, _)| master.as_fd()), read | write),
                 (Some(input.as_fd()), if waiting < INPUT_MAX { sys::POLLIN } else { 0 }),
             ];
-            let [ended_now, commanded, program, typed] =
-                sys::wait(wanted, wait).map_err(|e| format!("cannot wait: {e}"))?;
+            // (What fails here is said in the log, while `generation` is odd, and nowhere else.)
+            let [ended_now, commanded, program, typed] = match sys::wait(wanted, wait) {
+                Ok(ready) => ready,
+                Err(e) => {
+                    self.log(&format!("cannot wait: {e}"));
+                    return Err(String::new());
+                }
+            };
             // The program's end comes before what `ctl` says in the same wake: no signal is sent after it.
             // The last round writes `state` and removes the FIFOs.
             if ended_now != 0 {

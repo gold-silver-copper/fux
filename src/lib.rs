@@ -397,9 +397,11 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failed(code, why)) => {
             // What is quoted may be anything: no control codes, and not without end.
-            // (Line by line: the usage is several.)
+            // (Line by line: the usage is several. No words: they were said already, in a holder's log.)
             let why: String = why.lines().map(plain).collect::<Vec<_>>().join("\n").chars().take(1000).collect();
-            let _ = writeln!(std::io::stderr(), "fux: {why}");
+            if !why.is_empty() {
+                let _ = writeln!(std::io::stderr(), "fux: {why}");
+            }
             ExitCode::from(code)
         }
     }
