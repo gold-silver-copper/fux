@@ -2,8 +2,7 @@
 
 Written 2026-11-21, at `fux` 0.40.0 / `fux-vt` 0.18.0 / `fuxix` 0.11.0 (tag `v0.40.0`, all three on
 crates.io). Read this first, then `README.md` (the contract: commands, the pane folder's files, keys,
-bounds), `DESIGN.md` (one page: the model and the parts) and `DECISIONS.md` (D1 to D133, append-only:
-a historical log, in which a later entry says so when it replaces an earlier one).
+bounds), `DESIGN.md` (one page: the model and the parts). The old design log, `DECISIONS.md`, is in git history.
 
 ## What fux is
 
@@ -162,7 +161,7 @@ about two minutes.
   `spawn`, `output` or `fs::write` to a FIFO waits by itself): look for it in review. Run them all
   under `timeout` as well.
 - Design questions that have several defensible answers go to a panel of independent reviewers
-  who vote on a fixed ballot; the result and the strongest dissent go into `DECISIONS.md`.
+  who vote on a fixed ballot; the result and the strongest dissent go into the commit message.
 - Before review, blind testers use the built binary with only the README and `fux help agents`;
   their scripts are rerun on the final head.
 - Review is capped at two rounds; round two checks only round one's must-fixes and what their fixes

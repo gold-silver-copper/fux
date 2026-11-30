@@ -106,5 +106,4 @@ the viewer to `show` it: the viewer knows no chords and draws no menus.
 No guard against `mv`, `rm` or `kill -9`; no markers or sweeps (a dot-named folder a killed
 script or install leaves stays);
 no pane ids; no recipes or restart; no kill of process trees; no embedded
-language; no socket. See `DECISIONS.md` for why, and for which of the old
-fux's bugs this removes.
+language; no socket. Git history keeps the old design log of why.
