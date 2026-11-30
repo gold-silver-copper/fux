@@ -1306,6 +1306,17 @@ fn a_wrap_that_waits_on_the_alternate_screen_is_forgotten_when_its_row_is_cut() 
 }
 
 #[test]
+fn the_keypad_mode_is_decnkm_whichever_way_it_is_set() {
+    // `ESC =` and `CSI ? 66 h` set one mode, DECNKM (DEC STD 070 5-191); `ESC >` and `CSI ? 66 l` reset it.
+    let mut term = term(8, 1, "\x1b=\x1b[?66$p\x1b[?66l\x1b[?66$p");
+    assert_eq!(term.take(0).reply, b"\x1b[?66;1$y\x1b[?66;2$y");
+    term.feed(b"\x1b[?66h");
+    assert_eq!(term.words(), "keypad");
+    term.feed(b"\x1b>\x1b[?66$p\x1b=\x1b[?66$p");
+    assert_eq!(term.take(0).reply, b"\x1b[?66;2$y\x1b[?66;1$y");
+}
+
+#[test]
 fn a_program_that_asks_about_a_mode_that_is_not_private_is_answered() {
     // Insert mode (4) has a state, 2 for reset and 1 for set; the other modes ECMA-48 defines have
     // one state for good (4 reset, 3 set: KAM 2, SRM 12); no other is known (0), and each is

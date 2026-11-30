@@ -528,12 +528,12 @@ impl Screen {
         self.grid.get(row)?.get(col)
     }
 
-    /// The modes that are one switch: the DEC mode that sets it and answers for it (the keypad has
-    /// none: `ESC =` and `ESC >` set it), its word in the `modes` file ("": none), where it is kept.
+    /// The modes that are one switch: the DEC mode that sets it and answers for it (the keypad's,
+    /// DECNKM, is set by `ESC =` and `ESC >` too), its word in the `modes` file ("": none), where it is kept.
     fn switches(&mut self) -> [(usize, &'static str, &mut bool); 9] {
         [
             (1, "appcursor", &mut self.app_cursor),
-            (usize::MAX, "keypad", &mut self.app_keypad),
+            (66, "keypad", &mut self.app_keypad),
             (2004, "paste", &mut self.paste),
             (1004, "focus", &mut self.focus),
             // (Which reports, `mouse1002`, and in what form are two things a program sets apart.)
