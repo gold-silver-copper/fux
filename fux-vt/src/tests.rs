@@ -1190,7 +1190,9 @@ fn a_mark_joins_its_letter_when_a_scroll_above_parts_its_row() {
     // (Asked for again, the alternate screen is cleared where the cursor stays.)
     assert_eq!(term(4, 1, "\x1b[?1049h \x1b[?1049h\u{301}").plain(), "\n");
     // An emoji that U+FE0F widens at the row's end scrolls up with its own wrap: it is still the letter.
-    assert_eq!(term(4, 1, "abc\u{2764}\u{fe0f}\u{301}").plain(), "\u{2764}\u{fe0f}\u{301}\n");
+    for insert in ["", "\x1b[4h"] {
+        assert_eq!(term(4, 1, &format!("{insert}abc\u{2764}\u{fe0f}\u{301}")).plain(), "\u{2764}\u{fe0f}\u{301}\n");
+    }
 }
 
 #[test]
