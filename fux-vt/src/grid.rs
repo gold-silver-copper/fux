@@ -404,6 +404,20 @@ impl Grid {
         self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, style))
     }
 
+    /// Writes the printable ASCII `bytes` in `style` from `col` of row `row` on, one character a
+    /// cell (`Row::put` of each), if they fit there.
+    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], style: Style) {
+        let cols = col..col + bytes.len();
+        if let Some(row) = self.rows.get_mut(row)
+            && let Some(cells) = row.cells.get_mut(cols.clone())
+        {
+            for (cell, byte) in cells.iter_mut().zip(bytes) {
+                *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style };
+            }
+            row.gaps.retain(|gap| !cols.contains(gap));
+        }
+    }
+
     pub fn set_continues(&mut self, row: usize, continues: bool) {
         if let Some(row) = self.rows.get_mut(row) {
             row.continues = continues;

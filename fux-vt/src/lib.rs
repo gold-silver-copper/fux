@@ -560,6 +560,9 @@ pub struct Term {
     title: String,
     titles: Vec<String>,
     palette: Palette,
+    /// (Tests: every byte is printed alone, as runs of ASCII are to come out.)
+    #[cfg(test)]
+    pub(crate) bytewise: bool,
 }
 
 impl Screen {
@@ -682,6 +685,8 @@ impl Term {
             title: String::new(),
             titles: Vec::new(),
             palette: Palette::default(),
+            #[cfg(test)]
+            bytewise: false,
         }
     }
 
@@ -1402,10 +1407,63 @@ impl Term {
     // ---- the parser ------------------------------------------------------
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
+        let mut rest = bytes;
+        while let Some((&byte, tail)) = rest.split_first() {
+            let printed = self.state == State::Ground && matches!(byte, b' '..=b'~');
+            #[cfg(test)]
+            let printed = printed && !self.bytewise;
             self.byte(byte);
+            rest = tail;
+            // The printable ASCII after a character printed so goes on from that one, and joins
+            // nothing: it is written as a run.
+            if printed {
+                let run = rest.iter().position(|byte| !matches!(byte, b' '..=b'~')).unwrap_or(rest.len());
+                let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
+                self.print_run(run);
+                rest = tail;
+            }
         }
         self.settle();
+    }
+
+    /// Prints `run`, printable ASCII after a character printed, as `print` of each byte would:
+    /// what goes on the cursor's row is written at once.
+    fn print_run(&mut self, mut run: &[u8]) {
+        while !run.is_empty() {
+            let (cursor, cols) = (self.screen.cursor, self.screen.cols());
+            if cursor.wrap && !self.screen.autowrap && !self.insert {
+                // Each but the last two would be written over in the row's last cell.
+                run = run.get(run.len().saturating_sub(2)..).unwrap_or(run);
+            }
+            if cursor.wrap || self.insert || cursor.graphics.get(usize::from(cursor.shift)) == Some(&true) {
+                let Some((&first, rest)) = run.split_first() else { return };
+                self.print(char::from(first));
+                run = rest;
+                continue;
+            }
+            let (row, col) = (cursor.row, cursor.col);
+            let (now, later) = run.split_at_checked(cols.saturating_sub(col).min(run.len())).unwrap_or_default();
+            let Some(&last) = now.last() else { return };
+            let (end, blank) = (col + now.len(), self.blank());
+            // As `place` leaves the cells around them and the last character's.
+            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
+            if col > 0 && half(&self.screen, col) {
+                self.grid().fill(row, col - 1..col, blank);
+            }
+            let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
+            let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
+            if half(&self.screen, end) {
+                self.grid().fill(row, end..end + 1, blank);
+            }
+            self.grid().put_ascii(row, col, now, cursor.style);
+            let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
+            joiner.joins(char::from(last));
+            (self.screen.cursor.col, self.screen.cursor.wrap) = (end.min(cols - 1), end >= cols);
+            let here = (row, self.screen.cursor.col, self.screen.cursor.wrap);
+            (self.last, self.cluster) =
+                (char::from(last), Some(Last { at: Some((row, end - 1, under)), cursor: here, joiner }));
+            run = later;
+        }
     }
 
     fn byte(&mut self, byte: u8) {
@@ -1552,6 +1610,8 @@ impl Term {
                     history_max: self.history_max,
                     marks: std::mem::take(&mut self.marks),
                     dropped: self.dropped,
+                    #[cfg(test)]
+                    bytewise: self.bytewise,
                     ..Term::new(self.screen.cols(), self.screen.rows())
                 };
                 self.move_marks(|_, _| (0, 0));

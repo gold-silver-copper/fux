@@ -1823,3 +1823,63 @@ fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
     let style = term(4, 1, "\x1b[21;5;4:0;25m").screen.cursor.style;
     assert_eq!((style.underline, style.blink), (None, None));
 }
+
+#[test]
+fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
+    let bits = [
+        "a",
+        "hello, world",
+        "0123456789abcdefghijklmnopq",
+        "x y 7",
+        "\x1b[99G\x08\x08ab7",
+        "\x1b[99G\x08\x1b[1m日\x1b[m\x1b[99G\x08\x08ab7",
+        "~",
+        "\r\n",
+        "\x08",
+        "\t",
+        "\x1b[3b",
+    ];
+    let more = ["日", "e\u{301}", "\u{301}", "\u{fe0f}", "\u{200d}", "\u{2764}", "\u{1f1e6}", "\u{600}", "\u{1100}"];
+    let more =
+        more.into_iter().chain(["\u{1161}", "\u{915}\u{94d}", "\u{e6}", "\u{1f468}\u{200d}", "\x1b[4h", "\x1b[4l"]);
+    let more =
+        more.chain(["\x1b[?7l", "\x1b[?7h", "\x1b(0", "\x1b(B", "\x1b)0", "\x0e", "\x0f", "\x1b[?6h", "\x1b[?6l"]);
+    let more = more.chain(["\x1b[2;3r", "\x1b[r", "\x1b[2;5H", "\x1b[99G", "\x1b[2@", "\x1b[3P", "\x1b[2X", "\x1b[J"]);
+    let more =
+        more.chain(["\x1b]133;A\x07", "\x1b]133;B\x07", "\x1b[6n", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l"]);
+    let bits: Vec<&[u8]> =
+        bits.into_iter().chain(more).chain(["\x1b[31;1m", "\x1b[m", "\x1bc"]).map(str::as_bytes).collect();
+    let bits: Vec<&[u8]> = bits.into_iter().chain([&b"\xe6\x97"[..], b"\xff", b"\x1b[", b"\x1b]0;t"]).collect();
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let state = |term: &mut Term| {
+        let grids = [&term.screen.main.grid, &term.screen.alt.grid];
+        let rows = grids.iter().flat_map(|grid| grid.iter());
+        let rows = format!(
+            "{:?}",
+            rows.map(|row| (row.iter().collect::<Vec<_>>(), row.continues(), row.gap())).collect::<Vec<_>>()
+        );
+        let cursors = [term.screen.cursor, term.screen.main.saved, term.screen.alt.saved];
+        let cursors = cursors.map(|cursor| (cursor.row, cursor.col, cursor.wrap, cursor.style));
+        let out = term.take(0);
+        format!("{rows} {cursors:?} {:?} {} {:?} {:?}", out.reply, out.history, out.refused, term.marks())
+    };
+    let (mut runs, mut bytes) = (Term::new(9, 4), Term::new(9, 4));
+    bytes.bytewise = true;
+    for step in 0..20_000 {
+        let chunk: Vec<u8> = (0..1 + next(8)).flat_map(|_| bits[next(bits.len())]).copied().collect();
+        runs.feed(&chunk);
+        bytes.feed(&chunk);
+        if next(25) == 0 {
+            let (cols, rows) = (1 + next(12), 1 + next(5));
+            runs.resize(cols, rows);
+            bytes.resize(cols, rows);
+        }
+        assert_eq!(state(&mut runs), state(&mut bytes), "step {step}: {:?}", String::from_utf8_lossy(&chunk));
+    }
+}
