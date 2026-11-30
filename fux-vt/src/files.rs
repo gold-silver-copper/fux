@@ -3,12 +3,11 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
-pub use crate::Modes;
 use crate::grid::Row;
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, Mark, MarkKind, MouseMode, Own, SIZE_MAX, Screen, Style, Term,
-    with_next,
+    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, Mark, MarkKind, Modes, MouseMode, Own, SIZE_MAX, Screen, Style,
+    Term, with_next,
 };
 use std::fmt::Write as _;
 

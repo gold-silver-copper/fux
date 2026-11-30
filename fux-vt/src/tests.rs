@@ -1001,7 +1001,7 @@ fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_
     term.feed("\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[4 q\x1b[31m漢x\x1b[m e\u{301}\x1b[2;3H".as_bytes());
     assert_eq!(term.words(), "appcursor paste mousesgr mouse1002");
     let mut back = Term::new(12, 4);
-    assert_eq!(files::Modes::parse(&term.words()), term.screen.modes());
+    assert_eq!(crate::Modes::parse(&term.words()), term.screen.modes());
     // The styled rows, fed row by row, are the same screen.
     for (row, line) in term.styled().lines().enumerate() {
         back.feed(format!("\x1b[{};1H{line}", row + 1).as_bytes());

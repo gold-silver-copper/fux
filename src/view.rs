@@ -5,8 +5,8 @@
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
 use crate::sys::{self, Winsize};
-use crate::term::files::{Modes, Shown};
-use crate::term::{Cell, Color, MORE, MouseMode, SIZE_MAX, Style, Term, base64_encode};
+use crate::term::files::Shown;
+use crate::term::{Cell, Color, MORE, Modes, MouseMode, SIZE_MAX, Style, Term, base64_encode};
 use crate::width::Joiner;
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;

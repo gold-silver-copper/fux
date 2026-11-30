@@ -64,7 +64,7 @@ fn a_program_says_how_it_wants_keys_told() {
     // The flags in force are a word among the modes, and a reader of those words has them.
     for screen in ["", "\x1b[?1049h"] {
         let words = asked(&format!("{screen}\x1b[>5u")).1;
-        let reader = files::Modes::parse(&words);
+        let reader = crate::term::Modes::parse(&words);
         assert!(words.ends_with("keys5") && reader.keys == 5, "{words}");
     }
     assert!(!asked("x").1.contains("keys"));
