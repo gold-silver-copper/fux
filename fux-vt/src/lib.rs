@@ -257,6 +257,23 @@ impl Cell {
     }
 }
 
+/// What DECRQM answers about a mode: DECRPM's second parameter (DEC STD 070 5-195).
+#[derive(Clone, Copy)]
+enum ModeReport {
+    NotRecognized = 0,
+    Set = 1,
+    Reset = 2,
+    PermanentlySet = 3,
+    PermanentlyReset = 4,
+}
+
+impl ModeReport {
+    /// A mode fux-vt keeps, as it is now.
+    fn kept(on: bool) -> Self {
+        if on { Self::Set } else { Self::Reset }
+    }
+}
+
 /// The kind of an OSC 133 shell prompt mark.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MarkKind {
@@ -1837,18 +1854,14 @@ impl Term {
             },
             (b'?', b'$', b'p') => {
                 let mode = self.arg(0, 0);
-                let set = match mode {
-                    47 | 1047 | 1049 => Some(self.screen.alt),
-                    9 | 1000 | 1002 | 1003 => Some(usize::from(self.screen.mouse) == mode),
-                    _ => self.screen.switches().into_iter().find(|s| s.0 == mode).map(|s| *s.2),
-                };
-                // Text is always cut into grapheme clusters (2027): permanently set.
-                let answer = if mode == 2027 { 3 } else { set.map_or(0, |on| 2 - u8::from(on)) };
+                let answer = self.dec_mode(mode) as u8;
                 self.respond(&format!("\x1b[?{mode};{answer}$y"));
             }
-            // A mode that is not private: insert mode has a state (1 set, 2 reset), no other is known (0).
-            (0, b'$', b'p') if n == 4 => self.respond(&format!("\x1b[4;{}$y", 2 - u8::from(self.insert))),
-            (0, b'$', b'p') => self.respond(&format!("\x1b[{};0$y", self.arg(0, 0))),
+            (0, b'$', b'p') => {
+                let mode = self.arg(0, 0);
+                let answer = self.ansi_mode(mode) as u8;
+                self.respond(&format!("\x1b[{mode};{answer}$y"));
+            }
             (0, b'!', b'p') => {
                 // A soft reset: modes and the scroll region back to how they start.
                 (self.insert, self.screen.autowrap, self.screen.cursor_shown) = (false, true, true);
@@ -1944,6 +1957,42 @@ impl Term {
     fn move_to_col(&mut self, col: usize) {
         self.screen.cursor.col = col.min(self.screen.cols - 1);
         self.screen.cursor.wrap = false;
+    }
+
+    /// What DECRQM answers for an ANSI mode (`CSI n $ p`).
+    fn ansi_mode(&self, mode: usize) -> ModeReport {
+        match mode {
+            4 => ModeReport::kept(self.insert),
+            // ECMA-48 7.1: "some or all of the modes may have one state only", and the reset one is
+            // recommended; DEC STD 070 5-193: every X3.64 mode reports set or reset. Reset for good:
+            // GATM 1, KAM 2 (the keyboard is never locked), CRM 3, SRTM 5, ERM 6 (nothing is
+            // protected), VEM 7, BDSM 8, DCSM 9, HEM 10, PUM 11, FEAM 13, FETM 14, MATM 15, TTM 16,
+            // SATM 17, TSM 18; EBM 19 (DEC STD 070 5.10.1.3, 5-194: "always Reset"); LNM 20 (a
+            // line feed never returns the carriage: a departure, DEC STD 070 5-57).
+            1..=3 | 5..=11 | 13..=20 => ModeReport::PermanentlyReset,
+            // Set for good: SRM 12 (ECMA-48 7.2.15 SIMULTANEOUS, DEC STD 070 5-135 "local echo
+            // off": nothing typed is shown), GRCM 21 (7.2.8 CUMULATIVE: an SGR changes only what it
+            // names), ZDM 22 (F.4.2 DEFAULT: a parameter of 0 is its default).
+            12 | 21 | 22 => ModeReport::PermanentlySet,
+            _ => ModeReport::NotRecognized,
+        }
+    }
+
+    /// What DECRQM answers for a DEC private mode (`CSI ? n $ p`): the modes fux-vt keeps report
+    /// their state. DEC STD 070 5-193: a DEC private mode the host cannot set is not recognized.
+    fn dec_mode(&mut self, mode: usize) -> ModeReport {
+        match mode {
+            47 | 1047 | 1049 => ModeReport::kept(self.screen.alt),
+            9 | 1000 | 1002 | 1003 => ModeReport::kept(usize::from(self.screen.mouse) == mode),
+            // Text is always cut into grapheme clusters (2027, as in kitty and Ghostty).
+            2027 => ModeReport::PermanentlySet,
+            _ => self
+                .screen
+                .switches()
+                .into_iter()
+                .find(|s| s.0 == mode)
+                .map_or(ModeReport::NotRecognized, |s| ModeReport::kept(*s.2)),
+        }
     }
 
     fn private_mode(&mut self, mode: usize, on: bool) {
