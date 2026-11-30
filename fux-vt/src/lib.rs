@@ -593,18 +593,15 @@ impl Screen {
     /// How input is to be sent to the program (what the `modes` file says).
     pub fn modes(&self) -> files::Modes {
         let (app_cursor, app_keypad, paste, focus) = (self.app_cursor, self.app_keypad, self.paste, self.focus);
-        let (mouse, mouse_sgr, keys) = (self.mouse, self.mouse_sgr, self.keys());
+        // (The keyboard flags in force are those the program on the screen shown asked for.)
+        let keys = self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags);
+        let (mouse, mouse_sgr) = (self.mouse, self.mouse_sgr);
         files::Modes { app_cursor, app_keypad, paste, focus, mouse, mouse_sgr, keys }
     }
 
     /// Whether a character written at the row's end wraps to the next row (mode 7).
     pub fn autowrap(&self) -> bool {
         self.autowrap
-    }
-
-    /// The keyboard flags in force: what the program on the screen shown asked for.
-    pub fn keys(&self) -> u8 {
-        self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags)
     }
 }
 
