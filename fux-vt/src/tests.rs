@@ -4,8 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::{
-    BOLD, Blink, Cell, CellRef, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, ROWS_FULL,
-    ROWS_MAX, Row, STRIKE, Style, Term, Underline, Width, files, with_next,
+    BOLD, Blink, Cell, CellRef, Cursor, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE,
+    ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
@@ -1985,4 +1985,112 @@ fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
     term.feed(b"y\n");
     let out = term.take(0);
     assert_eq!((out.rows.len(), out.refused.len()), (1, 0));
+}
+
+#[test]
+fn a_reset_terminal_fed_the_replay_of_another_is_in_its_state() {
+    // The ASCII run test's bits, and the harness's chunks of state, each after a `|`.
+    let bits = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08ab7|\r\n|\x08|\t|\x1b[3b|日|e\u{301}|\
+        \u{301}|\u{fe0f}|#|\u{200d}|\u{2764}|\u{1f1e6}|\u{600}|\u{1100}|\u{1161}|\u{915}\u{94d}|\
+        \u{1f468}\u{200d}|\x1b[4h|\x1b[4l|\x1b[?7l|\x1b[?7h|\x1b(0|\x1b(B|\x1b)0|\x1b)B|\x0e|\x0f|qx|\
+        \x1b[?6h|\x1b[?6l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
+        \x1b[2X|\x1b[J|\x1b[2K|\x1b[S|\x1b[T|\x1bM|\x1b[L|\x1b]133;A\x07|\x1b[6n|\x1b7|\x1b8|\x1b[s|\x1b[u|\
+        \x1b[?1049h|\x1b[?1049l|\x1b[?47h|\x1b[?47l|\x1b[?1047h|\x1b[?1047l|\x1b[?1048h|\x1b[?1048l|\
+        \x1b[>1u|\x1b[>5u|\x1b[<u|\x1b[=3u|\x1b[=4;2u|\x1b[=1;3u|\x1bH|\x1b[g|\x1b[3g|\x1b[4 q|\x1b[1 q|\
+        \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
+        \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\x1b[?1000h|\
+        \x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
+        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b[";
+    let bits: Vec<&[u8]> = bits.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
+    let state = |term: &Term| {
+        let (screen, (top, bottom)) = (&term.screen, term.margins());
+        let (rows, cols) = (screen.rows(), screen.cols());
+        // (Not told: a cursor in origin mode above the scroll region is at its top; a saved one past the
+        // screen is where DECRC brings it back.)
+        let mut live = screen.cursor;
+        live.row = if live.origin { live.row.max(top) } else { live.row };
+        let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
+            row: c.row.min(rows - 1),
+            col: c.col.min(cols - 1),
+            wrap: c.wrap && c.col + 1 == cols,
+            ..c
+        });
+        let alt = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
+        let grids = alt.map(|(buffer, which)| {
+            let grid = &buffer.grid;
+            let shown = (which == screen.which).then_some(live);
+            let saved = saved[usize::from(which == Which::Alt)];
+            let waits = |y: usize| [Some(saved), shown].into_iter().flatten().any(|c| c.wrap && c.row == y);
+            let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
+                let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
+                // (Not told: the first row going on from history; a gap but before a wide character wrapped,
+                // and under a cursor that waits to wrap there, whose character is printed again.)
+                let cells: Vec<_> = row.iter().map(|cell| (cell.text.to_string(), cell.width, cell.style)).collect();
+                (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
+            });
+            rows.collect::<Vec<_>>()
+        });
+        let colours: Vec<_> =
+            (0..=255).map(|n| term.palette(n)).chain([term.foreground(), term.background()]).collect();
+        // (Not told: the tab stops past the right edge.)
+        let tabs = term.tabs[..cols].to_vec();
+        let modes = (screen.is_alt(), screen.modes(), screen.autowrap, screen.cursor_shown, screen.cursor_shape);
+        let more = (screen.sync, term.insert, (top, bottom), term.title.clone(), term.titles.clone());
+        let keys = (screen.main.keys.clone(), screen.alt.keys.clone());
+        (grids, cursor(live), saved.map(cursor), modes, more, keys, tabs, colours)
+    };
+    let mut a = Term::new(9, 4);
+    let (mut seen, mut skipped) = ([0usize; 7], 0);
+    for step in 0..20_000 {
+        let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
+        a.feed(&chunk);
+        if next(25) == 0 {
+            a.resize(1 + next(12), 1 + next(5));
+        }
+        // (Not told: a character whose parts are not one printed anew, as one between them was dropped
+        // (it had no room); what follows it moves. Such a screen is not compared.)
+        let anew = |text: &str| {
+            let mut joiner = crate::width::Joiner::default();
+            text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
+        };
+        let grids = [&a.screen.main.grid, &a.screen.alt.grid];
+        if !grids.iter().flat_map(|grid| grid.iter()).all(|row| row.iter().all(|cell| anew(cell.text))) {
+            skipped += 1;
+            continue;
+        }
+        let replay = a.replay();
+        let mut b = Term::new(a.screen.cols(), a.screen.rows());
+        b.feed(&replay);
+        let what = String::from_utf8_lossy(&chunk);
+        assert_eq!(state(&a), state(&b), "step {step}: {what:?}, replay {:?}", String::from_utf8_lossy(&replay));
+        assert!(b.replay() == replay, "step {step}: {what:?}");
+        let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
+        for (n, seen) in [
+            screen.is_alt(),
+            screen.cursor.wrap,
+            screen.cursor.origin && a.margins() != (0, screen.rows() - 1),
+            grid.iter().skip(1).any(Row::continues),
+            grid.iter().any(Row::gap),
+            !screen.buffer().keys.1.is_empty(),
+            a.tabs.iter().take(screen.cols()).enumerate().any(|(col, stop)| *stop != col.is_multiple_of(8)),
+        ]
+        .into_iter()
+        .zip(&mut seen)
+        {
+            *seen += usize::from(n);
+        }
+    }
+    eprintln!(
+        "alt, waits, origin in a region, wrapped rows, gaps, keys pushed aside, tab stops moved: {seen:?} of 20000, \
+        {skipped} not compared"
+    );
+    assert!(seen.iter().all(|n| *n > 100) && skipped < 20, "{seen:?} {skipped}");
 }

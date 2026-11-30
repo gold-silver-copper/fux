@@ -6,6 +6,7 @@
 mod base64;
 pub mod files;
 mod grid;
+mod replay;
 #[cfg(test)]
 mod tests;
 pub mod width;
@@ -216,6 +217,17 @@ enum Slot {
 /// back (OSC 104, 110, 111, a full reset). The cells stay as they were written.
 #[derive(Default)]
 struct Palette(BTreeMap<Slot, [u8; 3]>);
+
+impl Slot {
+    /// The OSC that sets or asks for it, with its number.
+    fn osc(self) -> String {
+        match self {
+            Slot::Foreground => "10".to_string(),
+            Slot::Background => "11".to_string(),
+            Slot::Indexed(n) => format!("4;{n}"),
+        }
+    }
+}
 
 impl Palette {
     fn get(&self, slot: Slot) -> Option<[u8; 3]> {
@@ -1767,14 +1779,9 @@ impl Term {
                         // what the string sets after it is set all the same.)
                         (Some(_), "?") if self.out.reply.len() + 28 > REPLY_MAX => self.refuse(DROPPED),
                         (Some(slot), "?") => {
-                            let which = match slot {
-                                Slot::Foreground => "10".to_string(),
-                                Slot::Background => "11".to_string(),
-                                Slot::Indexed(n) => format!("4;{n}"),
-                            };
                             if let Some([r, g, b]) = self.palette.get(slot) {
                                 let answer = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
-                                self.respond(&format!("\x1b]{which};{answer}{end}"));
+                                self.respond(&format!("\x1b]{};{answer}{end}", slot.osc()));
                             }
                         }
                         (Some(slot), set) => match colour(set) {
