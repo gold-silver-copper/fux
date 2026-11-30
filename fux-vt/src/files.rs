@@ -63,10 +63,6 @@ impl Shown {
         Shown { rows, cursor, shape, modes: Modes::parse(modes) }
     }
 
-    pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
-        self.rows.get(row).map(Row::iter)
-    }
-
     pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
         self.rows.get(row)?.cell(col)
     }

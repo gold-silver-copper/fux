@@ -1229,8 +1229,8 @@ fn a_gap_left_inside_a_widened_row_is_one_again_when_the_row_is_as_narrow_as_it_
 fn a_screen_read_from_nothing_is_one_blank_cell_with_the_cursor_shown() {
     let screen = files::Shown::read("", 0, "0 0 shown 0", "");
     assert_eq!(
-        (screen.row(1).is_none(), screen.row(0).map(Iterator::count), screen.cursor, screen.shape.number()),
-        (true, Some(1), Some((0, 0)), 0)
+        (screen.cell_at(1, 0).is_none(), screen.cell_at(0, 1).is_none(), screen.cursor, screen.shape.number()),
+        (true, true, Some((0, 0)), 0)
     );
     assert!(screen.cell_at(0, 0).is_some_and(|cell| cell.text == " "));
 }
@@ -1359,7 +1359,6 @@ fn a_styled_row_longer_than_the_widest_pane_is_cut_off_as_at_any_width() {
     for cols in [3, 499, 500, 9999, usize::MAX] {
         let wide = cols.min(500);
         let screen = files::Shown::read(&format!("{}Z\n", "a".repeat(wide)), cols, "", "");
-        assert_eq!(screen.row(0).map(Iterator::count), Some(wide), "{cols}");
         assert_eq!(screen.cell_at(0, wide - 1).map(|cell| cell.text), Some("a"), "{cols}");
         assert_eq!(screen.cell_at(0, wide), None, "{cols}");
     }
@@ -1631,6 +1630,37 @@ fn a_cluster_and_the_clusters_of_a_row_are_bounded_and_what_is_written_over_free
     }
     assert_eq!(again.plain(), format!("{}\n", family.repeat(10)));
     assert!(again.take(0).refused.is_empty());
+    // What a cluster grows to takes the room of what it was: no room is counted twice.
+    let (m, heart) = ("\u{301}", "\u{2764}");
+    let (b, c) = (format!("b{}", m.repeat(63)), format!("\u{e9}{}", m.repeat(63)));
+    let text = |term: &Term, row: usize, col: usize| {
+        term.shown().cell_at(row, col).map(|cell| (cell.text.to_string(), cell.width))
+    };
+    let mut grown = term(40, 2, &format!("a{m}\r{}c{}", b.repeat(32), m.repeat(15)));
+    assert_eq!(text(&grown, 0, 32), Some((format!("c{}", m.repeat(15)), Width::One)));
+    assert!(grown.take(0).refused.is_empty());
+    // A character widened on a full row with no room for its text there stays as it was.
+    let mut kept = term(40, 2, &format!("{}XZ\x1b[1;33H{heart}\u{fe0f}", c.repeat(32)));
+    assert_eq!(
+        (text(&kept, 0, 32), text(&kept, 0, 33)),
+        (Some((heart.into(), Width::One)), Some(("Z".into(), Width::One)))
+    );
+    assert_eq!(kept.screen.cursor.col, 33);
+    assert!(kept.take(0).refused.iter().any(|why| why.contains("4 KiB")));
+    // One widened at a full row's end wraps, and what it was written over has its room again.
+    let mut wraps = term(32, 2, &format!("{}\x1b[1;32H{heart}{m}\u{fe0f}", c.repeat(32)));
+    assert_eq!(
+        (text(&wraps, 0, 31), text(&wraps, 1, 0)),
+        (Some((c.clone(), Width::One)), Some((format!("{heart}{m}\u{fe0f}"), Width::Two)))
+    );
+    assert_eq!(text(&wraps, 1, 1).map(|cell| cell.1), Some(Width::Tail));
+    assert!(wraps.take(0).refused.is_empty());
+    let e = format!("e{}", m.repeat(40));
+    let wraps = term(20, 2, &format!("\x1b[20G{e}\r{}\x1b[20G{heart}\u{fe0f}", tenth.repeat(19)));
+    assert_eq!(
+        (text(&wraps, 0, 19), text(&wraps, 1, 0)),
+        (Some((e, Width::One)), Some((format!("{heart}\u{fe0f}"), Width::Two)))
+    );
 }
 
 #[test]
@@ -1647,6 +1677,18 @@ fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
         term.resize(cols, 4);
         assert_eq!(all(&term), line, "{cols}");
     }
+    // Rows that become one with more than a row's room keep what fits, say what was lost, and a
+    // mark after it stays on its character.
+    let c = format!("\u{e9}{}", "\u{301}".repeat(63));
+    let mut joined = Term::new(16, 4);
+    joined.feed(format!("{}x\x1b]133;A\x07y", c.repeat(33)).as_bytes());
+    joined.take(0);
+    joined.resize(33, 4);
+    let row = &joined.screen.main.grid[0];
+    let texts: Vec<&str> = row.cells().iter().map(|cell| row.str(cell)).collect();
+    assert_eq!((texts[..32].iter().all(|text| *text == c), texts[32]), (true, "\u{e9}"));
+    assert!(joined.take(0).refused.iter().any(|why| why.contains("4 KiB")));
+    assert_eq!(joined.marks().first().map(|mark| mark.byte), Some(32 * 128 + 3));
 }
 
 #[test]

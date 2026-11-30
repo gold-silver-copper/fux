@@ -26,6 +26,7 @@ const HISTORY_FULL: &str = "lines were not kept in history: 4 MiB of it were wai
 /// (Room for an answer to every question about a colour that a viewer asks at its start.)
 const REPLY_MAX: usize = 16 << 10;
 const DROPPED: &str = "an answer to the program was dropped: 16 KiB of answers were waiting";
+const ROW_FULL: &str = "a character lost its end: its row had 4 KiB of characters of more than one part";
 /// The keyboard flags fux passes on (all of the kitty protocol's: escape codes told apart,
 /// presses and releases, alternate keys, every key as an escape code, the text a key gives),
 /// and how many sets of flags a program can push aside on a screen.
@@ -1107,27 +1108,38 @@ impl Term {
         else {
             return;
         };
-        let (mut grown, style, was_wide) = (cells.str(cell).to_string(), cell.style, cell.is_wide());
-        grown.push(c);
-        if grown.len() > CLUSTER_MAX {
+        // (The character grown by `c`, built where it costs no allocation.)
+        let (old, mut bytes) = (cells.str(cell), [0; CLUSTER_MAX + 4]);
+        let Some((head, tail)) =
+            bytes.split_at_mut_checked(old.len()).filter(|_| old.len() + c.len_utf8() <= CLUSTER_MAX)
+        else {
             return self.refuse("a character lost its end: it was over 128 bytes");
+        };
+        head.copy_from_slice(old.as_bytes());
+        let len = old.len() + c.encode_utf8(tail).len();
+        let Ok(grown) = std::str::from_utf8(bytes.get(..len).unwrap_or_default()) else { return };
+        let (wide, style, was_wide) = (width(grown) == 2, cell.style, cell.is_wide());
+        // U+FE0F asked an emoji for its picture, which takes a second column: the character is
+        // put again, in a place of its own (if it has room for its text there), and at a row's end
+        // it wraps whole.
+        let widens = wide && !was_wide;
+        if widens && col + 2 <= cols && !cells.fits(col..col + 2, grown.len()) {
+            return self.refuse(ROW_FULL);
         }
-        if width(&grown) == 2 && !was_wide {
-            // U+FE0F asked an emoji for its picture, which takes a second column: the
-            // character is put again, in a place of its own, and at a row's end it wraps whole.
+        if widens {
             if cols < 2 || (col + 2 > cols && !autowrap) {
                 return;
             }
             if col + 2 > cols {
                 // It leaves the row's last cell as it found it.
-                let under = (under.str(&self.under).to_owned(), under.style);
-                self.grid().put(row, col, &under.0, under.1, false);
+                let under = (under.str(&self.under).to_owned(), under.is_wide(), under.style);
+                self.grid().put(row, col, &under.0, under.1, under.2, false);
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col, false);
             self.cluster = self.cluster.map(|last| Last { at: None, ..last });
-            self.place(&grown, style, true, 1);
-        } else if !self.grid().put(row, col, &grown, style, true) {
-            self.refuse("a character lost its end: its row had 4 KiB of characters of more than one part");
+            self.place(grown, style, true, 1);
+        } else if !self.grid().put(row, col, grown, wide, style, true) {
+            self.refuse(ROW_FULL);
         }
     }
 
@@ -1184,7 +1196,7 @@ impl Term {
             if wide {
                 self.grid().fill(row, col + 1..col + 2, blank);
             }
-            self.grid().put(row, col, text, style, false);
+            self.grid().put(row, col, text, wide, style, false);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
             }
@@ -1250,6 +1262,7 @@ impl Term {
             _ => None,
         };
         // (The marks on the screen are places in the text while it is wrapped anew.)
+        let before: Vec<At> = self.marks.iter().map(|mark| mark.0).collect();
         self.mark_texts(0..usize::MAX);
         let blank = Cell::blank(Style::default());
         let alt = self.screen.is_alt();
@@ -1278,7 +1291,15 @@ impl Term {
             (ours && here >= command && here.0 < end).then_some(first..end)
         });
         // (Its rows are one line still when each has been cut.)
-        let mut wrapped = reflow(old, cols, &mut places, typed.unwrap_or(0..0));
+        let (mut wrapped, lost) = reflow(old, cols, &mut places, typed.unwrap_or(0..0));
+        // (What a character lost of its text for its new row's room is not before a mark after it on its line.)
+        let line = |y: usize, to: usize| (y + 1..=to).all(|y| main.get(y).is_some_and(Row::continues));
+        for (mark, at) in self.marks.iter_mut().zip(before) {
+            if let (At::Text(_, bytes), At::Screen(row, col)) = (&mut mark.0, at) {
+                let cut = lost.iter().filter(|&&(y, x, _)| (y, x) < (row, col) && line(y, row));
+                *bytes = bytes.saturating_sub(cut.map(|lost| lost.2).sum());
+            }
+        }
         // (A cursor beside its line's text is kept inside the row.)
         let place = |i: usize| places.get(i).copied().unwrap_or_default();
         let at = |i: usize| (place(i).0, if place(i).2 { place(i).1.min(cols - 1) } else { place(i).1 });
@@ -1323,6 +1344,9 @@ impl Term {
         }
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
+        }
+        if !lost.is_empty() {
+            self.refuse(ROW_FULL);
         }
         self.margins = Margins::full(rows);
         self.settle();
@@ -1526,7 +1550,8 @@ impl Term {
                 // (A screen erased whole, as by every other erase of it, then written over.)
                 self.erase((0, 0), (self.screen.rows() - 1, self.screen.cols()));
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                (0..rows * cols).for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", Style::default(), false));
+                (0..rows * cols)
+                    .for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", false, Style::default(), false));
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
                 (self.margins, self.screen.cursor.origin) = (Margins::full(self.screen.rows()), false);
                 self.move_to(0, 0);
@@ -2151,13 +2176,13 @@ fn reflow<'a>(
     cols: usize,
     places: &mut [(usize, usize, bool)],
     keep: std::ops::Range<usize>,
-) -> Vec<Row> {
+) -> (Vec<Row>, Vec<(usize, usize, usize)>) {
     let blank = Cell::blank(Style::default());
     // The lines, what fills the rest of each one's last row (the colour of the blanks it ended
     // in), and whether its first row goes on from the row before still (history's last, or a row
     // that is kept as it is); and for each old row the line it is part of and where in it the row starts.
-    // (Each cell of a line with the row it is of, which has its text.)
-    type Line<'a> = (Vec<(&'a Row, Cell)>, Cell, bool);
+    // (Each cell of a line with the row it is of, which has its text, and its place there.)
+    type Line<'a> = (Vec<(&'a Row, Cell, (usize, usize))>, Cell, bool);
     let mut lines: Vec<Line> = Vec::new();
     let mut origin: Vec<(usize, usize)> = Vec::new();
     let mut old = old.enumerate().peekable();
@@ -2183,16 +2208,18 @@ fn reflow<'a>(
         let number = lines.len().saturating_sub(1);
         let Some((line, fill, _)) = lines.last_mut() else { continue };
         origin.push((number, line.len()));
-        line.extend(cells.iter().take(used).map(|cell| (row, *cell)));
+        line.extend(cells.iter().take(used).enumerate().map(|(x, cell)| (row, *cell, (y, x))));
         *fill = if used < cells.len() { end } else { blank };
     }
-    // The new rows, and for each the line it is part of and where in it the row starts.
+    // The new rows, and for each the line it is part of and where in it the row starts; and
+    // the places of the cells whose text was cut for its new row's room, and how many bytes were.
     let (mut rows, mut starts): (Vec<Row>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    let mut lost = Vec::new();
     for (number, (line, fill, on)) in lines.iter().enumerate() {
         let (mut row, mut continues) = (Row::default(), *on);
         starts.push((number, 0));
         let mut i = 0;
-        while let Some(&(from, cell)) = line.get(i) {
+        while let Some(&(from, cell, _)) = line.get(i) {
             let unit = 1 + usize::from(line.get(i + 1).is_some_and(|half| half.1.is_tail() && !cell.is_tail()));
             // A wide character on a screen one column wide: a blank stands where it was.
             let room = unit.min(cols);
@@ -2204,8 +2231,11 @@ fn reflow<'a>(
                 continues = true;
             }
             match line.get(i..i + unit).filter(|_| room == unit) {
-                Some(cells) => cells.iter().for_each(|(from, cell)| row.push(cell, from)),
-                None => row.push(&Cell::blank(cell.style), from),
+                Some(cells) => cells.iter().for_each(|(from, cell, (y, x))| match row.push(cell, from) {
+                    0 => {}
+                    bytes => lost.push((*y, *x, bytes)),
+                }),
+                None => _ = row.push(&Cell::blank(cell.style), from),
             }
             i += unit;
         }
@@ -2225,7 +2255,7 @@ fn reflow<'a>(
         let beside = lines.get(line).is_some_and(|(text, ..)| offset > text.len());
         *place = (row.unwrap_or(0), column, beside);
     }
-    rows
+    (rows, lost)
 }
 
 /// The DEC line-drawing set, for programs that draw boxes with `ESC ( 0`.
