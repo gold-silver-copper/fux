@@ -2,30 +2,28 @@
 //! beyond its cells.
 
 use crate::Cell;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::{Deref, Range, RangeInclusive};
 
 /// A row: its cells, whether it goes on from the row above (the text wrapped into it), and
-/// whether its last cell is a gap (no text: a wide character had no room in it and went to
-/// the next row whole).
+/// which of its cells are gaps (no text: a wide character had no room in the row's last cell
+/// and went to the next row whole). A gap counts while it is the last cell; one left inside
+/// by a wider screen counts again if the screen is made as narrow as it was.
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
     cells: Vec<Cell>,
     continues: bool,
-    gap: bool,
+    gaps: Vec<usize>,
 }
 
 impl Row {
-    pub fn new(cells: Vec<Cell>, continues: bool, gap: bool) -> Row {
-        Row { cells, continues, gap }
+    /// A row of `cells`, cut or padded with `fill` to `cols`; `gap`, its last cell is a gap.
+    pub fn new(mut cells: Vec<Cell>, cols: usize, fill: Cell, continues: bool, gap: bool) -> Row {
+        cells.resize(cols, fill);
+        Row { cells, continues, gaps: cols.checked_sub(1).filter(|_| gap).into_iter().collect() }
     }
 
     pub fn cells(&self) -> &[Cell] {
         &self.cells
-    }
-
-    /// Its cells, to be written over (never more or fewer).
-    pub fn cells_mut(&mut self) -> &mut [Cell] {
-        &mut self.cells
     }
 
     pub fn continues(&self) -> bool {
@@ -33,37 +31,27 @@ impl Row {
     }
 
     pub fn gap(&self) -> bool {
-        self.gap
-    }
-
-    pub fn set_continues(&mut self, continues: bool) {
-        self.continues = continues;
-    }
-
-    pub fn set_gap(&mut self, gap: bool) {
-        self.gap = gap;
+        self.cells.len().checked_sub(1).is_some_and(|last| self.gaps.contains(&last))
     }
 
     /// The cells of its text: if its line goes on in the next row, all but a gap at its end.
     pub fn text(&self, goes_on: bool) -> &[Cell] {
-        let gap = usize::from(goes_on && self.gap);
-        self.cells.get(..self.cells.len().saturating_sub(gap)).unwrap_or(&self.cells)
+        self.cells.split_last().filter(|_| goes_on && self.gap()).map_or(&self.cells, |(_, text)| text)
     }
 
-    /// Writes `cell` over `cells`. Its first cell written over, the row goes on from none; its
-    /// last, that is no gap.
-    pub fn fill(&mut self, cells: Range<usize>, cell: Cell) {
-        let len = self.cells.len();
+    /// Writes `cell` over `cells`. Its first cell written over, the row goes on from none; a
+    /// gap written over is none.
+    fn fill(&mut self, cells: Range<usize>, cell: Cell) {
         if let Some(over) = self.cells.get_mut(cells.clone()).filter(|over| !over.is_empty()) {
             over.fill(cell);
             self.continues &= cells.start > 0;
-            self.gap &= cells.end < len;
+            self.gaps.retain(|gap| !cells.contains(gap));
         }
     }
 }
 
-/// The rows of a screen, every one `cols` cells. They may be moved about, never added, taken
-/// away or made another width but by `resize`.
+/// The rows of a screen, every one `cols` cells. They may be moved about and written over,
+/// never added, taken away or made another width but by `resize`.
 #[derive(Clone)]
 pub(crate) struct Grid {
     cols: usize,
@@ -82,22 +70,84 @@ impl Grid {
         self.cols
     }
 
+    /// Its rows' cells, each row's taken whole.
+    pub fn into_cells(self) -> impl Iterator<Item = Vec<Cell>> {
+        self.rows.into_iter().map(|row| row.cells)
+    }
+
     /// Makes it `cols` wide and `height` rows: a row is cut (a wide character cut in two
     /// leaves a blank) or padded with `cell`, and rows of `cell` come in below.
     pub fn resize(&mut self, cols: usize, height: usize, cell: Cell) {
-        self.rows.resize_with(height, || Row::new(Vec::new(), false, false));
+        self.rows.resize_with(height, || Row::new(Vec::new(), cols, cell, false, false));
         for row in &mut self.rows {
             if let Some(lead) = cols.checked_sub(1).and_then(|lead| row.cells.get(lead).copied())
                 && row.cells.get(cols).is_some_and(|half| half.ch == '\0')
             {
                 row.fill(cols - 1..cols, Cell::blank(lead.style));
             }
-            if row.cells.len() != cols {
-                row.cells.resize(cols, cell);
-                row.gap = false;
-            }
+            row.cells.resize(cols, cell);
+            row.gaps.retain(|gap| *gap < cols);
         }
         self.cols = cols;
+    }
+
+    /// The cells of row `row`, to be written over (never more or fewer).
+    pub fn cells_mut(&mut self, row: usize) -> Option<&mut [Cell]> {
+        self.rows.get_mut(row).map(|row| row.cells.as_mut_slice())
+    }
+
+    /// Writes `cell` over `cells` of row `row` (`Row::fill`).
+    pub fn fill(&mut self, row: usize, cells: Range<usize>, cell: Cell) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.fill(cells, cell);
+        }
+    }
+
+    pub fn set_continues(&mut self, row: usize, continues: bool) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.continues = continues;
+        }
+    }
+
+    /// The last cell of row `row` is a gap.
+    pub fn set_gap(&mut self, row: usize) {
+        if let Some(row) = self.rows.get_mut(row)
+            && let Some(last) = row.cells.len().checked_sub(1)
+            && !row.gaps.contains(&last)
+        {
+            row.gaps.push(last);
+        }
+    }
+
+    /// Row `row` made an empty line: `blank` over its first `used` cells (the rest are blanks
+    /// already), going on from none and with no gap.
+    pub fn empty(&mut self, row: usize, used: usize, blank: Cell) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.fill(0..used, blank);
+            (row.continues, row.gaps) = (false, Vec::new());
+        }
+    }
+
+    /// The cells of row `row` from `col` on go `n` columns on, `blank` coming in at `col` (`on`),
+    /// or back over the `n` at `col`, `blank` coming in at the row's end. What moved is no gap.
+    pub fn shift(&mut self, row: usize, col: usize, n: usize, on: bool, blank: Cell) {
+        if let Some(row) = self.rows.get_mut(row)
+            && let Some(rest) = row.cells.get_mut(col..)
+        {
+            let n = n.min(rest.len());
+            let keep = rest.len() - n;
+            rest.rotate_left(if on { keep } else { n });
+            rest.get_mut(if on { 0..n } else { keep..keep + n }).into_iter().for_each(|gone| gone.fill(blank));
+            row.gaps.retain(|gap| *gap < col);
+        }
+    }
+
+    /// Moves the rows `rows` up by `n` (`up`), those at the top coming in at the bottom, or down.
+    pub fn rotate(&mut self, rows: RangeInclusive<usize>, n: usize, up: bool) {
+        if let Some(rows) = self.rows.get_mut(rows) {
+            let n = n.min(rows.len());
+            if up { rows.rotate_left(n) } else { rows.rotate_right(n) }
+        }
     }
 }
 
@@ -105,11 +155,5 @@ impl Deref for Grid {
     type Target = [Row];
     fn deref(&self) -> &[Row] {
         &self.rows
-    }
-}
-
-impl DerefMut for Grid {
-    fn deref_mut(&mut self) -> &mut [Row] {
-        &mut self.rows
     }
 }

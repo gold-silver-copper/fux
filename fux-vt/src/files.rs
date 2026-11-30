@@ -53,7 +53,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).grid.iter().map(|row| row.cells().to_vec()).collect();
+        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).grid.into_cells().collect();
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());

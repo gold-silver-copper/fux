@@ -1167,6 +1167,23 @@ fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
 }
 
 #[test]
+fn a_gap_left_inside_a_widened_row_is_one_again_when_the_row_is_as_narrow_as_it_was() {
+    // (On the alternate screen, which is cut and padded where it is, not wrapped anew.)
+    let mut term = term(4, 2, "\x1b[?1049habc日");
+    term.resize(8, 2);
+    assert!(!term.screen.grid[0].gap());
+    // Another gap at the wider width does not take its place.
+    term.feed("\x1b[1;5Hdef日".as_bytes());
+    term.resize(4, 2);
+    assert_eq!((term.screen.grid[0].gap(), term.plain().as_str()), (true, "abc\n日\n"));
+    // Written over while the row was wider, it is no gap.
+    term.resize(8, 2);
+    term.feed(b"\x1b[1;4HX");
+    term.resize(4, 2);
+    assert!(!term.screen.grid[0].gap());
+}
+
+#[test]
 fn a_screen_read_from_nothing_is_one_blank_cell_with_the_cursor_shown() {
     let screen = files::Shown::read("", 0, "0 0 shown 0", "");
     assert_eq!(
