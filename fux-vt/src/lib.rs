@@ -977,6 +977,7 @@ impl Term {
     fn split(&mut self, row: usize, at: usize) {
         let blank = self.blank();
         if self.screen.cell_at(row, at).is_some_and(|c| c.ch == '\0') {
+            self.forget((row, at.saturating_sub(1))..(row, at + 1));
             self.grid().fill(row, at.saturating_sub(1)..at + 1, blank);
         }
     }

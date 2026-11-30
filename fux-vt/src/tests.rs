@@ -1187,6 +1187,8 @@ fn a_mark_joins_its_letter_when_a_scroll_above_parts_its_row() {
     assert_eq!(term(8, 1, "bb\x1b[D\x1b[D\x1b[@\x1b[C\x1b[C\u{301}").plain(), " bb\n");
     assert_eq!(term(8, 1, "\x1b[3Gb\x1b[Hb\x1b[D\x1b[2P\x1b[C\u{301}").plain(), "b\n");
     assert_eq!(term(4, 1, " \x1b[1K\u{301}").plain(), "\n");
+    // CSI @ on the second half of a wide letter blanks the whole of it: the mark has nothing to join.
+    assert_eq!(term(8, 1, "漢\x1b[D\x1b[@\x1b[C\u{301}").plain(), "\n");
     // (Asked for again, the alternate screen is cleared where the cursor stays.)
     assert_eq!(term(4, 1, "\x1b[?1049h \x1b[?1049h\u{301}").plain(), "\n");
     // An emoji that U+FE0F widens at the row's end scrolls up with its own wrap: it is still the letter.
