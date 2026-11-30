@@ -358,6 +358,7 @@ pub struct Out {
 
 /// The character printed last: where the cursor was left, and the character's place, its
 /// cell as it was left and what was in that cell before (no place, if it found no room).
+/// The cell is compared by its contents, so a scroll past the unmoved cursor forgets it.
 #[derive(Clone, Copy)]
 struct Last {
     at: Option<(usize, usize, Cell, Cell)>,
@@ -1100,6 +1101,10 @@ impl Term {
     fn linefeed(&mut self, wrapping: bool) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().1 {
+            // The character printed last goes up with its row; one that wrapped goes on below it.
+            if !wrapping {
+                self.cluster = None;
+            }
             self.scroll_up(self.margins().0, 1, wrapping);
         } else if self.screen.cursor.row + 1 < self.screen.rows() {
             self.screen.cursor.row += 1;
@@ -1109,6 +1114,7 @@ impl Term {
     fn reverse_linefeed(&mut self) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().0 {
+            self.cluster = None;
             self.scroll_down(self.margins().0, 1);
         } else {
             self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
@@ -1863,8 +1869,17 @@ impl Term {
                 }
                 self.move_to_col(0);
             }
-            (0, 0, b'S') => self.scroll_up(self.margins().0, n, false),
-            (0, 0, b'T') => self.scroll_down(self.margins().0, n),
+            (0, 0, b'S' | b'T') => {
+                // A scroll past the cursor moves the character printed last: what comes in is not it.
+                if (self.margins().0..=self.margins().1).contains(&row) {
+                    self.cluster = None;
+                }
+                if last == b'S' {
+                    self.scroll_up(self.margins().0, n, false);
+                } else {
+                    self.scroll_down(self.margins().0, n);
+                }
+            }
             (0, 0, b'b') => {
                 for _ in 0..n * usize::from(printed != '\0') {
                     // Each one a character of its own, whatever would join it to the one before.

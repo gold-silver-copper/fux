@@ -1159,12 +1159,22 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
 }
 
 #[test]
-fn a_mark_joins_its_letter_in_a_rows_first_cell_whatever_the_row_goes_on_from() {
+fn a_mark_joins_its_letter_when_a_scroll_above_parts_its_row() {
     // The letter and the cursor stay put while a scroll above changes whether its row goes on
     // from the one above it: the mark is still the letter's (UAX #29, xterm).
     let scrolled = term(4, 3, "abcdefghijk\x1b[1;2r\x1b[3;1Hi\x1b[S\u{301}");
     assert_eq!(scrolled.plain(), "efgh\n\ni\u{301}jk\n");
-    // A move away and back leaves the cursor where the letter left it: the mark is its too.
+    assert_eq!(term(4, 3, "a\x1b[1;2r\x1b[3;1Ha\x1b[T\u{301}").plain(), "\na\na\u{301}\n");
+    // A scroll past the cursor moves the letter away: an equal cell it brings in is not the letter.
+    assert_eq!(term(4, 3, "abcdefghijk\x1b[2;3r\x1b[2;1Hi\x1b[S\u{301}").plain(), "abcd\nijk\n\n");
+    assert_eq!(term(4, 3, "abcda\x1b[Ha\x1b[S\u{301}").plain(), "a\n\n\n");
+    assert_eq!(term(4, 3, "a\r\na\x1b[Ha\x1b[S\u{301}").plain(), "a\n\n\n");
+    assert_eq!(term(4, 3, "a\x1b[2Ha\x1b[T\u{301}").plain(), "\na\na\n");
+    for scroll in ["\n", "\x1bD", "\x1bM"] {
+        let at = if scroll == "\x1bM" { "\x1b[H" } else { "\x1b[3H" };
+        assert_eq!(term(4, 3, &format!("{at} {scroll}\u{301}")).plain(), "\n\n\n", "{scroll:?}");
+    }
+    // A move away and back leaves the cursor where the letter left it: the mark is its too, as before.
     assert_eq!(term(8, 2, "i\x1b[C\x1b[D\u{301}").plain(), "i\u{301}\n\n");
 }
 
