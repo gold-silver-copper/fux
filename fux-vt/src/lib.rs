@@ -1149,9 +1149,12 @@ impl Term {
     /// `has` of its columns being there already): `Row::kept`, the cells gone being those it is
     /// put over and half of a wide character there, or in insert mode those pushed off the row's
     /// end (and the first half of a wide character cut there). Its text cut, the log says so.
+    /// (Only a character of more than one part can lose any, and few are: one printed alone is
+    /// not asked about.)
+    #[cold]
     fn kept<'t>(&mut self, row: usize, col: usize, text: &'t str, wide: bool, has: Option<usize>) -> (&'t str, bool) {
         let (cols, grid) = (self.screen.cols(), &self.screen.buffer().grid);
-        let Some(cells) = grid.get(row).filter(|_| text.chars().nth(1).is_some()) else { return (text, wide) };
+        let Some(cells) = grid.get(row) else { return (text, wide) };
         let tail = |x: usize| usize::from(cells.cells().get(x).is_some_and(Cell::is_tail));
         let (at, end) = match has {
             Some(has) => (col + has, cols.saturating_sub((1 + usize::from(wide)).saturating_sub(has))),
@@ -1194,7 +1197,10 @@ impl Term {
             self.screen.cursor.wrap = false;
         }
         let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
-        let (text, wide) = self.kept(row, col, text, wide, self.insert.then_some(has));
+        let (text, wide) = match text.chars().nth(1) {
+            Some(_) => self.kept(row, col, text, wide, self.insert.then_some(has)),
+            None => (text, wide),
+        };
         let cells = 1 + usize::from(wide);
         let blank = self.blank();
         let mut under = blank;
