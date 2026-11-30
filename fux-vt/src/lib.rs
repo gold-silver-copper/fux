@@ -26,7 +26,8 @@ const HISTORY_FULL: &str = "lines were not kept in history: 4 MiB of it were wai
 /// (Room for an answer to every question about a colour that a viewer asks at its start.)
 const REPLY_MAX: usize = 16 << 10;
 const DROPPED: &str = "an answer to the program was dropped: 16 KiB of answers were waiting";
-/// The most rows kept for the holder (`Term::set_keep_rows`) between two takes.
+/// The most rows kept for the holder (`Term::set_keep_rows`) between two takes: at 500 columns and
+/// 4 KiB of clusters a row, about 66 MB at worst.
 const ROWS_MAX: usize = 4096;
 const ROWS_FULL: &str = "rows were not kept: 4096 were waiting to be taken";
 const ROW_FULL: &str = "a character lost its end: its row had 4 KiB of characters of more than one part";
@@ -305,7 +306,9 @@ pub struct Out {
     pub history: String,
     /// The rows that went to history (whether or not it kept their text), oldest first, each with
     /// whether its line goes on in the next (a line ends too where the next does not go on from
-    /// it, `Row::continues`). Empty unless `Term::set_keep_rows`.
+    /// it, `Row::continues`). Empty unless `Term::set_keep_rows`. A resize hands over the rows it
+    /// pushes up as they are wrapped to the new width. `take` hands them over whatever `over` is;
+    /// past `ROWS_MAX` waiting, the newer rows are dropped (and refused once) until it does.
     pub rows: Vec<(Row, bool)>,
     /// What was dropped for being over a bound, or refused, for the log (each kind once).
     pub refused: Vec<&'static str>,
@@ -741,6 +744,7 @@ impl Term {
     }
 
     /// Keeps each row of the main screen that goes to history, with its cells, in `Out::rows`.
+    /// Turned off, it keeps no more; the rows already waiting are still handed over by `take`.
     pub fn set_keep_rows(&mut self, on: bool) {
         self.keep_rows = on;
     }

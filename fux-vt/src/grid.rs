@@ -182,6 +182,7 @@ impl Row {
         }
     }
 
+    /// The cell at `col`, if the row has that column.
     pub fn cell(&self, col: usize) -> Option<CellRef<'_>> {
         let cell = self.cells.get(col)?;
         let width = match cell.glyph {
@@ -192,6 +193,7 @@ impl Row {
         Some(CellRef { text: self.str(cell), width, style: cell.style })
     }
 
+    /// The row's cells, from its first column.
     pub fn iter(&self) -> impl Iterator<Item = CellRef<'_>> {
         (0..self.cells.len()).filter_map(|col| self.cell(col))
     }
