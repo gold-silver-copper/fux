@@ -4,8 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::{
-    BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Screen, Term,
-    UNDERLINE, Underline, continues, files, with_next,
+    BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Term, UNDERLINE,
+    Underline, continues, files, with_next,
 };
 
 impl Term {
@@ -987,8 +987,7 @@ fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_
     term.feed("\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[4 q\x1b[31m漢x\x1b[m e\u{301}\x1b[2;3H".as_bytes());
     assert_eq!(term.words(), "appcursor paste mousesgr mouse1002");
     let mut back = Term::new(12, 4);
-    files::parse_modes(&mut back.screen, &term.words());
-    assert_eq!(back.words(), term.words());
+    assert_eq!(files::Modes::parse(&term.words()), term.screen.modes());
     // The styled rows, fed row by row, are the same screen.
     for (row, line) in term.styled().lines().enumerate() {
         back.feed(format!("\x1b[{};1H{line}", row + 1).as_bytes());
@@ -1142,9 +1141,8 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
 
 #[test]
 fn a_screen_read_from_nothing_is_one_blank_cell_with_the_cursor_shown() {
-    let screen = files::read_screen("", 0);
-    assert_eq!((screen.rows, screen.cols, screen.cursor_shown), (1, 1, true));
-    assert_eq!((screen.cursor.row, screen.cursor.col, screen.cursor_shape), (0, 0, 0));
+    let screen = files::Shown::read("", 0, "0 0 shown 0", "");
+    assert_eq!((screen.rows.len(), screen.rows[0].len(), screen.cursor, screen.shape), (1, 1, Some((0, 0)), 0));
     assert!(screen.cell_at(0, 0).is_some_and(|cell| cell.ch == ' '));
 }
 
@@ -1271,8 +1269,8 @@ fn a_sequence_with_an_intermediate_byte_too_many_is_none_of_the_ones_known() {
 fn a_styled_row_longer_than_the_widest_pane_is_cut_off_as_at_any_width() {
     for cols in [3, 499, 500, 9999, usize::MAX] {
         let wide = cols.min(500);
-        let screen = files::read_screen(&format!("{}Z\n", "a".repeat(wide)), cols);
-        assert_eq!(screen.cols, wide, "{cols}");
+        let screen = files::Shown::read(&format!("{}Z\n", "a".repeat(wide)), cols, "", "");
+        assert_eq!(screen.rows[0].len(), wide, "{cols}");
         assert_eq!(screen.cell_at(0, wide - 1).map(|cell| cell.ch), Some('a'), "{cols}");
         assert_eq!(screen.cell_at(0, wide), None, "{cols}");
     }
@@ -1343,8 +1341,9 @@ fn a_program_that_asks_about_a_mode_that_is_not_private_is_answered() {
 
 #[test]
 fn in_memory_vt_api_for_external_consumers() {
-    // Screen::default() always has valid positive dimensions (1x1 blank cell).
-    let def = Screen::default();
+    // A screen always has valid positive dimensions (1x1 blank cell at the least).
+    let def = Term::new(0, 0);
+    let def = def.shown();
     assert_eq!((def.cols, def.rows, def.cursor_shown, def.is_alt()), (1, 1, true, false));
     assert_eq!(def.row(0).and_then(|r| r.first()).map(|c| c.ch), Some(' '));
 

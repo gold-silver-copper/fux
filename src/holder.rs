@@ -476,7 +476,7 @@ impl Holder {
         let owed = self.history();
         let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
         // Every file is written when it changes.
-        let words = files::modes(&mut self.term);
+        let words = files::modes(&self.term);
         let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));

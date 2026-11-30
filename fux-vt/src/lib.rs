@@ -405,7 +405,7 @@ enum State {
 }
 
 /// What is shown: the grid, the cursor and the modes. Whoever keeps a terminal reads its own
-/// by reference; a reader of a pane's files has one that `files::read_screen` made of them.
+/// by reference; a reader of a pane's files has what they say (`files::Shown`).
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
@@ -428,30 +428,6 @@ pub struct Screen {
     pub mouse: u16,
     pub mouse_sgr: bool,
     autowrap: bool,
-}
-
-impl Default for Screen {
-    /// One blank cell with the cursor shown: a screen always has at least one row and one column.
-    fn default() -> Self {
-        Screen {
-            cols: 1,
-            rows: 1,
-            grid: vec![vec![Cell::blank(Style::default())]],
-            alt: false,
-            keys: [(0, Vec::new()), (0, Vec::new())],
-            cursor: Cursor::default(),
-            cursor_shown: true,
-            cursor_shape: 0,
-            app_cursor: false,
-            app_keypad: false,
-            paste: false,
-            focus: false,
-            sync: false,
-            mouse: 0,
-            mouse_sgr: false,
-            autowrap: false,
-        }
-    }
 }
 
 /// What whoever keeps a terminal tells it of the world outside it.
@@ -526,20 +502,26 @@ impl Screen {
     }
 
     /// The modes that are one switch: the DEC mode that sets it and answers for it (the keypad's,
-    /// DECNKM, is set by `ESC =` and `ESC >` too), its word in the `modes` file ("": none), where it is kept.
-    fn switches(&mut self) -> [(usize, &'static str, &mut bool); 9] {
+    /// DECNKM, is set by `ESC =` and `ESC >` too), and where it is kept.
+    fn switches(&mut self) -> [(usize, &mut bool); 9] {
         [
-            (1, "appcursor", &mut self.app_cursor),
-            (66, "keypad", &mut self.app_keypad),
-            (2004, "paste", &mut self.paste),
-            (1004, "focus", &mut self.focus),
-            // (Which reports, `mouse1002`, and in what form are two things a program sets apart.)
-            (1006, "mousesgr", &mut self.mouse_sgr),
-            (6, "", &mut self.cursor.origin),
-            (7, "", &mut self.autowrap),
-            (25, "", &mut self.cursor_shown),
-            (2026, "", &mut self.sync),
+            (1, &mut self.app_cursor),
+            (66, &mut self.app_keypad),
+            (2004, &mut self.paste),
+            (1004, &mut self.focus),
+            (1006, &mut self.mouse_sgr),
+            (6, &mut self.cursor.origin),
+            (7, &mut self.autowrap),
+            (25, &mut self.cursor_shown),
+            (2026, &mut self.sync),
         ]
+    }
+
+    /// How input is to be sent to the program (what the `modes` file says).
+    pub fn modes(&self) -> files::Modes {
+        let (app_cursor, app_keypad, paste, focus) = (self.app_cursor, self.app_keypad, self.paste, self.focus);
+        let (mouse, mouse_sgr, keys) = (self.mouse, self.mouse_sgr, self.keys());
+        files::Modes { app_cursor, app_keypad, paste, focus, mouse, mouse_sgr, keys }
     }
 
     /// Whether a character written at the row's end wraps to the next row (mode 7).
@@ -563,7 +545,24 @@ impl Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
         let grid = vec![vec![Cell::blank(Style::default()); cols]; rows];
         Term {
-            screen: Screen { cols, rows, grid: grid.clone(), cursor_shown: true, autowrap: wrap, ..Screen::default() },
+            screen: Screen {
+                cols,
+                rows,
+                grid: grid.clone(),
+                alt: false,
+                keys: [(0, Vec::new()), (0, Vec::new())],
+                cursor: Cursor::default(),
+                cursor_shown: true,
+                cursor_shape: 0,
+                app_cursor: false,
+                app_keypad: false,
+                paste: false,
+                focus: false,
+                sync: false,
+                mouse: 0,
+                mouse_sgr: false,
+                autowrap: wrap,
+            },
             told: Told::default(),
             other: grid,
             top: 0,
@@ -1953,12 +1952,12 @@ impl Term {
                 .switches()
                 .into_iter()
                 .find(|s| s.0 == mode)
-                .map_or(ModeReport::NotRecognized, |s| ModeReport::kept(*s.2)),
+                .map_or(ModeReport::NotRecognized, |s| ModeReport::kept(*s.1)),
         }
     }
 
     fn private_mode(&mut self, mode: usize, on: bool) {
-        self.screen.switches().into_iter().filter(|s| s.0 == mode).for_each(|s| *s.2 = on);
+        self.screen.switches().into_iter().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
         match mode {
             6 => self.move_to(0, 0),
             47 => self.set_alt(on, false),

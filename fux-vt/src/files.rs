@@ -37,9 +37,40 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
 }
 
-/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's
-/// side of `render`): cells and looks, and none of what `parse_modes` says.
-pub fn read_screen(styled: &str, cols: usize) -> Screen {
+/// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its
+/// cursor (`cursor`) and how input is to be sent to its program (`modes`). A reader's side of
+/// `render` and `modes`.
+#[derive(Default)]
+pub struct Shown {
+    /// The cells, with their looks.
+    pub rows: Vec<Vec<Cell>>,
+    /// Where the cursor is, if it is shown: on one of the rows, and inside `cols`.
+    pub cursor: Option<(usize, usize)>,
+    /// Its shape (DECSCUSR's number).
+    pub shape: u8,
+    pub modes: Modes,
+}
+
+impl Shown {
+    pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
+        let rows = read_screen(styled, cols).grid;
+        let mut words = cursor.split_whitespace();
+        let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
+        let (row, col) = (place(), place());
+        let shown = words.next() == Some("shown");
+        let cursor =
+            row.filter(|row| shown && *row < rows.len()).map(|row| (row, col.unwrap_or(0).min(cols.saturating_sub(1))));
+        let shape = words.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
+        Shown { rows, cursor, shape, modes: Modes::parse(modes) }
+    }
+
+    pub fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
+        self.rows.get(row)?.get(col)
+    }
+}
+
+/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells and looks.
+pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
         // The rows are text and colours, as the holder writes them: anything else in a
@@ -70,28 +101,53 @@ pub fn read_screen(styled: &str, cols: usize) -> Screen {
     term.screen
 }
 
+/// How input is to be sent to a program: what a pane's `modes` file says.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    pub paste: bool,
+    /// The program asked to be told when its pane gains and loses the keys (mode 1004).
+    pub focus: bool,
+    /// The mouse reports the program asked for: 0 for none, else 9, 1000, 1002 or 1003; and whether as SGR (1006).
+    pub mouse: u16,
+    pub mouse_sgr: bool,
+    /// The keyboard flags in force (the kitty protocol): what the program on the screen shown asked for.
+    pub keys: u8,
+}
+
+impl Modes {
+    /// The modes that are one word each, in the order they are written.
+    fn switches(&mut self) -> [(&'static str, &mut bool); 5] {
+        [
+            ("appcursor", &mut self.app_cursor),
+            ("keypad", &mut self.app_keypad),
+            ("paste", &mut self.paste),
+            ("focus", &mut self.focus),
+            // (Which reports, `mouse1002`, and in what form are two things a program sets apart.)
+            ("mousesgr", &mut self.mouse_sgr),
+        ]
+    }
+
+    /// The modes `words` says (a reader's side of `modes`).
+    pub fn parse(words: &str) -> Modes {
+        let has = |mode: &str| words.split_whitespace().any(|m| m == mode);
+        let mut modes = Modes::default();
+        modes.switches().into_iter().for_each(|(name, on)| *on = has(name));
+        modes.mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}"))).unwrap_or(0);
+        modes.keys = words.split_whitespace().find_map(|m| m.strip_prefix("keys")?.parse().ok()).unwrap_or(0);
+        modes
+    }
+}
+
 /// How input is to be sent to the program, as words: what the `modes` file says.
-pub fn modes(term: &mut Term) -> String {
-    format_modes(&mut term.screen)
-}
-
-/// Formats a screen's input modes as space-separated words.
-pub fn format_modes(screen: &mut Screen) -> String {
-    let mouse = (screen.mouse != 0).then(|| format!("mouse{}", screen.mouse));
+pub fn modes(term: &Term) -> String {
+    let mut modes = term.screen.modes();
+    let mouse = (modes.mouse != 0).then(|| format!("mouse{}", modes.mouse));
     // And the keyboard flags a program asked for (the kitty protocol), as a number.
-    let keys = (screen.keys() != 0).then(|| format!("keys{}", screen.keys()));
-    let on = screen.switches().into_iter().filter(|s| *s.2 && !s.1.is_empty()).map(|s| s.1.to_string());
+    let keys = (modes.keys != 0).then(|| format!("keys{}", modes.keys));
+    let on = modes.switches().into_iter().filter(|s| *s.1).map(|s| s.0.to_string());
     on.chain(mouse).chain(keys).collect::<Vec<String>>().join(" ")
-}
-
-/// Takes the modes those words say (a reader's side of `format_modes`).
-pub fn parse_modes(screen: &mut Screen, words: &str) {
-    let has = |mode: &str| words.split_whitespace().any(|m| m == mode);
-    screen.switches().into_iter().filter(|s| !s.1.is_empty()).for_each(|(_, name, on)| *on = has(name));
-    screen.mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}"))).unwrap_or(0);
-    // (Whichever screen is shown has the keyboard flags.)
-    let keys = words.split_whitespace().find_map(|m| m.strip_prefix("keys")?.parse().ok()).unwrap_or(0);
-    screen.keys = [(keys, Vec::new()), (keys, Vec::new())];
 }
 
 /// The shell's marks formatted for the `marks` file: `LINE AT KIND [CODE]`.

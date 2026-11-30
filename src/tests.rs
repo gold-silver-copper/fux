@@ -23,7 +23,7 @@ fn a_program_says_how_it_wants_keys_told() {
     let asked = |bytes: &str| {
         let mut term = Term::new(9, 2);
         term.feed(bytes.as_bytes());
-        (String::from_utf8(term.take(0).reply).unwrap(), files::modes(&mut term))
+        (String::from_utf8(term.take(0).reply).unwrap(), files::modes(&term))
     };
     // The protocol's own examples: flags are set, set aside and come back; setting adds or
     // takes bits; going back past the first is no flags; the two screens have their own.
@@ -64,9 +64,8 @@ fn a_program_says_how_it_wants_keys_told() {
     // The flags in force are a word among the modes, and a reader of those words has them.
     for screen in ["", "\x1b[?1049h"] {
         let words = asked(&format!("{screen}\x1b[>5u")).1;
-        let mut reader = crate::term::Screen::default();
-        files::parse_modes(&mut reader, &words);
-        assert!(words.ends_with("keys5") && reader.keys() == 5, "{words}");
+        let reader = files::Modes::parse(&words);
+        assert!(words.ends_with("keys5") && reader.keys == 5, "{words}");
     }
     assert!(!asked("x").1.contains("keys"));
     // The viewer still finds its keys in that protocol's forms, and tells apart what the old forms cannot.

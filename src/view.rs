@@ -5,7 +5,8 @@
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Cell, Color, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files};
+use crate::term::files::{Modes, Shown};
+use crate::term::{Cell, Color, MORE, SIZE_MAX, Style, Term, base64_encode};
 use crate::width::Joiner;
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ struct Pane {
     seen: Option<Stamp>,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
     looked: (Stamp, bool),
-    screen: Screen,
+    screen: Shown,
     /// The size the pane says it has (`size`), if it says one.
     size: (usize, usize),
     state: String,
@@ -865,22 +866,21 @@ impl View {
                 }
             }
             title = Some(pane.title.clone()).filter(|title| !title.is_empty());
-            if pane.screen.cursor_shown && pane.screen.cursor.row < h && pane.screen.cursor.col < w {
-                let (row, col) = (pane.screen.cursor.row + 1, pane.screen.cursor.col + 1);
-                cursor = format!("\x1b[{row};{col}H\x1b[{} q\x1b[?25h", pane.screen.cursor_shape);
+            if let Some((row, col)) = pane.screen.cursor.filter(|(row, col)| *row < h && *col < w) {
+                cursor = format!("\x1b[{};{}H\x1b[{} q\x1b[?25h", row + 1, col + 1, pane.screen.shape);
             }
             // The outer terminal sends cursor and keypad keys the way the program asked for.
-            cursor.push_str(if pane.screen.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
-            cursor.push_str(if pane.screen.app_keypad { "\x1b=" } else { "\x1b>" });
+            cursor.push_str(if pane.screen.modes.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
+            cursor.push_str(if pane.screen.modes.app_keypad { "\x1b=" } else { "\x1b>" });
             // And reports the mouse when, and as far as, a living program asked (always in the SGR form),
             // tells it when this terminal's window gains and loses the keys, and tells keys as it asked
             // (the kitty protocol), if the terminal can.
             if held {
-                if pane.screen.mouse != 0 {
-                    modes.push_str(&format!("\x1b[?{}h\x1b[?1006h", pane.screen.mouse.max(1000)));
+                if pane.screen.modes.mouse != 0 {
+                    modes.push_str(&format!("\x1b[?{}h\x1b[?1006h", pane.screen.modes.mouse.max(1000)));
                 }
-                wants_focus = pane.screen.focus.then(|| directory.clone());
-                keys = pane.screen.keys();
+                wants_focus = pane.screen.modes.focus.then(|| directory.clone());
+                keys = pane.screen.modes.keys;
             }
         }
         self.from = (!resize_pending).then_some(from);
@@ -1015,16 +1015,14 @@ fn put(pane: &Path, bytes: &[u8]) {
 
 /// How a pane's program asks for its input (pastes marked, the mouse, the focus, keys), as its
 /// `modes` file says now: what is typed is sent by this, not by what was last drawn.
-fn asks(directory: &Path) -> Screen {
-    let mut screen = Screen::default();
-    files::parse_modes(&mut screen, &text(&directory.join("modes"), 256));
-    screen
+fn asks(directory: &Path) -> Modes {
+    Modes::parse(&text(&directory.join("modes"), 256))
 }
 
 /// Whether a pane's program asks to be told of keys let go and held (flag 2 of the `keys` word in
 /// `modes`), as the file says now.
 fn releases(directory: &Path) -> bool {
-    asks(directory).keys() & 2 != 0
+    asks(directory).keys & 2 != 0
 }
 
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
@@ -1055,17 +1053,7 @@ impl Pane {
             _ => (0, 0),
         };
         let cols = if self.size.0 == 0 { SIZE_MAX } else { self.size.0 };
-        self.screen = files::read_screen(&styled, cols);
-        files::parse_modes(&mut self.screen, &fact("modes", 256));
-        let cursor = fact("shown/cursor", 64);
-        let mut cursor = cursor.split_whitespace();
-        let mut place = || cursor.next().and_then(|n| n.parse::<usize>().ok());
-        let at = (place(), place());
-        self.screen.cursor_shown = cursor.next() == Some("shown") && at.0.is_some_and(|row| row < self.screen.rows);
-        (self.screen.cursor.row, self.screen.cursor.col) =
-            (at.0.unwrap_or(0).min(self.screen.rows.saturating_sub(1)), at.1.unwrap_or(0).min(cols.saturating_sub(1)));
-        self.screen.cursor_shape =
-            cursor.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
+        self.screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
         self.state = fact("state", 64).trim_end().to_string();
         let title = fact("title", 1024);
         self.title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
