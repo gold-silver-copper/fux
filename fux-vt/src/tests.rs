@@ -474,6 +474,33 @@ fn queries_are_answered_with_nobody_watching() {
 }
 
 #[test]
+fn a_rectangle_checksum_is_the_negated_sum_of_its_characters() {
+    // DECRQCRA, CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y, on a 10x4 screen; each answer is DCS Pid ! ~ XXXX ST.
+    let said = |text: &str| String::from_utf8_lossy(&term(10, 4, text).peek().reply).into_owned();
+    let sum = |pid: &str, hex: &str| format!("\x1bP{pid}!~{hex}\x1b\\");
+    // One blank cell: a space, 0x20, negated in 16 bits is 0x10000 - 0x20 = FFE0. Pid 5 comes back.
+    assert_eq!(said("\x1b[5;1;1;1;1;1*y"), sum("5", "FFE0"));
+    // Top below bottom, or left right of right: ignored, no answer.
+    assert_eq!(said("\x1b[1;1;3;1;2;1*y\x1b[1;1;1;3;1;2*y"), "");
+    // "AB" at row 1: 0x41 + 0x42 = 0x83, and 0x10000 - 0x83 = FF7D. Pp 0, as esctest sends, is the same.
+    assert_eq!(said("AB\x1b[1;1;1;1;1;2*y\x1b[1;0;1;1;1;2*y"), sum("1", "FF7D").repeat(2));
+    // Omitted (and 0) parameters: Pid 0 and the whole screen, "AB" and 38 spaces:
+    // 0x83 + 38 * 0x20 = 0x83 + 0x4C0 = 0x543, and 0x10000 - 0x543 = FABD.
+    assert_eq!(said("AB\x1b[*y\x1b[0;;0;0*y"), sum("0", "FABD").repeat(2));
+    // Past the screen's edge is the edge: the whole screen again.
+    assert_eq!(said("AB\x1b[9;1;1;1;99;99*y"), sum("9", "FABD"));
+    // Origin mode with the region at rows 2-4: row 1 is the screen's row 2, where "C" (0x43) is:
+    // 0x10000 - 0x43 = FFBD. Rows 1-9 are clipped to screen rows 2-4: "C" and 29 spaces,
+    // 0x43 + 29 * 0x20 = 0x43 + 0x3A0 = 0x3E3, and 0x10000 - 0x3E3 = FC1D.
+    let origin = "AB\x1b[2;4r\x1b[?6hC\x1b[1;1;1;1;1;1*y\x1b[1;1;1;1;9;10*y";
+    assert_eq!(said(origin), sum("1", "FFBD") + &sum("1", "FC1D"));
+    // A wide character: U+4E2D in its two cells is 0x10000 - 0x4E2D = B1D3, its second half alone
+    // nothing (0000). U+1F600 is 0x1F600, 0xF600 in 16 bits, and 0x10000 - 0xF600 = 0A00.
+    let wide = "\u{4e2d}\u{1f600}\x1b[1;1;1;1;1;2*y\x1b[2;1;1;2;1;2*y\x1b[3;1;1;3;1;4*y";
+    assert_eq!(said(wide), sum("1", "B1D3") + &sum("2", "0000") + &sum("3", "0A00"));
+}
+
+#[test]
 fn what_fux_is_and_can_do_is_answered_under_its_own_name_and_no_more() {
     let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
     let hex = |text: &str| text.bytes().map(|b| format!("{b:02X}")).collect::<String>();

@@ -1778,6 +1778,33 @@ impl Term {
                 }
                 self.interrupt();
             }
+            // DECRQCRA (DEC STD 070 5-179): the checksum of a rectangle, told in a DECCKSR (5-181).
+            (0, b'*', b'y') => {
+                // Pp is not read. DEC STD 070 makes a Pp of 0 or none mean all page memory, the rectangle
+                // ignored; xterm sums the rectangle whatever Pp is (esctest, written against it, always sends
+                // 0), and that is followed. (There is one page: any other Pp is this one, as DEC's "the
+                // highest page".)
+                // In origin mode rows count from the scroll region's top; past the screen is its edge.
+                let (rows, cols) = (self.screen.rows, self.screen.cols);
+                let off = if self.screen.cursor.origin { self.top } else { 0 };
+                let (top, bottom) =
+                    ((self.arg(2, 1) - 1 + off).min(rows - 1), (self.arg(4, rows) - 1 + off).min(rows - 1));
+                let (left, right) = ((self.arg(3, 1) - 1).min(cols - 1), (self.arg(5, cols) - 1).min(cols - 1));
+                if top > bottom || left > right {
+                    return; // (DEC STD 070: the sequence is ignored)
+                }
+                // DEC STD 070 does not say how the sum is made. As esctest expects of xterm by default (its
+                // --xterm-checksum 0): the characters' codes added in 16 bits and negated, the style left out.
+                // A blank counts as the space it shows, a wide character's second half as nothing.
+                let mut sum = 0u32;
+                for y in top..=bottom {
+                    for cell in (left..=right).filter_map(|x| self.screen.cell_at(y, x)) {
+                        sum = cell.chars().fold(sum, |sum, c| sum.wrapping_add(u32::from(c)));
+                    }
+                }
+                let pid = self.arg(0, 0);
+                self.respond(&format!("\x1bP{pid}!~{:04X}\x1b\\", sum.wrapping_neg() & 0xffff));
+            }
             (0, 0, b'c') => self.respond("\x1b[?62;22c"),
             (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
                 self.respond(&format!("\x1bP>|{}\x1b\\", self.told.name));
