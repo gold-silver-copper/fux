@@ -11,20 +11,32 @@ pub(crate) const CLUSTER_MAX: usize = 128;
 /// of more is kept as its first part alone.
 const ROW_TEXT_MAX: usize = 4096;
 
-/// A cell's text: one character, as its UTF-8 (the length, then up to four bytes), or more
-/// (a cluster), kept in its row's text: where it starts there, and how many bytes it has.
+/// A cell's text: one character, as its UTF-8 (zeros after it), or more (a cluster), kept in its
+/// row's text: where it starts there, and how many bytes it has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Text {
-    Char(u8, [u8; 4]),
+    Char([u8; 4]),
     Cluster(u16, u8),
 }
 
 impl Text {
-    const fn char(c: char) -> Text {
+    fn char(c: char) -> Text {
         let mut bytes = [0; 4];
-        let len = c.encode_utf8(&mut bytes).len() as u8;
-        Text::Char(len, bytes)
+        c.encode_utf8(&mut bytes);
+        Text::Char(bytes)
     }
+}
+
+/// The character `Text::char` wrote (read without asking whether it is UTF-8 again).
+fn decode([lead, b, c, d]: [u8; 4]) -> char {
+    let more = |byte: u8| u32::from(byte & 0x3f);
+    let code = match lead {
+        0..0x80 => u32::from(lead),
+        0xc0..0xe0 => u32::from(lead & 0x1f) << 6 | more(b),
+        0xe0..0xf0 => u32::from(lead & 0xf) << 12 | more(b) << 6 | more(c),
+        _ => u32::from(lead & 7) << 18 | more(b) << 12 | more(c) << 6 | more(d),
+    };
+    char::from_u32(code).unwrap_or('\u{fffd}')
 }
 
 /// What a cell holds: a character one column wide, the first column of one two wide, or the
@@ -60,6 +72,11 @@ impl Cell {
         self.glyph == Glyph::WideTail
     }
 
+    /// Its text is none (the second column of a wide character) or a space.
+    pub fn is_space(&self) -> bool {
+        matches!(self.glyph, Glyph::WideTail | Glyph::Narrow(Text::Char([b' ', 0, 0, 0])))
+    }
+
     /// The first column of a wide character.
     pub fn is_wide(&self) -> bool {
         matches!(self.glyph, Glyph::Wide(_))
@@ -83,8 +100,8 @@ impl Cell {
     /// Its text, a cluster's being in `text` (its row's).
     pub fn str<'a>(&'a self, text: &'a str) -> &'a str {
         let bytes = match &self.glyph {
-            Glyph::Narrow(Text::Char(len, bytes)) | Glyph::Wide(Text::Char(len, bytes)) => {
-                bytes.get(..usize::from(*len))
+            Glyph::Narrow(Text::Char(bytes)) | Glyph::Wide(Text::Char(bytes)) => {
+                bytes.get(..bytes.iter().position(|byte| *byte == 0).unwrap_or(4))
             }
             Glyph::Narrow(Text::Cluster(at, len)) | Glyph::Wide(Text::Cluster(at, len)) => {
                 return text.get(usize::from(*at)..usize::from(*at) + usize::from(*len)).unwrap_or_default();
@@ -112,9 +129,6 @@ pub enum Width {
     Two,
     Tail,
 }
-
-/// A cell taken out of its row, with the text of its cluster (its row's text to it).
-pub(crate) type Loose = (Cell, String);
 
 /// A row: its cells and the text of those that hold more than one character, whether it goes
 /// on from the row above (the text wrapped into it), and which of its cells are gaps (no text:
@@ -147,6 +161,16 @@ impl Row {
         cell.str(&self.text)
     }
 
+    /// Adds the text of `cells`, cells of its own, to `out`.
+    pub fn push_text(&self, cells: &[Cell], out: &mut String) {
+        for cell in cells {
+            match cell.glyph {
+                Glyph::Narrow(Text::Char(bytes)) | Glyph::Wide(Text::Char(bytes)) => out.push(decode(bytes)),
+                _ => out.push_str(self.str(cell)),
+            }
+        }
+    }
+
     pub fn cell(&self, col: usize) -> Option<CellRef<'_>> {
         let cell = self.cells.get(col)?;
         let width = match cell.glyph {
@@ -161,14 +185,16 @@ impl Row {
         (0..self.cells.len()).filter_map(|col| self.cell(col))
     }
 
-    pub fn loose(&self, col: usize) -> Option<Loose> {
-        let mut cell = *self.cells.get(col)?;
-        let mut text = String::new();
-        if let Some(Text::Cluster(at, len)) = cell.text_mut() {
-            text.push_str(self.text.get(usize::from(*at)..usize::from(*at) + usize::from(*len)).unwrap_or_default());
+    /// Cell `col` taken out: if it has a cluster, that is put in `text` (which it then reads from).
+    pub fn take(&self, col: usize, text: &mut String) -> Option<Cell> {
+        let was = self.cells.get(col)?;
+        let mut cell = *was;
+        if let Some(Text::Cluster(at, _)) = cell.text_mut() {
+            text.clear();
+            text.push_str(self.str(was));
             *at = 0;
         }
-        Some((cell, text))
+        Some(cell)
     }
 
     pub fn continues(&self) -> bool {
@@ -204,10 +230,10 @@ impl Row {
     fn keep(&mut self, col: usize, text: &str, whole: bool) -> Option<(Text, usize)> {
         let mut chars = text.chars();
         let first = chars.next().unwrap_or(' ');
-        let one = (Text::char(first), width(first.encode_utf8(&mut [0; 4])));
         if chars.next().is_none() {
-            return Some(one);
+            return Some((Text::char(first), width(text)));
         }
+        let one = (Text::char(first), width(first.encode_utf8(&mut [0; 4])));
         let grows = self.cells.get(col).map(|cell| (cell.text_at(), self.str(cell))).and_then(|(at, old)| {
             (at? + old.len() == self.text.len() && text.starts_with(old)).then_some((at?, old.len()))
         });

@@ -10,7 +10,7 @@ mod grid;
 mod tests;
 pub mod width;
 
-use crate::grid::{CLUSTER_MAX, Cell, Grid, Loose, Margins, Row};
+use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins, Row};
 pub use crate::grid::{CellRef, Width};
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
@@ -311,9 +311,10 @@ pub struct Out {
 
 /// The character printed last, until its cell is moved or written: where the cursor was left, and
 /// the character's place and what was in that cell before (no place, if it found no room).
-#[derive(Clone)]
+/// (What was in that cell reads its cluster's text from `Term::under`.)
+#[derive(Clone, Copy)]
 struct Last {
-    at: Option<(usize, usize, Loose)>,
+    at: Option<(usize, usize, Cell)>,
     cursor: (usize, usize, bool),
     joiner: Joiner,
 }
@@ -533,8 +534,10 @@ pub struct Term {
     insert: bool,
     tabs: Vec<bool>,
     last: char,
-    /// The character printed last, and what the next one needs to know to join it.
+    /// The character printed last, and what the next one needs to know to join it; and the text
+    /// of the cluster that was in its cell, if one was.
     cluster: Option<Last>,
+    under: String,
     /// The marks a shell put at its prompts (OSC 133): where, kind, exit code. The last thousand.
     marks: Vec<(At, MarkKind, Option<u8>)>,
     /// How many marks were before those: the oldest, dropped as more than a thousand came.
@@ -664,6 +667,7 @@ impl Term {
             tabs: (0..SIZE_MAX).map(|c| c % 8 == 0).collect(),
             last: '\0',
             cluster: None,
+            under: String::new(),
             marks: Vec::new(),
             dropped: 0,
             tail: Tail::default(),
@@ -1061,7 +1065,7 @@ impl Term {
 
     /// Forgets the character printed last if its cell is one of `cells`, in reading order.
     fn forget(&mut self, cells: std::ops::Range<(usize, usize)>) {
-        self.cluster.take_if(|last| last.at.as_ref().is_some_and(|(row, col, _)| cells.contains(&(*row, *col))));
+        self.cluster.take_if(|last| last.at.is_some_and(|(row, col, _)| cells.contains(&(row, col))));
     }
 
     /// The character printed last, while text goes on from it: the cursor is where that left it (a
@@ -1079,26 +1083,25 @@ impl Term {
         let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
         let mut bytes = [0; 4];
         let text: &str = c.encode_utf8(&mut bytes);
+        let columns = width(text);
         if joiner.joins(c) {
             self.join(c);
-        } else if width(text) == 0 {
+        } else if columns == 0 {
             // A mark or a joiner with nothing to go on: it has no place on a screen.
             self.cluster = None;
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
             (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
-            self.place(text, self.screen.cursor.style, width(text) == 2, 0);
+            self.place(text, self.screen.cursor.style, columns == 2, 0);
         }
         // What the next character must find to go on from this one.
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
-        if let Some(last) = &mut self.cluster {
-            (last.cursor, last.joiner) = (here, joiner);
-        }
+        self.cluster = self.cluster.map(|last| Last { cursor: here, joiner, ..last });
     }
 
     /// Adds `c` to the character printed last: it is the same cluster (UAX #29).
     fn join(&mut self, c: char) {
-        let Some((row, col, under)) = self.cluster.as_ref().and_then(|last| last.at.clone()) else { return };
+        let Some((row, col, under)) = self.cluster.and_then(|last| last.at) else { return };
         let (cols, autowrap) = (self.screen.cols(), self.screen.autowrap);
         let Some((cells, cell)) = self.screen.buffer().grid.get(row).and_then(|row| Some((row, row.cells().get(col)?)))
         else {
@@ -1117,12 +1120,11 @@ impl Term {
             }
             if col + 2 > cols {
                 // It leaves the row's last cell as it found it.
-                self.grid().put(row, col, under.0.str(&under.1), under.0.style, false);
+                let under = (under.str(&self.under).to_owned(), under.style);
+                self.grid().put(row, col, &under.0, under.1, false);
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col, false);
-            if let Some(last) = &mut self.cluster {
-                last.at = None;
-            }
+            self.cluster = self.cluster.map(|last| Last { at: None, ..last });
             self.place(&grown, style, true, 1);
         } else if !self.grid().put(row, col, &grown, style, true) {
             self.refuse("a character lost its end: its row had 4 KiB of characters of more than one part");
@@ -1159,7 +1161,7 @@ impl Term {
         let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
         let cells = 1 + usize::from(wide);
         let blank = self.blank();
-        let mut under: Loose = (blank, String::new());
+        let mut under = blank;
         if self.insert {
             // (The marks after it go with their cells, as when CSI @ makes the room.)
             self.shift(row, col + has, cells.saturating_sub(has), true, col + 1);
@@ -1173,13 +1175,15 @@ impl Term {
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
-            let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.loose(col));
-            under = was.filter(|was| !was.0.is_tail() && !self.insert).unwrap_or(under);
+            let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
+            under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
             if half(&self.screen, col + cells) {
                 self.grid().fill(row, col + cells..col + cells + 1, blank);
             }
             // (Its second column is a blank if its text has no room in the row but its first character, which is narrow.)
-            self.grid().fill(row, col + 1..col + cells, blank);
+            if wide {
+                self.grid().fill(row, col + 1..col + 2, blank);
+            }
             self.grid().put(row, col, text, style, false);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
@@ -1249,7 +1253,7 @@ impl Term {
         self.mark_texts(0..usize::MAX);
         let blank = Cell::blank(Style::default());
         let alt = self.screen.is_alt();
-        let last = self.going_on().and_then(|last| last.at.clone()).filter(|_| !alt);
+        let last = self.going_on().and_then(|last| last.at).filter(|_| !alt);
         let (main, cut) = (&mut self.screen.main.grid, &mut self.screen.alt.grid);
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
@@ -1258,7 +1262,7 @@ impl Term {
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
         let mut places = vec![if alt { saved } else { cursor }, saved];
-        places.push(last.as_ref().map_or(cursor, |(row, col, _)| (*row, *col, false)));
+        places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
         let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
@@ -1314,10 +1318,8 @@ impl Term {
             // The character printed last is where it was in the text: what comes next may join it.
             let (at_row, at_col) = fit(at(2));
             let place = last.filter(|_| at(2).0 >= up).map(|(.., under)| (at_row, at_col, under));
-            self.cluster = match (self.cluster.take(), place) {
-                (Some(last), Some(place)) => Some(Last { at: Some(place), cursor: here, ..last }),
-                _ => None,
-            };
+            self.cluster =
+                self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
         }
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);

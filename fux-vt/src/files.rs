@@ -143,10 +143,9 @@ pub fn marks(term: &Term) -> String {
 
 /// The text of `cells`, cells of `row` (`Row::text`): a wrapped row keeps its trailing spaces.
 pub(crate) fn row_text(row: &Row, cells: &[Cell], goes_on: bool, out: &mut String) {
-    let blank = |cell: &Cell| matches!(row.str(cell), "" | " ");
     let used =
-        if goes_on { cells.len() } else { cells.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1) };
-    out.extend(cells.iter().take(used).map(|cell| row.str(cell)));
+        if goes_on { cells.len() } else { cells.iter().rposition(|cell| !cell.is_space()).map_or(0, |last| last + 1) };
+    row.push_text(cells.get(..used).unwrap_or_default(), out);
 }
 
 fn text(grid: &[Row]) -> String {

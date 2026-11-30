@@ -101,6 +101,11 @@ fn columns(class: u16) -> usize {
 /// The columns of a cluster: those of its characters added up, two at most, and two if U+FE0F
 /// asks an emoji for its picture. None if it starts with what cannot start one on a screen.
 pub fn width(cluster: &str) -> usize {
+    // (One ASCII character that is no control is one column, as the table says: asked for every
+    // character printed, it is not looked up.)
+    if let [b' '..=b'~'] = cluster.as_bytes() {
+        return 1;
+    }
     let mut rest = cluster.chars();
     let Some(first) = rest.next().map(class) else { return 0 };
     if matches!(first & KIND, CR | LF | CONTROL) || (matches!(first & KIND, EXTEND | JOINER) && columns(first) == 0) {
