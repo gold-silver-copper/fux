@@ -1790,6 +1790,7 @@ impl Term {
                 let (top, bottom) =
                     ((self.arg(2, 1) - 1 + off).min(rows - 1), (self.arg(4, rows) - 1 + off).min(rows - 1));
                 let (left, right) = ((self.arg(3, 1) - 1).min(cols - 1), (self.arg(5, cols) - 1).min(cols - 1));
+                // Clamped first, compared after (DEC is silent on the order): Pt past the page is its last row.
                 if top > bottom || left > right {
                     return; // (DEC STD 070: the sequence is ignored)
                 }

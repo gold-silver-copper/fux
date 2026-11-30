@@ -184,11 +184,11 @@ DECDSRTests.test_DECDSR_DSRPrinterPort	fail	not implemented: DEC's device status
 DECDSRTests.test_DECDSR_DSRUDKLocked	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
 DECDSRTests.test_DECDSR_LocatorType	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
 
-# Identity: fux-vt tells its own (DA ?62;22c, DA2 >70;0;0c); esctest wants xterm's.
-DA2Tests.test_DA2_0	fail	xterm-only: xterm's identity (DA as a VT420, ?64 and its list; DA2 terminal id 41)
-DA2Tests.test_DA2_NoParameter	fail	xterm-only: xterm's identity (DA as a VT420, ?64 and its list; DA2 terminal id 41)
-DATests.test_DA_0	fail	xterm-only: xterm's identity (DA as a VT420, ?64 and its list; DA2 terminal id 41)
-DATests.test_DA_NoParameter	fail	xterm-only: xterm's identity (DA as a VT420, ?64 and its list; DA2 terminal id 41)
+# Identity: fux-vt tells its own (DA ?62;22c, DA2 >70;0;0c); esctest, at --max-vt-level=4, wants a VT420 (?64, DA2 id 41).
+DA2Tests.test_DA2_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DA2Tests.test_DA2_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DATests.test_DA_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DATests.test_DA_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
 
 # Other functions fux-vt does not have.
 DECIDTests.test_DECID_Basic	fail	not implemented: DECID (ESC Z; DEC STD 070 chapter 3: a primary DA at levels 1 and 2)
@@ -269,8 +269,8 @@ XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroHeight	fail	xterm-only: windo
 XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
 
 # esctest's expectations of xterm's own bugs.
-DECSEDTests.test_DECSED_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it passes
-DECSELTests.test_DECSEL_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it passes
+DECSEDTests.test_DECSED_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
+DECSELTests.test_DECSEL_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
 
 # esctest's own known xterm bugs: esctest expects them of xterm and reports "fails as expected".
 APCTests.test_APC_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.

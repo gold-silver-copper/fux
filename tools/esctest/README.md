@@ -19,17 +19,25 @@ Other options: `--jobs N` (the default is 8 or the number of CPUs, whichever is 
 a regular expression that keeps only the tests it matches. Each test's esctest log is in `DIR/logs`.
 
 A run fails (exit 1) when any test's outcome differs from `expected.txt`, in either direction: a test that
-now passes must leave the file too. So the file is never stale.
+now passes must leave the file too. So the file is never stale. It also fails when a test hangs or errs (see
+below), whatever the file says, and when no test matches the regular expression.
+
+CI runs it with `--jobs $(nproc)`: with esctest's 1 s timeout, more jobs than CPUs could make a late answer
+look like a missing one.
 
 ## expected.txt
 
 There is one line per test that does not pass: `NAME<TAB>OUTCOME<TAB>REASON`. Comment lines (`#`) group the
 lines by family. The OUTCOME is one of these:
-- `fail`: esctest failed the test, or it waited for an answer that never came ("Timeout waiting to read").
+- `fail`: in the test itself (not in esctest's reset), an assertion failed, esctest waited for an answer that
+  never came ("Timeout waiting to read"), or esctest's known xterm bug did not show ("Should have failed").
 - `knownbug`: esctest expects xterm to fail this test and says "fails as expected".
 - `skip`: the test needs a higher VT level.
-- `hang`: the test took more than a minute.
-- `error`: the log has no result.
+
+Two more outcomes are never accepted: a run with either fails, and `--update` will not write it.
+- `hang`: the test took more than a minute, or fux-vt did not exit within 5 s of its input ending.
+- `error`: any other exception, or one in esctest's reset; fux-vt or esctest exited non-zero (a panic, say);
+  or esctest did not run to its summary.
 
 The REASON starts with one of these:
 - `not implemented: <family>`: fux-vt does not have the function. By DEC STD 070 3.5.1.3, a function that is
@@ -40,6 +48,10 @@ The REASON starts with one of these:
 - `esctest: <reason>`: esctest's own note about xterm's known bug.
 
 DEC STD 070 and ECMA-48 decide. xterm decides only where they say nothing.
+
+Departures that no esctest failure shows:
+- DECRQCRA's Pp is not read: the rectangle is always summed. DEC STD 070 5-179 says a Pp of 0 means all of
+  page memory, the rectangle ignored; esctest, like xterm, sends Pp=0 with a rectangle and wants its sum.
 
 ## Updating it
 

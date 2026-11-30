@@ -17,6 +17,11 @@ URL = f"https://github.com/ThomasDickey/esctest2/archive/{COMMIT}.tar.gz"
 OPTIONS = ["--expected-terminal=xterm", "--max-vt-level=4", "--timeout=1", "--xterm-reverse-wrap=383"]
 REASONS = ("not implemented: ", "departure: ", "xterm-only: ", "bug: ", "esctest: ")
 HANG = 60  # seconds a test may take before it counts as a hang
+# The exceptions that are a test's result: an assertion failed, a reply never came, or esctest's known
+# xterm bug did not show. Any other exception, or one in esctest's reset(), is an error.
+FAILURES = ("esctypes.TestFailure: ", "esctypes.ChecksumException: ", "esctypes.BadResponse: ",
+            "esctypes.InternalError: Timeout waiting to read.", "esctypes.InternalError: Should have failed")
+OUTCOMES = ("fail", "knownbug", "skip")  # the ones expected.txt may give; hang and error always fail a run
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(HERE, "..", "..", "target")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "fux-esctest")
@@ -57,14 +62,12 @@ def one(suite, vtpipe, logs, name):
     with open(log + ".err", "wb") as err:
         test = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=err, cwd=logs, start_new_session=True,
                                 env=dict(os.environ, TERM="xterm"))
+        vt = subprocess.Popen([vtpipe, "80", "25"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                              bufsize=0)
     os.close(slave)
-    vt = subprocess.Popen([vtpipe, "80", "25"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-    start, hung = time.monotonic(), False
+    start, outcome = time.monotonic(), None
     try:
-        while True:
-            if time.monotonic() - start > HANG:
-                hung = True
-                break
+        while time.monotonic() - start <= HANG:
             ready, _, _ = select.select([master, vt.stdout], [], [], 0.5)
             if master in ready:
                 try:  # (EIO: esctest is gone; a broken pipe: fux-vt is)
@@ -79,6 +82,9 @@ def one(suite, vtpipe, logs, name):
                 if not data:
                     break
                 os.write(master, data)
+        else:
+            outcome = "hang"
+        outcome = outcome or ended(vt, test)
     finally:
         for process in (test, vt):
             process.kill()
@@ -90,14 +96,32 @@ def one(suite, vtpipe, logs, name):
                 pass
         os.close(master)
     text = open(log, errors="replace").read() if os.path.exists(log) else ""
-    if hung:
-        return name, "hang"
-    if f"*** TEST {name} FAILED" in text:
-        return name, "fail"
+    if outcome:
+        return name, outcome
+    if not re.search(r"^\*\*\* \d+ tests? passed, ", text, re.M):  # esctest's summary: it ran to its end
+        return name, "error"
+    if f"*** TEST {name} FAILED:" in text:
+        failure = text.split(f"*** TEST {name} FAILED:", 1)[1]
+        trace = failure.rsplit("Traceback (most recent call last):", 1)[-1].splitlines()[1:]
+        raised = next((line for line in trace if line and not line[0].isspace()), "")
+        return name, "fail" if raised.startswith(FAILURES) and ", in reset\n" not in failure else "error"
     for mark, outcome in (("Fails as expected", "knownbug"), ("Skipped because", "skip"), ("Passed.", "pass")):
         if mark in text:
             return name, outcome
     return name, "error"
+
+
+def ended(vt, test):
+    """Once esctest is done: None if fux-vt, told its input ended, and esctest both exit cleanly within 5 s;
+    else hang or error (a panic, say)."""
+    vt.stdin.close()
+    for process in (vt, test):
+        try:
+            if process.wait(timeout=5) != 0:
+                return "error"
+        except subprocess.TimeoutExpired:
+            return "hang"
+    return None
 
 
 def read_expected(path):
@@ -108,8 +132,9 @@ def read_expected(path):
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if len(fields) != 3 or not fields[2].startswith(REASONS) or fields[0] in expected:
-            bad.append(f"expected.txt:{number}: not NAME<TAB>OUTCOME<TAB>REASON with a known reason, once: {line}")
+        if len(fields) != 3 or fields[1] not in OUTCOMES or not fields[2].startswith(REASONS) \
+                or fields[0] in expected:
+            bad.append(f"expected.txt:{number}: not NAME<TAB>OUTCOME<TAB>REASON with a known kind, once: {line}")
         if len(fields) == 3:
             expected[fields[0]] = (fields[1], fields[2])
     return expected, bad
@@ -145,6 +170,9 @@ def main():
     suite = fetch(os.path.abspath(args.cache))
     names = subprocess.run([sys.executable, "-I", "-B", "-c", LIST, suite], capture_output=True, text=True, check=True)
     names = [name for name in names.stdout.split() if re.search(args.only, name)]
+    if not names:
+        print(f"no test matches {args.only!r}")
+        return 1
     logs = os.path.join(os.path.abspath(args.cache), "logs")
     shutil.rmtree(logs, ignore_errors=True)
     os.makedirs(logs)
@@ -155,7 +183,13 @@ def main():
     for outcome in actual.values():
         counts[outcome] = counts.get(outcome, 0) + 1
     print(f"{len(actual)} tests:", ", ".join(f"{n} {o}" for o, n in sorted(counts.items())))
+    broken = sorted(name for name, outcome in actual.items() if outcome in ("hang", "error"))
+    for name in broken:
+        print(f"{name}: {actual[name]}, never accepted (log: {os.path.join(logs, name)}.log)")
     path = os.path.join(HERE, "expected.txt")
+    if broken:
+        print(f"{len(broken)} tests hung or broke" + ("; expected.txt left as it was" if args.update else ""))
+        return 1
     if args.update:
         update(path, actual)
     expected, problems = read_expected(path)
