@@ -10,7 +10,7 @@ mod grid;
 mod tests;
 pub mod width;
 
-use crate::grid::{Grid, Row};
+use crate::grid::{Grid, Margins, Row};
 use crate::width::{Joiner, plain, spread, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -552,8 +552,7 @@ impl Default for Told {
 pub struct Term {
     screen: Screen,
     told: Told,
-    top: usize,
-    bottom: usize,
+    margins: Margins,
     insert: bool,
     tabs: Vec<bool>,
     last: char,
@@ -689,8 +688,7 @@ impl Term {
                 autowrap: wrap,
             },
             told: Told::default(),
-            top: 0,
-            bottom: rows - 1,
+            margins: Margins::full(rows),
             insert: false,
             tabs: (0..SIZE_MAX).map(|c| c % 8 == 0).collect(),
             last: '\0',
@@ -729,7 +727,7 @@ impl Term {
 
     /// The scroll region: its first and last rows, from 0 (DECSTBM).
     pub fn margins(&self) -> (usize, usize) {
-        (self.top, self.bottom)
+        (self.margins.top(), self.margins.bottom())
     }
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.
@@ -1020,12 +1018,12 @@ impl Term {
 
     /// Moves rows `from..=bottom` up by `n`, blank rows coming in below.
     fn scroll_up(&mut self, from: usize, n: usize, wrapping: bool) {
-        let n = n.min(self.bottom + 1 - from.min(self.bottom));
+        let bottom = self.margins.bottom();
+        let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
         let kept = from == 0 && !self.screen.is_alt();
         // A mark on a row that goes into history is from then on a place in the text; on a row
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
-        let bottom = self.bottom;
         if kept {
             self.settle();
             // (Asked first: a flood scrolls two million times past no mark.)
@@ -1067,7 +1065,7 @@ impl Term {
         if !kept {
             self.parts(from);
         }
-        self.parts(self.bottom + 1);
+        self.parts(self.margins.bottom() + 1);
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }
@@ -1075,9 +1073,9 @@ impl Term {
 
     /// Moves rows `from..=bottom` down by `n`, blank rows coming in at `from`.
     fn scroll_down(&mut self, from: usize, n: usize) {
-        let n = n.min(self.bottom + 1 - from.min(self.bottom));
+        let (bottom, cols) = (self.margins.bottom(), self.screen.cols());
+        let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
-        let (bottom, cols) = (self.bottom, self.screen.cols());
         self.move_marks(|row, col| match row {
             row if row < from || row > bottom => (row, col),
             row if row + n > bottom => (bottom, cols),
@@ -1090,13 +1088,13 @@ impl Term {
         (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
         // Rows have new neighbours at both ends of what moved.
         self.parts(from + n);
-        self.parts(self.bottom + 1);
+        self.parts(self.margins.bottom() + 1);
     }
 
     fn linefeed(&mut self, wrapping: bool) {
         self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.bottom {
-            self.scroll_up(self.top, 1, wrapping);
+        if self.screen.cursor.row == self.margins.bottom() {
+            self.scroll_up(self.margins.top(), 1, wrapping);
         } else if self.screen.cursor.row + 1 < self.screen.rows() {
             self.screen.cursor.row += 1;
         }
@@ -1104,15 +1102,15 @@ impl Term {
 
     fn reverse_linefeed(&mut self) {
         self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.top {
-            self.scroll_down(self.top, 1);
+        if self.screen.cursor.row == self.margins.top() {
+            self.scroll_down(self.margins.top(), 1);
         } else {
             self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
         }
     }
 
     fn move_to(&mut self, row: usize, col: usize) {
-        let (low, high) = if self.screen.cursor.origin { (self.top, self.bottom) } else { (0, self.screen.rows() - 1) };
+        let (low, high) = if self.screen.cursor.origin { self.margins() } else { (0, self.screen.rows() - 1) };
         self.screen.cursor.row = (low + row).min(high);
         self.screen.cursor.col = col.min(self.screen.cols() - 1);
         self.screen.cursor.wrap = false;
@@ -1206,7 +1204,7 @@ impl Term {
                 }
                 (self.screen.cursor.col, has) = (0, 0);
                 self.linefeed(true);
-                wrapped = row == self.bottom || row + 1 < self.screen.rows();
+                wrapped = row == self.margins.bottom() || row + 1 < self.screen.rows();
             } else if wide {
                 return; // No room and no wrapping: it is dropped, as xterm drops it.
             }
@@ -1376,7 +1374,7 @@ impl Term {
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }
-        (self.top, self.bottom) = (0, rows.saturating_sub(1));
+        self.margins = Margins::full(rows);
         self.settle();
         let screen = |at: At| match at {
             At::Text(line, bytes) => self.screen_place(line, bytes).map_or(at, |(row, col)| At::Screen(row, col)),
@@ -1579,7 +1577,7 @@ impl Term {
                 self.erase((0, 0), (self.screen.rows() - 1, self.screen.cols()));
                 self.fill(Cell { ch: 'E', ..Cell::blank(Style::default()) });
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
-                (self.top, self.bottom, self.screen.cursor.origin) = (0, self.screen.rows() - 1, false);
+                (self.margins, self.screen.cursor.origin) = (Margins::full(self.screen.rows()), false);
                 self.move_to(0, 0);
             }
             _ => {}
@@ -1608,7 +1606,7 @@ impl Term {
                 Style::colour(&mut body, 50, style.ul, true);
                 body + "m"
             }
-            b"r" => format!("{};{}r", self.top + 1, self.bottom + 1),
+            b"r" => format!("{};{}r", self.margins.top() + 1, self.margins.bottom() + 1),
             b" q" => format!("{} q", self.screen.cursor_shape.number()),
             _ => return self.respond("\x1bP0$r\x1b\\"),
         };
@@ -1856,7 +1854,7 @@ impl Term {
                 self.shift(row, col, n, last == b'@', col);
                 self.screen.cursor.wrap = false;
             }
-            (0, 0, b'L' | b'M') if (self.top..=self.bottom).contains(&row) => {
+            (0, 0, b'L' | b'M') if (self.margins.top()..=self.margins.bottom()).contains(&row) => {
                 if last == b'L' {
                     self.scroll_down(row, n);
                 } else {
@@ -1864,8 +1862,8 @@ impl Term {
                 }
                 self.move_to_col(0);
             }
-            (0, 0, b'S') => self.scroll_up(self.top, n, false),
-            (0, 0, b'T') => self.scroll_down(self.top, n),
+            (0, 0, b'S') => self.scroll_up(self.margins.top(), n, false),
+            (0, 0, b'T') => self.scroll_down(self.margins.top(), n),
             (0, 0, b'b') => {
                 for _ in 0..n * usize::from(printed != '\0') {
                     // Each one a character of its own, whatever would join it to the one before.
@@ -1882,7 +1880,7 @@ impl Term {
                 // highest page".)
                 // In origin mode rows count from the scroll region's top; past the screen is its edge.
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                let off = if self.screen.cursor.origin { self.top } else { 0 };
+                let off = if self.screen.cursor.origin { self.margins.top() } else { 0 };
                 let (top, bottom) =
                     ((self.arg(2, 1) - 1 + off).min(rows - 1), (self.arg(4, rows) - 1 + off).min(rows - 1));
                 let (left, right) = ((self.arg(3, 1) - 1).min(cols - 1), (self.arg(5, cols) - 1).min(cols - 1));
@@ -1926,7 +1924,7 @@ impl Term {
             (0, 0, b'n') => match self.arg(0, 0) {
                 5 => self.respond("\x1b[0n"),
                 6 => {
-                    let row = if self.screen.cursor.origin { row.saturating_sub(self.top) } else { row };
+                    let row = if self.screen.cursor.origin { row.saturating_sub(self.margins.top()) } else { row };
                     self.respond(&format!("\x1b[{};{}R", row + 1, col + 1));
                 }
                 _ => {}
@@ -1946,7 +1944,7 @@ impl Term {
                 (self.insert, self.screen.autowrap, self.screen.cursor_shown) = (false, true, true);
                 let Modes { paste, focus, .. } = self.screen.modes;
                 self.screen.modes = Modes { paste, focus, ..Modes::default() };
-                (self.top, self.bottom) = (0, self.screen.rows() - 1);
+                self.margins = Margins::full(self.screen.rows());
                 // (The cursor stays where it is, and is otherwise as it starts.)
                 let Cursor { row, col, wrap, .. } = self.screen.cursor;
                 self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
@@ -1958,9 +1956,9 @@ impl Term {
                 }
             }
             (0, 0, b'r') => {
-                let (top, bottom) = (n - 1, self.arg(1, self.screen.rows()).min(self.screen.rows()) - 1);
-                if top < bottom {
-                    (self.top, self.bottom) = (top, bottom);
+                let rows = self.screen.rows();
+                if let Some(margins) = Margins::new(n - 1, self.arg(1, rows).min(rows) - 1, rows) {
+                    self.margins = margins;
                     self.move_to(0, 0);
                 }
             }
@@ -2026,11 +2024,12 @@ impl Term {
 
     fn move_rows(&mut self, n: usize, down: bool) {
         // The cursor stops at the scroll region's edge, unless it is already past it.
+        let (top, bottom) = self.margins();
         self.screen.cursor.row = if down {
-            let limit = if self.screen.cursor.row <= self.bottom { self.bottom } else { self.screen.rows() - 1 };
+            let limit = if self.screen.cursor.row <= bottom { bottom } else { self.screen.rows() - 1 };
             self.screen.cursor.row.saturating_add(n).min(limit)
         } else {
-            let limit = if self.screen.cursor.row >= self.top { self.top } else { 0 };
+            let limit = if self.screen.cursor.row >= top { top } else { 0 };
             self.screen.cursor.row.saturating_sub(n).max(limit)
         };
         self.screen.cursor.wrap = false;

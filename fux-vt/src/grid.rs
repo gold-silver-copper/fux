@@ -1,5 +1,5 @@
 //! A screen's cells, row by row: each row as wide as the screen, and with what its line is
-//! beyond its cells.
+//! beyond its cells; and the rows that scroll.
 
 use crate::Cell;
 use std::ops::{Deref, Range, RangeInclusive};
@@ -155,5 +155,33 @@ impl Deref for Grid {
     type Target = [Row];
     fn deref(&self) -> &[Row] {
         &self.rows
+    }
+}
+
+/// The scroll region (DECSTBM): its first and last rows, from 0. One set is two rows at least and
+/// on the screen (`top < bottom < rows`); else it is the whole screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Margins {
+    top: usize,
+    bottom: usize,
+}
+
+impl Margins {
+    /// The whole screen, of `rows` rows.
+    pub(crate) fn full(rows: usize) -> Margins {
+        Margins { top: 0, bottom: rows.saturating_sub(1) }
+    }
+
+    /// Rows `top` to `bottom` of a screen of `rows`, if they are a region.
+    pub(crate) fn new(top: usize, bottom: usize, rows: usize) -> Option<Margins> {
+        (top < bottom && bottom < rows).then_some(Margins { top, bottom })
+    }
+
+    pub(crate) fn top(self) -> usize {
+        self.top
+    }
+
+    pub(crate) fn bottom(self) -> usize {
+        self.bottom
     }
 }

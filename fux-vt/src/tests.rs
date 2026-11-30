@@ -1523,3 +1523,17 @@ fn each_screen_keeps_its_own_saved_cursor_and_keyboard_flags_across_switches() {
     term.feed(b"\x1b[?1047l\x1b8");
     assert_eq!((at(term.shown().cursor()), term.shown().modes().keys), ((1, 2), 1));
 }
+
+#[test]
+fn a_scroll_region_is_two_rows_on_the_screen_and_the_whole_screen_after_a_resize() {
+    let mut term = term(5, 6, "\x1b[2;4r");
+    assert_eq!(term.margins(), (1, 3));
+    for not_one in ["\x1b[3;3r", "\x1b[4;2r", "\x1b[7;9r"] {
+        term.feed(not_one.as_bytes());
+        assert_eq!(term.margins(), (1, 3));
+    }
+    term.feed(b"\x1b[5;99r");
+    assert_eq!(term.margins(), (4, 5));
+    term.resize(5, 8);
+    assert_eq!(term.margins(), (0, 7));
+}
