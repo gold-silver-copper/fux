@@ -1595,17 +1595,130 @@ fn every_cell_is_as_wide_as_its_text_and_a_wide_one_has_its_second_column() {
         if next(20) == 0 {
             term.resize(1 + next(9), 1 + next(4));
         }
-        for row in term.screen.main.grid.iter().chain(term.screen.alt.grid.iter()) {
-            let cells = row.cells();
-            assert!(!cells.last().is_some_and(Cell::is_wide), "{step}");
-            for (x, cell) in cells.iter().enumerate() {
-                let lead = x.checked_sub(1).and_then(|x| cells.get(x)).is_some_and(Cell::is_wide);
-                assert_eq!(cell.is_tail(), lead, "{step}");
-                let columns = if cell.is_tail() { 0 } else { 1 + usize::from(cell.is_wide()) };
-                assert_eq!(crate::width::width(row.str(cell)), columns, "{step} {:?}", row.str(cell));
-            }
+        sound(&term, step);
+    }
+}
+
+/// Every cell is as wide as its text, and a wide one has its second column.
+fn sound(term: &Term, step: usize) {
+    for row in term.screen.main.grid.iter().chain(term.screen.alt.grid.iter()) {
+        let cells = row.cells();
+        assert!(!cells.last().is_some_and(Cell::is_wide), "{step}");
+        for (x, cell) in cells.iter().enumerate() {
+            let lead = x.checked_sub(1).and_then(|x| cells.get(x)).is_some_and(Cell::is_wide);
+            assert_eq!(cell.is_tail(), lead, "{step}");
+            let columns = if cell.is_tail() { 0 } else { 1 + usize::from(cell.is_wide()) };
+            assert_eq!(crate::width::width(row.str(cell)), columns, "{step} {:?}", row.str(cell));
         }
     }
+}
+
+#[test]
+fn a_rows_room_cuts_a_characters_text_only_where_the_log_says_so() {
+    // The same steps on a row with little room and on one with all it needs: a step that
+    // leaves them apart is one the log tells of. (A step told of, the second is the first again.)
+    let long = format!("e{}", "\u{301}".repeat(40));
+    let bits = [long.as_str(), &long, &long, "\u{2764}", "\u{2764}\u{fe0f}", "\x1b[99G\u{2764}", "\u{fe0f}", "\u{301}"];
+    let more =
+        ["日", "a", "\x1b[4h", "\x1b[4l", "\x1b[H", "\x1b[2;3H", "\r", "\r\n", "\x1b[2@", "\x1b[3P", "\x1b[K", "\x08"];
+    let bits: Vec<&str> = bits.into_iter().chain(more).collect();
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let step = |term: &mut Term, room: usize, &(bit, size): &(usize, Option<(usize, usize)>)| {
+        crate::grid::ROW_ROOM.set(room);
+        term.feed(bits[bit].as_bytes());
+        if let Some((cols, rows)) = size {
+            term.resize(cols, rows);
+        }
+        term.take(0).refused.iter().any(|why| why.contains("4 KiB"))
+    };
+    let seen = |term: &Term| {
+        let rows = term.screen.main.grid.iter().chain(term.screen.alt.grid.iter());
+        let cells = rows.map(|row| row.iter().map(|cell| (cell.text.to_owned(), cell.width)).collect::<Vec<_>>());
+        (cells.collect::<Vec<_>>(), term.screen.cursor.place(), term.screen.cursor.wrap)
+    };
+    let (mut small, mut all, mut steps, mut told) = (Term::new(7, 3), Term::new(7, 3), Vec::new(), 0);
+    for n in 0..3000 {
+        steps.push((next(bits.len()), (next(25) == 0).then(|| (2 + next(8), 1 + next(4)))));
+        let last = steps.last().unwrap();
+        let cut = step(&mut small, 200, last);
+        step(&mut all, 4096, last);
+        sound(&small, n);
+        if cut {
+            told += 1;
+            all = Term::new(7, 3);
+            steps.iter().for_each(|done| _ = step(&mut all, 200, done));
+        }
+        assert_eq!(seen(&small), seen(&all), "{n}: {:?}", steps.iter().map(|s| (bits[s.0], s.1)).collect::<Vec<_>>());
+    }
+    crate::grid::ROW_ROOM.set(4096);
+    assert!(told > 10, "{told}");
+}
+
+#[test]
+fn what_a_row_keeps_of_a_character_is_decided_before_anything_moves() {
+    let (m, heart) = ("\u{301}", "\u{2764}");
+    let c = format!("\u{e9}{}", m.repeat(63));
+    let at =
+        |term: &Term, y: usize, x: usize| term.shown().cell_at(y, x).map(|cell| (cell.text.to_string(), cell.width));
+    let row = |term: &Term, y: usize| {
+        (
+            (0..term.shown().cols()).map(|x| at(term, y, x)).collect::<Vec<_>>(),
+            term.screen.cursor.place(),
+            term.screen.cursor.wrap,
+        )
+    };
+    let full = |term: &mut Term| term.take(0).refused.iter().any(|why| why.contains("4 KiB"));
+    let one = |text: &str| Some((text.to_string(), Width::One));
+    // In insert mode the room is what the insertion pushes off the row's end: a blank (astra,
+    // and sol's second), or a cluster (sol's first).
+    let (astra, sol) = (format!("{}\r\x1b[4h{heart}", c.repeat(32)), format!("{}\x1b[1G{heart}\x1b[4h", c.repeat(32)));
+    for (cols, start, fits) in
+        [(40, astra, false), (35, format!("\x1b[2G{sol}"), false), (35, format!("\x1b[4G{sol}"), true)]
+    {
+        let mut term = term(cols, 2, &start);
+        term.take(0);
+        let before = row(&term, 0);
+        term.feed("\u{fe0f}".as_bytes());
+        assert_eq!(full(&mut term), !fits, "{cols} {}", &start[..6]);
+        match fits {
+            true => assert_eq!(at(&term, 0, 0), Some((format!("{heart}\u{fe0f}"), Width::Two))),
+            false => assert_eq!(row(&term, 0), before, "{cols} {}", &start[..6]),
+        }
+    }
+    // Widened at a row's end onto a full row, it is its first character there, and only that
+    // is moved (sol, opus, grok).
+    for (cols, start) in [(34, "\x1b[2;3H"), (40, "\x1b[2;3H"), (40, "\x1b[2;1HXY")] {
+        let mut term = term(cols, 2, &format!("{start}{}\x1b[1;{cols}H{heart}\u{fe0f}", c.repeat(32)));
+        assert!(full(&mut term), "{cols} {}", &start[..6]);
+        assert_eq!((at(&term, 1, 0), term.screen.cursor.place()), (one(heart), (1, 1)));
+        let next = if start.ends_with("XY") { "Y" } else { " " };
+        assert_eq!(at(&term, 1, 1), one(next));
+    }
+    // Its old character put back where a resize left it wide in the last column, nothing is
+    // as wide as another text (opus).
+    let mut back = term(40, 2, &format!("a日{m}\x1b[1;2H{heart}{m}"));
+    back.resize(2, 2);
+    back.feed("\u{fe0f}".as_bytes());
+    sound(&back, 0);
+    assert_eq!(at(&back, 0, 1), one(&format!("{heart}{m}")));
+    // A mark after a character cut by a resize stays on its own: the cut lost bytes, the tail
+    // that became a blank gained one (sol).
+    let mut joined = term(16, 4, &format!("{}{heart}\u{fe0f}x\x1b]133;A\x07y", c.repeat(32)));
+    joined.take(0);
+    joined.resize(34, 4);
+    assert!(full(&mut joined));
+    assert_eq!((at(&joined, 0, 32), at(&joined, 0, 33)), (one(heart), one(" ")));
+    assert_eq!(joined.marks().first().map(|mark| mark.byte), Some(32 * 128 + 3 + 1 + 1));
+    // So does one after a wide character that a screen one column wide makes a blank (grok).
+    let mut narrow = term(4, 4, "日x\x1b]133;A\x07y");
+    narrow.resize(1, 4);
+    assert_eq!((narrow.plain(), narrow.marks().first().map(|mark| mark.byte)), (" \nx\ny\n\n".into(), Some(2)));
 }
 
 #[test]

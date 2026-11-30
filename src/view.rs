@@ -801,7 +801,7 @@ impl View {
             ..Style::default()
         };
         let mut back = std::mem::take(&mut self.back);
-        back.resize(w * h, Drawn::of(blank(Style::default())));
+        back.resize_with(w * h, || Drawn::of(blank(Style::default())));
         // (With a pane, every cell is written below; with none, they are blanks.)
         back.iter_mut().filter(|_| current.is_none()).for_each(|cell| cell.set(blank(Style::default())));
         let mut cursor = String::new();

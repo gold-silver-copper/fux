@@ -12,6 +12,22 @@ pub(crate) const CLUSTER_MAX: usize = 128;
 const ROW_TEXT_MAX: usize = 4096;
 const _: () = assert!(ROW_TEXT_MAX <= u16::MAX as usize);
 
+#[cfg(not(test))]
+const fn row_text_max() -> usize {
+    ROW_TEXT_MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own room of a row, at most `ROW_TEXT_MAX`.
+    pub(crate) static ROW_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(ROW_TEXT_MAX) };
+}
+
+#[cfg(test)]
+fn row_text_max() -> usize {
+    ROW_ROOM.get().min(ROW_TEXT_MAX)
+}
+
 /// A cell's text: one character, as its UTF-8 (zeros after it), or more (a cluster), kept in its
 /// row's text: where it starts there, and how many bytes it has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -230,40 +246,44 @@ impl Row {
             }
             _ => self.text.len(),
         };
-        u16::try_from(at).ok().filter(|_| at + len <= ROW_TEXT_MAX)
+        u16::try_from(at).ok().filter(|_| at + len <= row_text_max())
     }
 
-    /// Whether a cluster of `len` bytes has room in its text in place of what cells `cells` have.
-    pub fn fits(&self, cells: Range<usize>, len: usize) -> bool {
-        let kept = self.cells.iter().enumerate().filter(|(col, _)| !cells.contains(col));
-        let kept = kept.map(|(_, cell)| match cell.glyph {
+    /// What it would keep of the character `text`, `wide` or not, once the cells `gone` lose
+    /// their text (those it is put over, and in insert mode those pushed off the row's end):
+    /// all of it, or (no room) its first character, at that one's width. It is decided before
+    /// anything moves, so that what moves follows what is kept.
+    pub fn kept<'t>(&self, text: &'t str, wide: bool, gone: impl Fn(usize) -> bool) -> (&'t str, bool) {
+        let first = text.char_indices().nth(1).map_or(text, |(end, _)| text.get(..end).unwrap_or(text));
+        let live = self.cells.iter().enumerate().filter(|(col, _)| !gone(*col));
+        let live = live.map(|(_, cell)| match cell.glyph {
             Glyph::Narrow(Text::Cluster(_, len)) | Glyph::Wide(Text::Cluster(_, len)) => usize::from(len),
             _ => 0,
         });
-        len + kept.sum::<usize>() <= ROW_TEXT_MAX
+        match first.len() == text.len()
+            || (text.len() <= CLUSTER_MAX && live.sum::<usize>() + text.len() <= row_text_max())
+        {
+            true => (text, wide),
+            false => (first, width(first) == 2),
+        }
     }
 
-    /// Keeps the character `text`, `wide` or not, as the text of cell `col` (in place of what
-    /// that has), and says whether it is wide: one character in the cell, more in the row's text.
-    /// If the row has no room for it, not at all (`whole`) or as its first character.
-    fn keep(&mut self, col: usize, text: &str, wide: bool, whole: bool) -> Option<(Text, bool)> {
+    /// Keeps the character `text` as the text of cell `col` (in place of what that has): one
+    /// character in the cell, more in the row's text; or nothing, if the row has no room for it.
+    fn keep(&mut self, col: usize, text: &str) -> Option<Text> {
         let mut chars = text.chars();
         let first = chars.next().unwrap_or(' ');
         if chars.next().is_none() {
-            return Some((Text::char(first), wide));
+            return Some(Text::char(first));
         }
-        if text.len() <= CLUSTER_MAX
-            && let Ok(len) = u8::try_from(text.len())
-            && let Some(at) = self.room(col, text.len()).or_else(|| {
-                self.compact(col);
-                self.room(col, text.len())
-            })
-        {
-            self.text.truncate(usize::from(at));
-            self.text.push_str(text);
-            return Some((Text::Cluster(at, len), wide));
-        }
-        (!whole).then(|| (Text::char(first), width(first.encode_utf8(&mut [0; 4])) == 2))
+        let len = u8::try_from(text.len()).ok().filter(|len| usize::from(*len) <= CLUSTER_MAX)?;
+        let at = self.room(col, text.len()).or_else(|| {
+            self.compact(col);
+            self.room(col, text.len())
+        })?;
+        self.text.truncate(usize::from(at));
+        self.text.push_str(text);
+        Some(Text::Cluster(at, len))
     }
 
     /// Keeps only the text that a cell has, that of cell `last` at its end.
@@ -282,10 +302,13 @@ impl Row {
     }
 
     /// Writes the character `text` in `style` at `col`, and its second column after it if it is
-    /// `wide` (if it has room for that; else nothing). Its text is kept as `keep` keeps it, and
-    /// false if it was not. A gap written over is none.
-    fn put(&mut self, col: usize, text: &str, wide: bool, style: Style, whole: bool) -> bool {
-        let Some((text, wide)) = self.keep(col, text, wide, whole) else { return false };
+    /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
+    /// says what has). A gap written over is none.
+    fn put(&mut self, col: usize, text: &str, wide: bool, style: Style) -> bool {
+        if col + usize::from(wide) >= self.cells.len() {
+            return false;
+        }
+        let Some(text) = self.keep(col, text) else { return false };
         let Some(cells) = self.cells.get_mut(col..=col + usize::from(wide)) else { return false };
         cells.fill(Cell { glyph: Glyph::WideTail, style });
         if let Some(lead) = cells.first_mut() {
@@ -295,21 +318,23 @@ impl Row {
         true
     }
 
-    /// Puts `cell` of row `from` after its cells, with its text (as `keep` keeps it), and says
-    /// how many bytes of that were lost: the second column of a wide character is a blank if the
-    /// first came out narrow.
-    pub fn push(&mut self, cell: &Cell, from: &Row) -> usize {
+    /// Puts `cell` of row `from` after its cells, with what it has room for of its text (`kept`),
+    /// and says by how many bytes its text grew (less than none: the row's room cut it): the
+    /// second column of a wide character is a blank if the first came out narrow.
+    pub fn push(&mut self, cell: &Cell, from: &Row) -> isize {
         let (col, text, style) = (self.cells.len(), from.str(cell), cell.style);
         let glyph = match cell.glyph {
             Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => Glyph::WideTail,
             Glyph::WideTail => Cell::blank(style).glyph,
-            _ => match self.keep(col, text, cell.is_wide(), false) {
-                Some((text, true)) => Glyph::Wide(text),
-                kept => Glyph::Narrow(kept.map_or(Text::char(' '), |kept| kept.0)),
-            },
+            _ => {
+                let (kept, wide) = self.kept(text, cell.is_wide(), |_| false);
+                let kept = self.keep(col, kept).unwrap_or(Text::char(' '));
+                if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }
+            }
         };
         self.cells.push(Cell { glyph, style });
-        text.len().saturating_sub(self.cells.last().map_or(0, |cell| self.str(cell).len()))
+        let now = self.cells.last().map_or(0, |cell| self.str(cell).len());
+        now as isize - text.len() as isize
     }
 
     /// Repairs it after cells moved: half of a wide character becomes a blank of its looks.
@@ -374,10 +399,9 @@ impl Grid {
         }
     }
 
-    /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there,
-    /// or (`whole`) for all of its text.
-    pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, style: Style, whole: bool) -> bool {
-        self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, style, whole))
+    /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there.
+    pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, style: Style) -> bool {
+        self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, style))
     }
 
     pub fn set_continues(&mut self, row: usize, continues: bool) {
