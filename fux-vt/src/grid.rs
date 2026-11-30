@@ -158,30 +158,21 @@ impl Deref for Grid {
     }
 }
 
-/// The scroll region (DECSTBM): its first and last rows, from 0. One set is two rows at least and
-/// on the screen (`top < bottom < rows`); else it is the whole screen.
+/// The scroll region (DECSTBM): its first and last rows, from 0. A region set is two rows at least
+/// and on the screen (`top < bottom < rows`), else the whole screen.
 #[derive(Clone, Copy)]
-pub(crate) struct Margins {
-    top: usize,
-    bottom: usize,
-}
+pub(crate) struct Margins(usize, usize);
 
 impl Margins {
-    /// The whole screen, of `rows` rows.
     pub(crate) fn full(rows: usize) -> Margins {
-        Margins { top: 0, bottom: rows.saturating_sub(1) }
+        Margins(0, rows.saturating_sub(1))
     }
 
-    /// Rows `top` to `bottom` of a screen of `rows`, if they are a region.
     pub(crate) fn new(top: usize, bottom: usize, rows: usize) -> Option<Margins> {
-        (top < bottom && bottom < rows).then_some(Margins { top, bottom })
+        (top < bottom && bottom < rows).then_some(Margins(top, bottom))
     }
 
-    pub(crate) fn top(self) -> usize {
-        self.top
-    }
-
-    pub(crate) fn bottom(self) -> usize {
-        self.bottom
+    pub(crate) fn get(self) -> (usize, usize) {
+        (self.0, self.1)
     }
 }

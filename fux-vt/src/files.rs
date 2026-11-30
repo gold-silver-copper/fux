@@ -174,7 +174,14 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
     let cells = row.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
-    let own = |color: Color, default: Option<Slot>| palette.shows(color, default);
+    let own = |color: Color, default: Option<Slot>| {
+        let slot = match color {
+            Color::Default => default,
+            Color::Indexed(n) => Some(Slot::Indexed(n)),
+            Color::Rgb(..) => None,
+        };
+        slot.and_then(|slot| palette.get(slot)).map_or(color, |[r, g, b]| Color::Rgb(r, g, b))
+    };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank =
         Cell { style: Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain }, ..Cell::blank(plain) };

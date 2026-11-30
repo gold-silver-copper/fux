@@ -42,8 +42,10 @@ impl Term {
     /// For tests: the main screen's text as lines (rows that go on joined), all of it and the part
     /// before the cursor; and whether every wide character on both screens has both its cells.
     pub fn lines(&self) -> (String, String, bool) {
-        let (main, row) =
-            (self.main(), if self.screen.is_alt() { self.screen.main.saved.row } else { self.screen.cursor.row });
+        let (main, row) = (
+            &self.screen.main.grid,
+            if self.screen.is_alt() { self.screen.main.saved.row } else { self.screen.cursor.row },
+        );
         let (mut all, mut before, mut open) = (Out::default(), String::new(), self.tail);
         for (y, (cells, goes_on)) in with_next(main).enumerate() {
             if y == row {

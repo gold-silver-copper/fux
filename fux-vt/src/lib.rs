@@ -210,7 +210,7 @@ pub fn colour(text: &str) -> Option<[u8; 3]> {
 
 /// A colour a program can set for its pane: a palette number's (OSC 4), or one of the two it
 /// draws with by default (OSC 10, 11).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Indexed(u8),
     Foreground,
@@ -221,40 +221,24 @@ enum Slot {
 /// cells are shown in them and a question is answered with them, until the program gives them
 /// back (OSC 104, 110, 111, a full reset). The cells stay as they were written.
 #[derive(Default)]
-struct Palette {
-    indexed: BTreeMap<u8, [u8; 3]>,
-    fg: Option<[u8; 3]>,
-    bg: Option<[u8; 3]>,
-}
+struct Palette(BTreeMap<Slot, [u8; 3]>);
 
 impl Palette {
     fn get(&self, slot: Slot) -> Option<[u8; 3]> {
-        match slot {
-            Slot::Indexed(n) => self.indexed.get(&n).copied(),
-            Slot::Foreground => self.fg,
-            Slot::Background => self.bg,
-        }
+        self.0.get(&slot).copied()
     }
 
     /// Sets the colour for `slot`, or (none) gives it back.
     fn set(&mut self, slot: Slot, rgb: Option<[u8; 3]>) {
-        match (slot, rgb) {
-            (Slot::Indexed(n), Some(rgb)) => _ = self.indexed.insert(n, rgb),
-            (Slot::Indexed(n), None) => _ = self.indexed.remove(&n),
-            (Slot::Foreground, _) => self.fg = rgb,
-            (Slot::Background, _) => self.bg = rgb,
-        }
+        _ = match rgb {
+            Some(rgb) => self.0.insert(slot, rgb),
+            None => self.0.remove(&slot),
+        };
     }
 
-    /// What a cell's colour is shown as: the colour set for its palette number, or for the
-    /// default it is (`default`: the foreground's, the background's, or none, as an underline's).
-    fn shows(&self, color: Color, default: Option<Slot>) -> Color {
-        let slot = match color {
-            Color::Default => default,
-            Color::Indexed(n) => Some(Slot::Indexed(n)),
-            Color::Rgb(..) => None,
-        };
-        slot.and_then(|slot| self.get(slot)).map_or(color, |[r, g, b]| Color::Rgb(r, g, b))
+    /// Gives back every palette number's colour (OSC 104 naming none).
+    fn reset_indexed(&mut self) {
+        self.0.retain(|slot, _| !matches!(slot, Slot::Indexed(_)));
     }
 }
 
@@ -562,9 +546,8 @@ pub struct Screen {
     autowrap: bool,
 }
 
-/// What each screen has of its own: its rows, the cursor saved on it (DECSC; on the main screen
-/// also mode 1049's), and the kitty keyboard protocol's flags its program asked for, with the flags
-/// it pushed aside.
+/// What each screen has of its own: its rows, the cursor saved on it (DECSC, or mode 1049 set
+/// there), and the kitty keyboard protocol's flags its program asked for, with those pushed aside.
 #[derive(Clone)]
 struct Buffer {
     grid: Grid,
@@ -622,23 +605,16 @@ pub struct Term {
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8.
     title: String,
     titles: Vec<String>,
-    /// The colours this pane's program set (OSC 4, 10, 11).
     palette: Palette,
 }
 
 impl Screen {
     fn buffer(&self) -> &Buffer {
-        match self.which {
-            Which::Main => &self.main,
-            Which::Alt => &self.alt,
-        }
+        if self.which == Which::Alt { &self.alt } else { &self.main }
     }
 
     fn buffer_mut(&mut self) -> &mut Buffer {
-        match self.which {
-            Which::Main => &mut self.main,
-            Which::Alt => &mut self.alt,
-        }
+        if self.which == Which::Alt { &mut self.alt } else { &mut self.main }
     }
 
     pub fn cols(&self) -> usize {
@@ -768,7 +744,7 @@ impl Term {
 
     /// The scroll region: its first and last rows, from 0 (DECSTBM).
     pub fn margins(&self) -> (usize, usize) {
-        (self.margins.top(), self.margins.bottom())
+        self.margins.get()
     }
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.
@@ -778,12 +754,12 @@ impl Term {
 
     /// The program-set default foreground colour (OSC 10), if set.
     pub fn foreground(&self) -> Option<[u8; 3]> {
-        self.palette.fg
+        self.palette.get(Slot::Foreground)
     }
 
     /// The program-set default background colour (OSC 11), if set.
     pub fn background(&self) -> Option<[u8; 3]> {
-        self.palette.bg
+        self.palette.get(Slot::Background)
     }
 
     /// Bounds the pending history bytes kept in `Out` (0 disables string history buffering).
@@ -879,15 +855,10 @@ impl Term {
         true
     }
 
-    /// The main screen's rows, whichever screen is shown.
-    fn main(&self) -> &Grid {
-        &self.screen.main.grid
-    }
-
     /// The place on the main screen of a line of the pane's text and so many bytes into it, if
     /// that is on the screen (and not in history, or nowhere).
     fn screen_place(&self, line: usize, bytes: usize) -> Option<(usize, usize)> {
-        let main = self.main();
+        let main = &self.screen.main.grid;
         let goes_on = |y: usize| main.get(y).is_some_and(Row::continues);
         let mut number = self.tail.lines;
         let first = (0..main.len()).find(|&y| {
@@ -916,7 +887,7 @@ impl Term {
     /// are counted once, and only as far down as a mark is: a thousand marks cost one walk over
     /// the screen, and a scroll with no mark on its rows costs none.
     fn texts(&self, rows: std::ops::Range<usize>) -> Vec<At> {
-        let main = self.main();
+        let main = &self.screen.main.grid;
         let text = |row: &Row, upto: usize| row.text(true).iter().take(upto).map(Cell::bytes).sum::<usize>();
         let last = main.len().saturating_sub(1);
         let on = |at: At| match at {
@@ -977,7 +948,7 @@ impl Term {
     /// When a line that history has the start of no longer goes on in the screen's first row
     /// (that row was erased), history's line is ended there.
     fn settle(&mut self) {
-        if self.tail.open.is_some() && !self.main().first().is_some_and(Row::continues) {
+        if self.tail.open.is_some() && !self.screen.main.grid.first().is_some_and(Row::continues) {
             self.tail.end(&mut self.out.history);
         }
     }
@@ -1059,7 +1030,7 @@ impl Term {
 
     /// Moves rows `from..=bottom` up by `n`, blank rows coming in below.
     fn scroll_up(&mut self, from: usize, n: usize, wrapping: bool) {
-        let bottom = self.margins.bottom();
+        let bottom = self.margins().1;
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
         let kept = from == 0 && !self.screen.is_alt();
@@ -1083,7 +1054,7 @@ impl Term {
         let mut full = false;
         // (Blanks that have a colour are a row's looks to its end: also the background's, if the
         // program set one of its own.)
-        let cut = blank == Cell::blank(Style::default()) && self.palette.bg.is_none();
+        let cut = blank == Cell::blank(Style::default()) && self.palette.get(Slot::Background).is_none();
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1106,7 +1077,7 @@ impl Term {
         if !kept {
             self.parts(from);
         }
-        self.parts(self.margins.bottom() + 1);
+        self.parts(self.margins().1 + 1);
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }
@@ -1114,7 +1085,7 @@ impl Term {
 
     /// Moves rows `from..=bottom` down by `n`, blank rows coming in at `from`.
     fn scroll_down(&mut self, from: usize, n: usize) {
-        let (bottom, cols) = (self.margins.bottom(), self.screen.cols());
+        let (bottom, cols) = (self.margins().1, self.screen.cols());
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
         self.move_marks(|row, col| match row {
@@ -1129,13 +1100,13 @@ impl Term {
         (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
         // Rows have new neighbours at both ends of what moved.
         self.parts(from + n);
-        self.parts(self.margins.bottom() + 1);
+        self.parts(self.margins().1 + 1);
     }
 
     fn linefeed(&mut self, wrapping: bool) {
         self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.margins.bottom() {
-            self.scroll_up(self.margins.top(), 1, wrapping);
+        if self.screen.cursor.row == self.margins().1 {
+            self.scroll_up(self.margins().0, 1, wrapping);
         } else if self.screen.cursor.row + 1 < self.screen.rows() {
             self.screen.cursor.row += 1;
         }
@@ -1143,8 +1114,8 @@ impl Term {
 
     fn reverse_linefeed(&mut self) {
         self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.margins.top() {
-            self.scroll_down(self.margins.top(), 1);
+        if self.screen.cursor.row == self.margins().0 {
+            self.scroll_down(self.margins().0, 1);
         } else {
             self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
         }
@@ -1245,7 +1216,7 @@ impl Term {
                 }
                 (self.screen.cursor.col, has) = (0, 0);
                 self.linefeed(true);
-                wrapped = row == self.margins.bottom() || row + 1 < self.screen.rows();
+                wrapped = row == self.margins().1 || row + 1 < self.screen.rows();
             } else if wide {
                 return; // No room and no wrapping: it is dropped, as xterm drops it.
             }
@@ -1647,7 +1618,7 @@ impl Term {
                 Style::colour(&mut body, 50, style.ul, true);
                 body + "m"
             }
-            b"r" => format!("{};{}r", self.margins.top() + 1, self.margins.bottom() + 1),
+            b"r" => format!("{};{}r", self.margins().0 + 1, self.margins().1 + 1),
             b" q" => format!("{} q", self.screen.cursor_shape.number()),
             _ => return self.respond("\x1bP0$r\x1b\\"),
         };
@@ -1729,7 +1700,7 @@ impl Term {
             }
             // The colours are given back: every palette number or those named (104), the
             // foreground (110), the background (111).
-            "104" if rest.is_empty() => self.palette.indexed.clear(),
+            "104" if rest.is_empty() => self.palette.reset_indexed(),
             "104" => {
                 rest.split(';').filter_map(|n| n.parse().ok()).for_each(|n| self.palette.set(Slot::Indexed(n), None))
             }
@@ -1894,7 +1865,7 @@ impl Term {
                 self.shift(row, col, n, last == b'@', col);
                 self.screen.cursor.wrap = false;
             }
-            (0, 0, b'L' | b'M') if (self.margins.top()..=self.margins.bottom()).contains(&row) => {
+            (0, 0, b'L' | b'M') if (self.margins().0..=self.margins().1).contains(&row) => {
                 if last == b'L' {
                     self.scroll_down(row, n);
                 } else {
@@ -1902,8 +1873,8 @@ impl Term {
                 }
                 self.move_to_col(0);
             }
-            (0, 0, b'S') => self.scroll_up(self.margins.top(), n, false),
-            (0, 0, b'T') => self.scroll_down(self.margins.top(), n),
+            (0, 0, b'S') => self.scroll_up(self.margins().0, n, false),
+            (0, 0, b'T') => self.scroll_down(self.margins().0, n),
             (0, 0, b'b') => {
                 for _ in 0..n * usize::from(printed != '\0') {
                     // Each one a character of its own, whatever would join it to the one before.
@@ -1920,7 +1891,7 @@ impl Term {
                 // highest page".)
                 // In origin mode rows count from the scroll region's top; past the screen is its edge.
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                let off = if self.screen.cursor.origin { self.margins.top() } else { 0 };
+                let off = if self.screen.cursor.origin { self.margins().0 } else { 0 };
                 let (top, bottom) =
                     ((self.arg(2, 1) - 1 + off).min(rows - 1), (self.arg(4, rows) - 1 + off).min(rows - 1));
                 let (left, right) = ((self.arg(3, 1) - 1).min(cols - 1), (self.arg(5, cols) - 1).min(cols - 1));
@@ -1964,7 +1935,7 @@ impl Term {
             (0, 0, b'n') => match self.arg(0, 0) {
                 5 => self.respond("\x1b[0n"),
                 6 => {
-                    let row = if self.screen.cursor.origin { row.saturating_sub(self.margins.top()) } else { row };
+                    let row = if self.screen.cursor.origin { row.saturating_sub(self.margins().0) } else { row };
                     self.respond(&format!("\x1b[{};{}R", row + 1, col + 1));
                 }
                 _ => {}
