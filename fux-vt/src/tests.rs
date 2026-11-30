@@ -1834,6 +1834,7 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
         "\x1b[99G\x08\x08ab7",
         "\x1b[99G\x08\x1b[1m日\x1b[m\x1b[99G\x08\x08ab7",
         "~",
+        "#",
         "\r\n",
         "\x08",
         "\t",
@@ -1869,6 +1870,28 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
         let out = term.take(0);
         format!("{rows} {cursors:?} {:?} {} {:?} {:?}", out.reply, out.history, out.refused, term.marks())
     };
+    // The reviewers' cases: FE0F widening a run's last byte over a styled cluster at the margin, a run over a
+    // row near its 4 KiB of clusters, wrapping off, a run over half a wide character, REP, line drawing, insert.
+    let cluster = format!("e{}", "\u{301}".repeat(51));
+    let near_full = format!("{}\rabc{}", cluster.repeat(39), "\u{301}".repeat(51));
+    let cases = [
+        (3, 2, "\x1b[3G\x1b[1me\u{301}\x1b[m\rab#\u{fe0f}\x1b[6n"),
+        (42, 2, near_full.as_str()),
+        (9, 4, "\x1b[?7labcdefghijk\u{301}"),
+        (9, 4, "\x1b[1;7H日\x1b[1;6Habcd"),
+        (9, 4, "12345678#\u{fe0f}"),
+        (9, 4, "ab\x1b[3b"),
+        (9, 4, "\x1b(0qqqx\x1b(B"),
+        (9, 4, "\x0e\x1b)0qq\x0fqq"),
+        (9, 4, "\x1b[4habc\x1b[1Gxy"),
+    ];
+    for (cols, rows, input) in cases {
+        let (mut runs, mut bytes) = (Term::new(cols, rows), Term::new(cols, rows));
+        bytes.bytewise = true;
+        runs.feed(input.as_bytes());
+        bytes.feed(input.as_bytes());
+        assert_eq!(state(&mut runs), state(&mut bytes), "{input:?}");
+    }
     let (mut runs, mut bytes) = (Term::new(9, 4), Term::new(9, 4));
     bytes.bytewise = true;
     for step in 0..20_000 {
