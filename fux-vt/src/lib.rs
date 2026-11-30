@@ -356,12 +356,11 @@ pub struct Out {
     pub notice: Option<String>,
 }
 
-/// The character printed last: where the cursor was left, and the character's place, its
-/// cell as it was left and what was in that cell before (no place, if it found no room).
-/// Its cell moved or written over, it is forgotten: an equal cell there is not it.
+/// The character printed last, until its cell is moved or written: where the cursor was left, and
+/// the character's place and what was in that cell before (no place, if it found no room).
 #[derive(Clone, Copy)]
 struct Last {
-    at: Option<(usize, usize, Cell, Cell)>,
+    at: Option<(usize, usize, Cell)>,
     cursor: (usize, usize, bool),
     joiner: Joiner,
 }
@@ -1034,10 +1033,7 @@ impl Term {
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
         let kept = from == 0 && !self.screen.is_alt();
-        // (The row the text is wrapping out of keeps the character being put: it goes on below.)
-        if !wrapping {
-            self.forget((from, 0)..(bottom + 1, 0));
-        }
+        self.forget((from, 0)..(bottom + 1, 0));
         // A mark on a row that goes into history is from then on a place in the text; on a row
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
         if kept {
@@ -1130,23 +1126,16 @@ impl Term {
         self.screen.cursor.wrap = false;
     }
 
-    /// Forgets the character printed last if its cell is one of `cells` (in reading order): what
-    /// is there now was moved or written there.
+    /// Forgets the character printed last if its cell is one of `cells`, in reading order.
     fn forget(&mut self, cells: std::ops::Range<(usize, usize)>) {
-        if self.cluster.and_then(|last| last.at).is_some_and(|(row, col, ..)| cells.contains(&(row, col))) {
-            self.cluster = None;
-        }
+        self.cluster.take_if(|last| last.at.is_some_and(|(row, col, _)| cells.contains(&(row, col))));
     }
 
-    /// The character printed last, while text goes on from it: the cursor is where that left it
-    /// and its cell was not moved or written since. A change of style or a title between a letter
-    /// and its accent, or a move away and back, moves nothing.
+    /// The character printed last, while text goes on from it: the cursor is where that left it (a
+    /// change of style, a title or a move away and back between a letter and its accent moves nothing).
     fn going_on(&self) -> Option<&Last> {
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
-        self.cluster.as_ref().filter(|last| {
-            last.cursor == here
-                && last.at.as_ref().is_none_or(|(row, col, cell, _)| self.screen.cell_at(*row, *col) == Some(cell))
-        })
+        self.cluster.as_ref().filter(|last| last.cursor == here)
     }
 
     fn print(&mut self, mut c: char) {
@@ -1168,15 +1157,12 @@ impl Term {
         }
         // What the next character must find to go on from this one.
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
-        if let Some(last) = &mut self.cluster {
-            (last.cursor, last.joiner) = (here, joiner);
-            last.at = last.at.and_then(|(row, col, _, under)| Some((row, col, *self.screen.cell_at(row, col)?, under)));
-        }
+        self.cluster = self.cluster.map(|last| Last { cursor: here, joiner, ..last });
     }
 
     /// Adds `c` to the character printed last: it is the same cluster (UAX #29).
     fn join(&mut self, c: char) {
-        let Some((row, col, _, under)) = self.cluster.and_then(|last| last.at) else { return };
+        let Some((row, col, under)) = self.cluster.and_then(|last| last.at) else { return };
         let (cols, autowrap) = (self.screen.cols(), self.screen.autowrap);
         let Some(cell) = self.grid().cells_mut(row).and_then(|cells| cells.get_mut(col)) else { return };
         let (whole, was_wide) = (*cell, cell.wide());
@@ -1187,7 +1173,7 @@ impl Term {
         let grown = *cell;
         if grown.wide() && !was_wide {
             // U+FE0F asked an emoji for its picture, which takes a second column: the
-            // character is put again, and at a row's end it wraps whole.
+            // character is put again, in a place of its own, and at a row's end it wraps whole.
             if cols < 2 || (col + 2 > cols && !autowrap) {
                 *cell = whole;
                 return;
@@ -1197,6 +1183,7 @@ impl Term {
                 *cell = under;
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col, false);
+            self.cluster = self.cluster.map(|last| Last { at: None, ..last });
             self.place(grown, true, 1);
         }
     }
@@ -1258,7 +1245,7 @@ impl Term {
             }
         }
         if let Some(last) = &mut self.cluster {
-            last.at = Some((row, col, new, under));
+            last.at = Some((row, col, under));
         }
         self.screen.cursor.col += cells;
         if self.screen.cursor.col >= self.screen.cols() {
@@ -1385,10 +1372,9 @@ impl Term {
             (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap) = here;
             // The character printed last is where it was in the text: what comes next may join it.
             let (at_row, at_col) = fit(at(2));
-            self.cluster = last.filter(|_| at(2).0 >= up).and_then(|(.., under)| {
-                let at = Some((at_row, at_col, *self.screen.cell_at(at_row, at_col)?, under));
-                Some(Last { at, cursor: here, ..self.cluster? })
-            });
+            let place = last.filter(|_| at(2).0 >= up).map(|(.., under)| (at_row, at_col, under));
+            self.cluster =
+                self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
         }
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
