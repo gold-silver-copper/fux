@@ -397,8 +397,13 @@ impl MouseMode {
 
     /// The reports a DEC private mode asks for, if it is one of theirs.
     pub fn of(mode: usize) -> Option<MouseMode> {
-        let all = [MouseMode::X10, MouseMode::Normal, MouseMode::Button, MouseMode::Any];
-        all.into_iter().find(|mouse| *mouse as usize == mode)
+        match mode {
+            9 => Some(MouseMode::X10),
+            1000 => Some(MouseMode::Normal),
+            1002 => Some(MouseMode::Button),
+            1003 => Some(MouseMode::Any),
+            _ => None,
+        }
     }
 }
 
@@ -423,9 +428,47 @@ impl CursorShape {
     /// The shape DECSCUSR's number says, if it is one.
     pub fn of(number: usize) -> Option<CursorShape> {
         use CursorShape::*;
-        [Default, BlinkingBlock, SteadyBlock, BlinkingUnderline, SteadyUnderline, BlinkingBar, SteadyBar]
-            .get(number)
-            .copied()
+        Some(match number {
+            0 => Default,
+            1 => BlinkingBlock,
+            2 => SteadyBlock,
+            3 => BlinkingUnderline,
+            4 => SteadyUnderline,
+            5 => BlinkingBar,
+            6 => SteadyBar,
+            _ => return None,
+        })
+    }
+}
+
+/// How input is to be sent to a program: what a pane's `modes` file says.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    pub paste: bool,
+    /// The program asked to be told when its pane gains and loses the keys (mode 1004).
+    pub focus: bool,
+    /// The mouse reports the program asked for, and whether as SGR (1006).
+    pub mouse: MouseMode,
+    pub mouse_sgr: bool,
+    /// The keyboard flags in force (the kitty protocol): what the program on the screen shown asked for.
+    pub keys: u8,
+}
+
+impl Modes {
+    /// The modes that are one switch: the DEC mode that sets it and answers for it (the keypad's,
+    /// DECNKM, is set by `ESC =` and `ESC >` too), its word in the `modes` file (in the order they
+    /// are written), and where it is kept.
+    pub(crate) fn switches(&mut self) -> [(usize, &'static str, &mut bool); 5] {
+        [
+            (1, "appcursor", &mut self.app_cursor),
+            (66, "keypad", &mut self.app_keypad),
+            (2004, "paste", &mut self.paste),
+            (1004, "focus", &mut self.focus),
+            // (Which reports, `mouse1002`, and in what form are two things a program sets apart.)
+            (1006, "mousesgr", &mut self.mouse_sgr),
+        ]
     }
 }
 
@@ -471,13 +514,9 @@ pub struct Screen {
     cursor: Cursor,
     cursor_shown: bool,
     cursor_shape: CursorShape,
-    app_cursor: bool,
-    app_keypad: bool,
-    paste: bool,
-    focus: bool,
     sync: bool,
-    mouse: MouseMode,
-    mouse_sgr: bool,
+    /// How input is to be sent, but for the keyboard flags (`keys` has those).
+    modes: Modes,
     autowrap: bool,
 }
 
@@ -577,29 +616,22 @@ impl Screen {
         self.grid.get(row)?.cells().get(col)
     }
 
-    /// The modes that are one switch: the DEC mode that sets it and answers for it (the keypad's,
-    /// DECNKM, is set by `ESC =` and `ESC >` too), and where it is kept.
-    fn switches(&mut self) -> [(usize, &mut bool); 9] {
-        [
-            (1, &mut self.app_cursor),
-            (66, &mut self.app_keypad),
-            (2004, &mut self.paste),
-            (1004, &mut self.focus),
-            (1006, &mut self.mouse_sgr),
+    /// The modes that are one switch (`Modes::switches`, and these), by the DEC mode that sets it.
+    fn switches(&mut self) -> impl Iterator<Item = (usize, &mut bool)> {
+        let more = [
             (6, &mut self.cursor.origin),
             (7, &mut self.autowrap),
             (25, &mut self.cursor_shown),
             (2026, &mut self.sync),
-        ]
+        ];
+        self.modes.switches().into_iter().map(|(mode, _, on)| (mode, on)).chain(more)
     }
 
     /// How input is to be sent to the program (what the `modes` file says).
-    pub fn modes(&self) -> files::Modes {
-        let (app_cursor, app_keypad, paste, focus) = (self.app_cursor, self.app_keypad, self.paste, self.focus);
+    pub fn modes(&self) -> Modes {
         // (The keyboard flags in force are those the program on the screen shown asked for.)
         let keys = self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags);
-        let (mouse, mouse_sgr) = (self.mouse, self.mouse_sgr);
-        files::Modes { app_cursor, app_keypad, paste, focus, mouse, mouse_sgr, keys }
+        Modes { keys, ..self.modes }
     }
 
     /// Whether a character written at the row's end wraps to the next row (mode 7).
@@ -625,13 +657,8 @@ impl Term {
                 cursor: Cursor::default(),
                 cursor_shown: true,
                 cursor_shape: CursorShape::Default,
-                app_cursor: false,
-                app_keypad: false,
-                paste: false,
-                focus: false,
                 sync: false,
-                mouse: MouseMode::Off,
-                mouse_sgr: false,
+                modes: Modes::default(),
                 autowrap: wrap,
             },
             told: Told::default(),
@@ -1484,8 +1511,8 @@ impl Term {
                     *stop = true;
                 }
             }
-            b'=' => self.screen.app_keypad = true,
-            b'>' => self.screen.app_keypad = false,
+            b'=' => self.screen.modes.app_keypad = true,
+            b'>' => self.screen.modes.app_keypad = false,
             b'c' => {
                 // A full reset. What was produced stays to be taken.
                 let (told, out, title) =
@@ -1889,8 +1916,8 @@ impl Term {
             (0, b'!', b'p') => {
                 // A soft reset: modes and the scroll region back to how they start.
                 (self.insert, self.screen.autowrap, self.screen.cursor_shown) = (false, true, true);
-                (self.screen.app_cursor, self.screen.app_keypad) = (false, false);
-                (self.screen.mouse, self.screen.mouse_sgr) = (MouseMode::Off, false);
+                let Modes { paste, focus, .. } = self.screen.modes;
+                self.screen.modes = Modes { paste, focus, ..Modes::default() };
                 (self.top, self.bottom) = (0, self.screen.rows() - 1);
                 // (The cursor stays where it is, and is otherwise as it starts.)
                 let Cursor { row, col, wrap, .. } = self.screen.cursor;
@@ -2012,20 +2039,19 @@ impl Term {
     fn dec_mode(&mut self, mode: usize) -> ModeReport {
         match mode {
             47 | 1047 | 1049 => ModeReport::kept(self.screen.alt),
-            9 | 1000 | 1002 | 1003 => ModeReport::kept(self.screen.mouse as usize == mode),
+            9 | 1000 | 1002 | 1003 => ModeReport::kept(self.screen.modes.mouse as usize == mode),
             // Text is always cut into grapheme clusters (2027, as in kitty and Ghostty).
             2027 => ModeReport::PermanentlySet,
             _ => self
                 .screen
                 .switches()
-                .into_iter()
                 .find(|s| s.0 == mode)
                 .map_or(ModeReport::NotRecognized, |s| ModeReport::kept(*s.1)),
         }
     }
 
     fn private_mode(&mut self, mode: usize, on: bool) {
-        self.screen.switches().into_iter().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
+        self.screen.switches().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
         match mode {
             6 => self.move_to(0, 0),
             47 => self.set_alt(on, false),
@@ -2046,7 +2072,7 @@ impl Term {
                 self.set_alt(false, false);
                 self.restore_cursor();
             }
-            9 | 1000 | 1002 | 1003 => self.screen.mouse = MouseMode::of(mode).filter(|_| on).unwrap_or_default(),
+            9 | 1000 | 1002 | 1003 => self.screen.modes.mouse = MouseMode::of(mode).filter(|_| on).unwrap_or_default(),
             _ => {}
         }
     }

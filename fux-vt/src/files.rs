@@ -3,6 +3,7 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
+pub use crate::Modes;
 use crate::grid::Row;
 use crate::width::Joiner;
 use crate::{
@@ -99,39 +100,12 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     term.screen
 }
 
-/// How input is to be sent to a program: what a pane's `modes` file says.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Modes {
-    pub app_cursor: bool,
-    pub app_keypad: bool,
-    pub paste: bool,
-    /// The program asked to be told when its pane gains and loses the keys (mode 1004).
-    pub focus: bool,
-    /// The mouse reports the program asked for, and whether as SGR (1006).
-    pub mouse: MouseMode,
-    pub mouse_sgr: bool,
-    /// The keyboard flags in force (the kitty protocol): what the program on the screen shown asked for.
-    pub keys: u8,
-}
-
 impl Modes {
-    /// The modes that are one word each, in the order they are written.
-    fn switches(&mut self) -> [(&'static str, &mut bool); 5] {
-        [
-            ("appcursor", &mut self.app_cursor),
-            ("keypad", &mut self.app_keypad),
-            ("paste", &mut self.paste),
-            ("focus", &mut self.focus),
-            // (Which reports, `mouse1002`, and in what form are two things a program sets apart.)
-            ("mousesgr", &mut self.mouse_sgr),
-        ]
-    }
-
     /// The modes `words` says (a reader's side of `modes`).
     pub fn parse(words: &str) -> Modes {
         let has = |mode: &str| words.split_whitespace().any(|m| m == mode);
         let mut modes = Modes::default();
-        modes.switches().into_iter().for_each(|(name, on)| *on = has(name));
+        modes.switches().into_iter().for_each(|(_, name, on)| *on = has(name));
         let mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}")));
         modes.mouse = mouse.and_then(MouseMode::of).unwrap_or_default();
         modes.keys = words.split_whitespace().find_map(|m| m.strip_prefix("keys")?.parse().ok()).unwrap_or(0);
@@ -145,7 +119,7 @@ pub fn modes(term: &Term) -> String {
     let mouse = modes.mouse.number().map(|mouse| format!("mouse{mouse}"));
     // And the keyboard flags a program asked for (the kitty protocol), as a number.
     let keys = (modes.keys != 0).then(|| format!("keys{}", modes.keys));
-    let on = modes.switches().into_iter().filter(|s| *s.1).map(|s| s.0.to_string());
+    let on = modes.switches().into_iter().filter(|s| *s.2).map(|s| s.1.to_string());
     on.chain(mouse).chain(keys).collect::<Vec<String>>().join(" ")
 }
 
@@ -199,8 +173,8 @@ fn looks(grid: &[Row], own: &Own) -> String {
 /// `own` are the colours the program set: a cell that has such a palette number or default
 /// is told in that colour. The cell a wide character left empty at the row's end is told
 /// too, if it has a look (it is no text: U+200B before it says so).
-fn row_styled(line: &Row, goes_on: bool, own: &Own, out: &mut String) {
-    let row = line.cells();
+fn row_styled(row: &Row, goes_on: bool, own: &Own, out: &mut String) {
+    let cells = row.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
     let own = |color: Color, default: Option<u16>| {
@@ -220,14 +194,14 @@ fn row_styled(line: &Row, goes_on: bool, own: &Own, out: &mut String) {
         Cell { style: Style { fg, bg, ul, flags }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
-    let gap = row.last().filter(|_| goes_on && line.gap());
+    let gap = cells.last().filter(|_| goes_on && row.gap());
     let used = match goes_on {
-        true => row.len() - usize::from(gap.is_some()),
-        false => row.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
+        true => cells.len() - usize::from(gap.is_some()),
+        false => cells.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
     let gap = gap.filter(|cell| look(cell) != blank);
     let mut style = plain;
-    for cell in row.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
+    for cell in cells.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
         if look(cell).style != style {
             style = look(cell).style;
             style.sgr(out);
