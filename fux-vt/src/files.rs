@@ -3,10 +3,11 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
-use crate::grid::Row;
+use crate::grid::{Cell, Row};
 use crate::width::Joiner;
 use crate::{
-    Cell, Color, CursorShape, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term, with_next,
+    CellRef, Color, CursorShape, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term,
+    with_next,
 };
 use std::fmt::Write as _;
 
@@ -41,8 +42,8 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
 /// `render` and `modes`.
 #[derive(Default)]
 pub struct Shown {
-    /// The cells, with their looks.
-    pub rows: Vec<Vec<Cell>>,
+    /// The rows of cells, with their looks.
+    rows: Vec<Row>,
     /// Where the cursor is, if it is shown: on one of the rows, and inside `cols`.
     pub cursor: Option<(usize, usize)>,
     pub shape: CursorShape,
@@ -51,7 +52,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).main.grid.into_cells().collect();
+        let rows = read_screen(styled, cols).main.grid.into_rows();
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());
@@ -62,8 +63,12 @@ impl Shown {
         Shown { rows, cursor, shape, modes: Modes::parse(modes) }
     }
 
-    pub fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
-        self.rows.get(row)?.get(col)
+    pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
+        self.rows.get(row).map(Row::iter)
+    }
+
+    pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
+        self.rows.get(row)?.cell(col)
     }
 }
 
@@ -136,17 +141,18 @@ pub fn marks(term: &Term) -> String {
     out
 }
 
-/// A row's `text` (`Row::text`): a wrapped row keeps its trailing spaces.
-pub(crate) fn row_text(row: &[Cell], goes_on: bool, out: &mut String) {
-    let blank = |cell: &Cell| cell.ch == '\0' || (cell.ch == ' ' && cell.more.first() == Some(&'\0'));
-    let used = if goes_on { row.len() } else { row.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1) };
-    out.extend(row.iter().take(used).flat_map(Cell::chars));
+/// The text of `cells`, cells of `row` (`Row::text`): a wrapped row keeps its trailing spaces.
+pub(crate) fn row_text(row: &Row, cells: &[Cell], goes_on: bool, out: &mut String) {
+    let blank = |cell: &Cell| matches!(row.str(cell), "" | " ");
+    let used =
+        if goes_on { cells.len() } else { cells.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1) };
+    out.extend(cells.iter().take(used).map(|cell| row.str(cell)));
 }
 
 fn text(grid: &[Row]) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_text(row.text(goes_on), goes_on, &mut out);
+        row_text(row, row.text(goes_on), goes_on, &mut out);
         out.push('\n');
     }
     out
@@ -183,13 +189,12 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
         slot.and_then(|slot| palette.get(slot)).map_or(color, |[r, g, b]| Color::Rgb(r, g, b))
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
-    let blank =
-        Cell { style: Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain }, ..Cell::blank(plain) };
+    let blank = Cell::blank(plain).with_style(Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain });
     // (An underline with no colour of its own has the text's.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, .. } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, ..cell.style }, ..*cell }
+        cell.with_style(Style { fg, bg, ul, ..cell.style })
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = cells.last().filter(|_| goes_on && row.gap());
@@ -199,7 +204,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
     };
     let gap = gap.filter(|cell| look(cell) != blank);
     let mut style = plain;
-    for cell in cells.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
+    for cell in cells.iter().take(used).chain(gap).filter(|cell| !cell.is_tail()) {
         if look(cell).style != style {
             style = look(cell).style;
             style.sgr(out);
@@ -209,13 +214,16 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
         }
         // Two characters that would read back as one are kept apart by U+200B, which
         // takes no room and is no part of either.
-        if joiner.joins(cell.ch) {
+        let mut chars = row.str(cell).chars();
+        if let Some(first) = chars.next()
+            && joiner.joins(first)
+        {
             out.push('\u{200b}');
             joiner = Joiner::default();
-            joiner.joins(cell.ch);
+            joiner.joins(first);
         }
-        cell.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
-        out.extend(cell.chars());
+        chars.for_each(|c| _ = joiner.joins(c));
+        out.push_str(row.str(cell));
     }
     if style != plain {
         out.push_str("\x1b[m");

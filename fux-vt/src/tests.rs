@@ -5,7 +5,7 @@
 
 use crate::{
     BOLD, Blink, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Style, Term,
-    Underline, files, with_next,
+    Underline, Width, files, with_next,
 };
 
 impl Term {
@@ -53,25 +53,18 @@ impl Term {
                 if open.open.is_some() && !cells.continues() {
                     before.push('\n');
                 }
-                before.extend(cells.cells().iter().take(self.screen.cursor.place().1).flat_map(Cell::chars));
+                before.extend(cells.cells().iter().take(self.screen.cursor.place().1).map(|cell| cells.str(cell)));
             }
-            Term::row_history(
-                cells.text(goes_on),
-                cells.continues(),
-                goes_on,
-                HISTORY_PENDING_MAX,
-                &mut open,
-                &mut all,
-            );
+            Term::row_history(cells, cells.text(goes_on), goes_on, HISTORY_PENDING_MAX, &mut open, &mut all);
         }
         let whole = [&self.screen.main.grid, &self.screen.alt.grid].iter().all(|grid| {
             grid.len() == self.screen.rows()
                 && grid.iter().map(|row| row.cells()).all(|cells| {
                     cells.len() == self.screen.cols()
                         && (0..=cells.len()).all(|x| {
-                            let half = cells.get(x).is_some_and(|cell| cell.ch == '\0');
+                            let half = cells.get(x).is_some_and(Cell::is_tail);
                             let lead = x.checked_sub(1).and_then(|x| cells.get(x));
-                            half == lead.is_some_and(|cell| cell.ch != '\0' && cell.wide())
+                            half == lead.is_some_and(Cell::is_wide)
                         })
                 })
         });
@@ -1103,7 +1096,7 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
         // In `screen`: the text whole, and the next character right after its columns.
         let first = term(12, 2, &format!("a{text}|"));
         assert_eq!((first.plain(), first.screen.cursor.col), (format!("a{text}|\n\n"), columns + 2), "{name}");
-        assert_eq!(first.screen.cell_at(0, 1).map(|cell| cell.wide()), Some(columns == 2), "{name}");
+        assert_eq!(first.screen.cell_at(0, 1).map(|cell| cell.width == Width::Two), Some(columns == 2), "{name}");
         // Through `screen.styled`, read back: the same cells.
         let mut second = Term::new(12, 2);
         second.feed(first.styled().lines().next().unwrap().as_bytes());
@@ -1121,8 +1114,8 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
         (0..8).map(|x| back.screen.cell_at(0, x)).collect::<Vec<_>>(),
         (0..8).map(|x| apart.screen.cell_at(0, x)).collect::<Vec<_>>()
     );
-    let mut long = term(8, 1, &format!("e{}", "\u{301}".repeat(12)));
-    assert_eq!(long.plain().chars().count(), 10 + 1);
+    let mut long = term(8, 1, &format!("e{}", "\u{301}".repeat(70)));
+    assert_eq!(long.plain().chars().count(), 1 + 63 + 1);
     assert_eq!(long.take(0).refused.len(), 1);
     // What joins a character that found no room goes with it, and joins nothing else.
     assert_eq!(term(1, 2, "A\u{754c}\u{301}").plain(), "A\n\n");
@@ -1152,8 +1145,6 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
     assert_eq!(term(12, 1, "\u{1100}\x1b[3b|").screen.cursor.col, 9);
     // A mark every terminal gives a column has one here (a halfwidth voiced mark; a skin tone alone).
     assert_eq!((term(8, 1, "\u{ff76}\u{ff9e}|").screen.cursor.col, term(8, 1, "\u{1f3fd}|").screen.cursor.col), (3, 3));
-    // A cluster ends at its first empty place, for U+FE0F as for the columns added up.
-    assert_eq!(crate::width::width('1', &['\0', '\u{fe0f}']), 1);
     // A program that asks is told clusters are always on.
     assert_eq!(term(8, 1, "\x1b[?2027$p").take(0).reply, b"\x1b[?2027;3$y");
 }
@@ -1238,10 +1229,10 @@ fn a_gap_left_inside_a_widened_row_is_one_again_when_the_row_is_as_narrow_as_it_
 fn a_screen_read_from_nothing_is_one_blank_cell_with_the_cursor_shown() {
     let screen = files::Shown::read("", 0, "0 0 shown 0", "");
     assert_eq!(
-        (screen.rows.len(), screen.rows[0].len(), screen.cursor, screen.shape.number()),
-        (1, 1, Some((0, 0)), 0)
+        (screen.row(1).is_none(), screen.row(0).map(Iterator::count), screen.cursor, screen.shape.number()),
+        (true, Some(1), Some((0, 0)), 0)
     );
-    assert!(screen.cell_at(0, 0).is_some_and(|cell| cell.ch == ' '));
+    assert!(screen.cell_at(0, 0).is_some_and(|cell| cell.text == " "));
 }
 
 #[test]
@@ -1368,8 +1359,8 @@ fn a_styled_row_longer_than_the_widest_pane_is_cut_off_as_at_any_width() {
     for cols in [3, 499, 500, 9999, usize::MAX] {
         let wide = cols.min(500);
         let screen = files::Shown::read(&format!("{}Z\n", "a".repeat(wide)), cols, "", "");
-        assert_eq!(screen.rows[0].len(), wide, "{cols}");
-        assert_eq!(screen.cell_at(0, wide - 1).map(|cell| cell.ch), Some('a'), "{cols}");
+        assert_eq!(screen.row(0).map(Iterator::count), Some(wide), "{cols}");
+        assert_eq!(screen.cell_at(0, wide - 1).map(|cell| cell.text), Some("a"), "{cols}");
         assert_eq!(screen.cell_at(0, wide), None, "{cols}");
     }
 }
@@ -1389,8 +1380,8 @@ fn a_wrap_that_waits_on_the_alternate_screen_is_done_after_a_resize_that_keeps_t
     let mut term = term(4, 3, "\x1b[?1049hABCD");
     term.resize(4, 4);
     term.feed(b"E");
-    let ch = |row, col| term.screen.cell_at(row, col).map(|cell| cell.ch);
-    assert_eq!((ch(0, 3), ch(1, 0)), (Some('D'), Some('E')));
+    let ch = |row, col| term.screen.cell_at(row, col).map(|cell| cell.text);
+    assert_eq!((ch(0, 3), ch(1, 0)), (Some("D"), Some("E")));
 }
 
 #[test]
@@ -1399,7 +1390,7 @@ fn a_wrap_that_waits_on_the_alternate_screen_is_forgotten_when_its_row_is_cut() 
     term.resize(4, 2);
     term.feed(b"E");
     let row =
-        |row: usize| (0..4).filter_map(|col| term.screen.cell_at(row, col)).map(|cell| cell.ch).collect::<String>();
+        |row: usize| (0..4).filter_map(|col| term.screen.cell_at(row, col)).map(|cell| cell.text).collect::<String>();
     assert_eq!((row(0).as_str(), row(1).as_str()), ("TOP ", "MIDE"));
 }
 
@@ -1443,7 +1434,7 @@ fn in_memory_vt_api_for_external_consumers() {
     let def = Term::new(0, 0);
     let def = def.shown();
     assert_eq!((def.cols(), def.rows(), def.cursor_shown(), def.is_alt()), (1, 1, true, false));
-    assert_eq!(def.row(0).and_then(|r| r.first()).map(|c| c.ch), Some(' '));
+    assert_eq!(def.row(0).and_then(|mut r| r.next()).map(|c| c.text), Some(" "));
 
     let mut t = Term::new(10, 4);
     // Style flags and underline styles are all directly readable.
@@ -1584,4 +1575,96 @@ fn a_scroll_region_is_two_rows_on_the_screen_and_the_whole_screen_after_a_resize
     assert_eq!(term.margins(), (4, 5));
     term.resize(5, 8);
     assert_eq!(term.margins(), (0, 7));
+}
+
+#[test]
+fn every_cell_is_as_wide_as_its_text_and_a_wide_one_has_its_second_column() {
+    let bits = ["日本", "\u{1f468}\u{200d}\u{1f469}", "e\u{301}", "\u{2764}", "\u{fe0f}", "1\u{fe0f}", "ab", "\x1b[2@"];
+    let more = ["\x1b[3P", "\x1b[99G", "\x1b[4h", "\x1b[4l", "\r\n", "\x1b[H", "\x1b[2;3H", "\x1b[S", "\x1b[K"];
+    let more = more.into_iter().chain(["\x1b[?7l", "\x1b[?7h", "\x08", "\x1b[?1049h", "\x1b[?1049l", "\x1b#8"]);
+    let bits: Vec<&str> = bits.into_iter().chain(more).collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut term = Term::new(7, 3);
+    for step in 0..3000 {
+        term.feed(bits[next(bits.len())].as_bytes());
+        if next(20) == 0 {
+            term.resize(1 + next(9), 1 + next(4));
+        }
+        for row in term.screen.main.grid.iter().chain(term.screen.alt.grid.iter()) {
+            let cells = row.cells();
+            assert!(!cells.last().is_some_and(Cell::is_wide), "{step}");
+            for (x, cell) in cells.iter().enumerate() {
+                let lead = x.checked_sub(1).and_then(|x| cells.get(x)).is_some_and(Cell::is_wide);
+                assert_eq!(cell.is_tail(), lead, "{step}");
+                let columns = if cell.is_tail() { 0 } else { 1 + usize::from(cell.is_wide()) };
+                assert_eq!(crate::width::width(row.str(cell)), columns, "{step} {:?}", row.str(cell));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cluster_and_the_clusters_of_a_row_are_bounded_and_what_is_written_over_frees_its_room() {
+    // A row keeps 4 KiB of the text of its characters of more than one part: past that, what
+    // would make one longer is dropped, and said so.
+    let tenth = format!("e{}", "\u{1d167}".repeat(9));
+    let mut full = term(200, 1, &tenth.repeat(200));
+    let row = &full.screen.buffer().grid[0];
+    let whole = row.cells().iter().filter(|cell| row.str(cell) == tenth).count();
+    assert!(row.cells().iter().all(|cell| tenth.starts_with(row.str(cell))));
+    assert_eq!(
+        (whole, row.cells().iter().filter(|cell| row.str(cell) == "e").count()),
+        (4096 / 37, 200 - 4096 / 37 - 1)
+    );
+    assert!(full.take(0).refused.iter().any(|why| why.contains("4 KiB")));
+    // Written over again and again, a row has room for what it shows.
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    let mut again = Term::new(20, 1);
+    for _ in 0..200 {
+        again.feed(format!("\r{}", family.repeat(10)).as_bytes());
+    }
+    assert_eq!(again.plain(), format!("{}\n", family.repeat(10)));
+    assert!(again.take(0).refused.is_empty());
+}
+
+#[test]
+fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
+    let (family, long) = ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", format!("e{}", "\u{301}".repeat(40)));
+    let line = format!("ab{family}cd{long}ef{family}");
+    let mut term = term(13, 4, &line);
+    let all = |term: &Term| (term.peek().history.clone() + &term.plain()).replace('\n', "");
+    term.feed(b"\x1b[1;1H\x1b[2@");
+    assert_eq!(all(&term), format!("  {line}"));
+    term.feed(b"\x1b[2P");
+    assert_eq!(all(&term), line);
+    for cols in [3, 5, 2, 13] {
+        term.resize(cols, 4);
+        assert_eq!(all(&term), line, "{cols}");
+    }
+}
+
+#[test]
+fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
+    for codes in ["1;4:3;5;7;8;2;3;9;58:2::1:2:3", "21;6", "4:5;25", "4;4:0;5", "4:2;24;1", "4:9;58:5:7"] {
+        let mut asked = term(4, 1, &format!("\x1b[{codes}m\x1bP$qm\x1b\\"));
+        let style = asked.screen.cursor.style;
+        let reply = String::from_utf8(asked.take(0).reply).unwrap();
+        let body = reply.strip_prefix("\x1bP1$r").and_then(|body| body.strip_suffix("\x1b\\")).unwrap();
+        // What DECRQSS answers, and the codes the style is written with, set the same style again.
+        let mut written = String::new();
+        style.sgr(&mut written);
+        for again in [format!("\x1b[{body}"), written] {
+            assert_eq!(term(4, 1, &again).screen.cursor.style, style, "{codes} {again:?}");
+        }
+    }
+    let style = term(4, 1, "\x1b[4:3;6m").screen.cursor.style;
+    assert_eq!((style.underline, style.blink), (Some(Underline::Curly), Some(Blink::Slow)));
+    let style = term(4, 1, "\x1b[21;5;4:0;25m").screen.cursor.style;
+    assert_eq!((style.underline, style.blink), (None, None));
 }

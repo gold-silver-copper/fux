@@ -6,8 +6,8 @@
 
 use crate::sys::{self, Winsize};
 use crate::term::files::Shown;
-use crate::term::{Cell, Color, MORE, Modes, MouseMode, SIZE_MAX, Style, Term, base64_encode};
-use crate::width::Joiner;
+use crate::term::{CellRef, Color, Modes, MouseMode, SIZE_MAX, Style, Term, Width, base64_encode};
+use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -95,7 +95,7 @@ struct View {
     unwritten: usize,
     size: Winsize,
     /// What the terminal shows now, to send only what changes.
-    front: Vec<Cell>,
+    front: Vec<Drawn>,
     /// What the last frame was drawn from.
     from: Option<From>,
     /// The workspace's panes, in birth order, as last looked at; the stamp of its folder then and
@@ -761,7 +761,7 @@ impl View {
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
         if size != self.size || self.front.len() != w * h {
             self.size = size;
-            self.front = vec![Cell { ch: '\u{1}', ..Cell::blank(Style::default()) }; w * h];
+            self.front = vec![Drawn { text: "\u{1}".into(), ..Drawn::blank(Style::default()) }; w * h];
             out.push_str("\x1b[m\x1b[2J");
         }
         self.list(false);
@@ -797,7 +797,7 @@ impl View {
             bg: bg.map_or(Color::Default, Color::Indexed),
             ..Style::default()
         };
-        let mut back = vec![Cell::blank(Style::default()); w * h];
+        let mut back = vec![Drawn::blank(Style::default()); w * h];
         let mut cursor = String::new();
         let mut title = None;
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
@@ -822,18 +822,19 @@ impl View {
             }
             for y in 0..h {
                 for x in 0..w {
-                    let mut cell = pane.screen.cell_at(y, x).copied().unwrap_or(Cell::blank(Style::default()));
+                    let mut cell = pane.screen.cell_at(y, x).map_or(Drawn::blank(Style::default()), Drawn::of);
                     // Half a wide character at the terminal's edge is drawn as a blank.
-                    let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.ch == '\0');
-                    cell = if cut { Cell::blank(cell.style) } else { cell };
+                    let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail);
+                    cell = if cut { Drawn::blank(cell.style) } else { cell };
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
-                    let first = x - usize::from(cell.ch == '\0' && x > 0);
+                    let first = x - usize::from(cell.width == Width::Tail && x > 0);
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
-                    if let Some(whole) = pane.screen.cell_at(y, first).filter(|c| c.spill() > 0 && self.joins.is_none())
-                        && first + 1 + usize::from(whole.wide()) + whole.spill() > w
+                    if let Some(whole) =
+                        pane.screen.cell_at(y, first).filter(|c| spill(c.text) > 0 && self.joins.is_none())
+                        && first + 1 + usize::from(whole.width == Width::Two) + spill(whole.text) > w
                     {
-                        cell = Cell { ch: '?', more: ['\0'; MORE], ..cell };
+                        cell = Drawn { text: "?".into(), width: Width::One, style: cell.style };
                     }
                     if let Some(slot) = back.get_mut(y * w + x) {
                         *slot = cell;
@@ -913,24 +914,26 @@ impl View {
         for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
-            let apart = new.ch != '\0' && joiner.joins(new.ch);
-            if apart {
+            let mut chars = new.text.chars();
+            let first = chars.next();
+            let apart = first.is_some_and(|first| joiner.joins(first));
+            if let Some(first) = first.filter(|_| apart) {
                 joiner = Joiner::default();
-                joiner.joins(new.ch);
+                joiner.joins(first);
             }
-            new.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
+            chars.for_each(|c| _ = joiner.joins(c));
             let same = new == old;
-            *old = *new;
+            old.clone_from(new);
             if same && i >= again {
                 continue;
             }
-            if new.ch == '\0' {
+            if new.width == Width::Tail {
                 continue;
             }
             let place = format!("\x1b[{};{}H", y + 1, x + 1);
             // Anything but plain ASCII is placed by its row and column, and so is what follows it:
             // your terminal's idea of a character's columns, or of what joins what, may not be fux's.
-            let ascii = new.ch.is_ascii() && new.more.first() == Some(&'\0');
+            let ascii = new.text.len() == 1;
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
             if at != Some(i) || !ascii || x == 0 {
@@ -945,12 +948,12 @@ impl View {
             }
             // A wide character that may come out narrower (one of several parts, an emoji) is
             // drawn over two blanks; the cells one may come out over are sent after it.
-            if new.wide() && !new.plain() {
+            if new.width == Width::Two && !plain(&new.text) {
                 out.push_str("  ");
                 out.push_str(&place);
             }
-            out.extend(new.chars());
-            again = again.max(i + 1 + usize::from(new.wide()) + new.spill());
+            out.push_str(&new.text);
+            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
             at = ascii.then_some(i + 1);
         }
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
@@ -973,7 +976,7 @@ impl View {
 /// Text of the viewer's own (a pane's state, a message) as cells: a control character becomes
 /// `?`, and the rest is cut into characters as a pane's text is, by the emulator. So nothing from
 /// a file's name or a script's words reaches the terminal as anything but text.
-fn cells(text: &str, style: Style) -> Vec<Cell> {
+fn cells(text: &str, style: Style) -> Vec<Drawn> {
     let mut bytes = String::new();
     style.sgr(&mut bytes);
     let text: Vec<char> = text.chars().take(SIZE_MAX / 2).collect();
@@ -981,23 +984,46 @@ fn cells(text: &str, style: Style) -> Vec<Cell> {
     // One row with room for all of it and a column to spare, so that nothing wraps.
     let mut row = Term::new(2 * text.len() + 1, 1);
     row.feed(bytes.as_bytes());
-    (0..row.shown().cursor().col()).filter_map(|x| row.shown().cell_at(0, x).copied()).collect()
+    (0..row.shown().cursor().col()).filter_map(|x| row.shown().cell_at(0, x).map(Drawn::of)).collect()
+}
+
+/// A cell as drawn: its own copy of its text, the columns it takes and its looks.
+#[derive(Clone, PartialEq)]
+struct Drawn {
+    text: String,
+    width: Width,
+    style: Style,
+}
+
+impl Drawn {
+    fn blank(style: Style) -> Drawn {
+        Drawn { text: " ".into(), width: Width::One, style: Style { bg: style.bg, ..Style::default() } }
+    }
+
+    fn of(cell: CellRef<'_>) -> Drawn {
+        Drawn { text: cell.text.into(), width: cell.width, style: cell.style }
+    }
+}
+
+/// How many columns more than fux gives it another terminal may give a character.
+fn spill(text: &str) -> usize {
+    spread(text).saturating_sub(width(text))
 }
 
 /// Puts cells on a row from column `x`, at most `room` of them and none past
 /// the row's end, which is all it can reach; a wide character that would be cut is a blank.
-fn put_cells(row: &mut [Cell], x: usize, room: usize, cells: &[Cell]) {
+fn put_cells(row: &mut [Drawn], x: usize, room: usize, cells: &[Drawn]) {
     let room = room.min(row.len().saturating_sub(x));
     // What is written over the right half of a wide character takes its left half with it.
     if room > 0
-        && row.get(x).is_some_and(|c| c.ch == '\0')
+        && row.get(x).is_some_and(|c| c.width == Width::Tail)
         && let Some(left) = row.get_mut(x.wrapping_sub(1))
     {
-        *left = Cell::blank(left.style);
+        *left = Drawn::blank(left.style);
     }
     for (i, (slot, cell)) in row.iter_mut().skip(x).zip(cells).take(room).enumerate() {
-        let cut = i + 1 == room && cells.get(i + 1).is_some_and(|next| next.ch == '\0');
-        *slot = if cut { Cell::blank(cell.style) } else { *cell };
+        let cut = i + 1 == room && cells.get(i + 1).is_some_and(|next| next.width == Width::Tail);
+        *slot = if cut { Drawn::blank(cell.style) } else { cell.clone() };
     }
 }
 

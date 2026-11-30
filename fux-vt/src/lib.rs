@@ -10,8 +10,9 @@ mod grid;
 mod tests;
 pub mod width;
 
-use crate::grid::{Grid, Margins, Row};
-use crate::width::{Joiner, plain, spread, width};
+use crate::grid::{CLUSTER_MAX, Cell, Grid, Loose, Margins, Row};
+pub use crate::grid::{CellRef, Width};
+use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -230,42 +231,6 @@ impl Palette {
     }
 }
 
-/// A character can have this many parts after its first; more are dropped.
-pub const MORE: usize = 9;
-
-/// One character cell. `ch` is NUL in the second half of a wide character.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Cell {
-    pub ch: char,
-    /// The rest of the character (the cluster): marks, joiners and what they join.
-    pub more: [char; MORE],
-    pub style: Style,
-}
-
-impl Cell {
-    pub fn blank(style: Style) -> Cell {
-        Cell { ch: ' ', more: ['\0'; MORE], style: Style { bg: style.bg, ..Style::default() } }
-    }
-    pub fn wide(&self) -> bool {
-        width(self.ch, &self.more) == 2
-    }
-    /// Whether every terminal gives this character the columns it has here.
-    pub fn plain(&self) -> bool {
-        plain(self.ch, &self.more)
-    }
-    /// How many columns more than its own another terminal may give this character.
-    pub fn spill(&self) -> usize {
-        spread(self.ch, &self.more).saturating_sub(width(self.ch, &self.more))
-    }
-    /// The text this cell contributes. Its wide continuation and unused slots contribute nothing.
-    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
-        std::iter::once(self.ch).chain(self.more.iter().copied()).filter(|&c| self.ch != '\0' && c != '\0')
-    }
-    fn bytes(&self) -> usize {
-        self.chars().map(char::len_utf8).sum()
-    }
-}
-
 /// What DECRQM answers about a mode: DECRPM's second parameter (DEC STD 070 5-195).
 #[derive(Clone, Copy)]
 enum ModeReport {
@@ -346,9 +311,9 @@ pub struct Out {
 
 /// The character printed last, until its cell is moved or written: where the cursor was left, and
 /// the character's place and what was in that cell before (no place, if it found no room).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Last {
-    at: Option<(usize, usize, Cell)>,
+    at: Option<(usize, usize, Loose)>,
     cursor: (usize, usize, bool),
     joiner: Joiner,
 }
@@ -631,8 +596,8 @@ impl Screen {
         self.which == Which::Alt
     }
 
-    pub fn row(&self, row: usize) -> Option<&[Cell]> {
-        self.buffer().grid.get(row).map(Row::cells)
+    pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
+        self.buffer().grid.get(row).map(Row::iter)
     }
 
     /// Whether `row` continues from the row above it (soft-wrapped).
@@ -640,7 +605,11 @@ impl Screen {
         self.buffer().grid.get(row).is_some_and(Row::continues)
     }
 
-    pub fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
+    pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
+        self.buffer().grid.get(row)?.cell(col)
+    }
+
+    fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
         self.buffer().grid.get(row)?.cells().get(col)
     }
 
@@ -787,24 +756,17 @@ impl Term {
     /// a row that does not go on from it ends it first (what it went on in was erased).
     /// Past `limit` bytes waiting in `out` the row is not kept, which is what false says:
     /// it ends the line it would have gone on.
-    fn row_history(
-        text: &[Cell],
-        continues: bool,
-        goes_on: bool,
-        limit: usize,
-        tail: &mut Tail,
-        out: &mut Out,
-    ) -> bool {
+    fn row_history(row: &Row, text: &[Cell], goes_on: bool, limit: usize, tail: &mut Tail, out: &mut Out) -> bool {
         let out = &mut out.history;
         let kept = out.len() < limit;
-        if tail.open.is_some() && !(kept && continues) {
+        if tail.open.is_some() && !(kept && row.continues()) {
             tail.end(out);
         }
         if !kept {
             return false;
         }
         let start = out.len();
-        files::row_text(text, goes_on, out);
+        files::row_text(row, text, goes_on, out);
         tail.open = goes_on.then(|| tail.open.unwrap_or(0) + out.len() - start);
         if !goes_on {
             tail.end(out);
@@ -854,7 +816,7 @@ impl Term {
         let mut left = bytes.checked_sub(before)?;
         for (y, (row, goes_on)) in with_next(main).enumerate().skip(first) {
             for (x, cell) in row.text(goes_on).iter().enumerate() {
-                let Some(rest) = left.checked_sub(cell.bytes()) else { return Some((y, x)) };
+                let Some(rest) = left.checked_sub(row.str(cell).len()) else { return Some((y, x)) };
                 left = rest;
             }
             // (At a row's end rather than at the start of the row the line goes on in: where
@@ -873,7 +835,8 @@ impl Term {
     /// the screen, and a scroll with no mark on its rows costs none.
     fn texts(&self, rows: std::ops::Range<usize>) -> Vec<At> {
         let main = &self.screen.main.grid;
-        let text = |row: &Row, upto: usize| row.text(true).iter().take(upto).map(Cell::bytes).sum::<usize>();
+        let text =
+            |row: &Row, upto: usize| row.text(true).iter().take(upto).map(|cell| row.str(cell).len()).sum::<usize>();
         let last = main.len().saturating_sub(1);
         let on = |at: At| match at {
             At::Screen(row, col) if rows.contains(&row) => Some((row.min(last), col)),
@@ -944,27 +907,10 @@ impl Term {
         Cell::blank(self.screen.cursor.style)
     }
 
-    /// Repairs a row after cells moved: half of a wide character becomes a blank.
-    fn tidy(&mut self, row: usize) {
-        let Some(cells) = self.grid().cells_mut(row) else {
-            return;
-        };
-        let mut lead = false;
-        for i in 0..cells.len() {
-            let next_is_half = cells.get(i + 1).is_some_and(|c| c.ch == '\0');
-            let Some(cell) = cells.get_mut(i) else { return };
-            let wide = cell.wide();
-            if (cell.ch == '\0' && !lead) || (wide && !next_is_half) {
-                *cell = Cell { style: cell.style, ..Cell::blank(cell.style) };
-            }
-            lead = wide && next_is_half;
-        }
-    }
-
     /// Blanks a wide character that a boundary before column `at` would cut in two.
     fn split(&mut self, row: usize, at: usize) {
         let blank = self.blank();
-        if self.screen.cell_at(row, at).is_some_and(|c| c.ch == '\0') {
+        if self.screen.cell(row, at).is_some_and(Cell::is_tail) {
             self.forget((row, at.saturating_sub(1))..(row, at + 1));
             self.grid().fill(row, at.saturating_sub(1)..at + 1, blank);
         }
@@ -986,7 +932,6 @@ impl Term {
         if col == 0 {
             self.grid().set_continues(row, goes_on);
         }
-        self.tidy(row);
     }
 
     /// Row `row` no longer goes on from the one above it: its neighbour is another now.
@@ -998,7 +943,7 @@ impl Term {
     fn erase(&mut self, mut from: (usize, usize), mut to: (usize, usize)) {
         let (blank, cols) = (self.blank(), self.screen.cols());
         // (Half a wide character erased is the character erased: its other cell is of the erased part.)
-        let half = |(row, at)| usize::from(self.screen.cell_at(row, at).is_some_and(|cell| cell.ch == '\0'));
+        let half = |(row, at)| usize::from(self.screen.cell(row, at).is_some_and(Cell::is_tail));
         (from.1, to.1) = (from.1.saturating_sub(half(from)), to.1 + half(to));
         self.forget(from..to);
         for row in from.0..=to.0 {
@@ -1052,8 +997,7 @@ impl Term {
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
-                let continues = row.continues();
-                full |= !Term::row_history(text, continues, goes_on, self.history_max, &mut self.tail, &mut self.out);
+                full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
             }
             self.grid().empty(y, used, blank);
         }
@@ -1117,7 +1061,7 @@ impl Term {
 
     /// Forgets the character printed last if its cell is one of `cells`, in reading order.
     fn forget(&mut self, cells: std::ops::Range<(usize, usize)>) {
-        self.cluster.take_if(|last| last.at.is_some_and(|(row, col, _)| cells.contains(&(row, col))));
+        self.cluster.take_if(|last| last.at.as_ref().is_some_and(|(row, col, _)| cells.contains(&(*row, *col))));
     }
 
     /// The character printed last, while text goes on from it: the cursor is where that left it (a
@@ -1133,53 +1077,61 @@ impl Term {
         }
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
         let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
+        let mut bytes = [0; 4];
+        let text: &str = c.encode_utf8(&mut bytes);
         if joiner.joins(c) {
             self.join(c);
-        } else if width(c, &[]) == 0 {
+        } else if width(text) == 0 {
             // A mark or a joiner with nothing to go on: it has no place on a screen.
             self.cluster = None;
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
             (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
-            let new = Cell { ch: c, more: ['\0'; MORE], style: self.screen.cursor.style };
-            self.place(new, width(c, &[]) == 2, 0);
+            self.place(text, self.screen.cursor.style, width(text) == 2, 0);
         }
         // What the next character must find to go on from this one.
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
-        self.cluster = self.cluster.map(|last| Last { cursor: here, joiner, ..last });
+        if let Some(last) = &mut self.cluster {
+            (last.cursor, last.joiner) = (here, joiner);
+        }
     }
 
     /// Adds `c` to the character printed last: it is the same cluster (UAX #29).
     fn join(&mut self, c: char) {
-        let Some((row, col, under)) = self.cluster.and_then(|last| last.at) else { return };
+        let Some((row, col, under)) = self.cluster.as_ref().and_then(|last| last.at.clone()) else { return };
         let (cols, autowrap) = (self.screen.cols(), self.screen.autowrap);
-        let Some(cell) = self.grid().cells_mut(row).and_then(|cells| cells.get_mut(col)) else { return };
-        let (whole, was_wide) = (*cell, cell.wide());
-        let Some(slot) = cell.more.iter_mut().find(|m| **m == '\0') else {
-            return self.refuse("a character lost its end: it had more than ten parts");
+        let Some((cells, cell)) = self.screen.buffer().grid.get(row).and_then(|row| Some((row, row.cells().get(col)?)))
+        else {
+            return;
         };
-        *slot = c;
-        let grown = *cell;
-        if grown.wide() && !was_wide {
+        let (mut grown, style, was_wide) = (cells.str(cell).to_string(), cell.style, cell.is_wide());
+        grown.push(c);
+        if grown.len() > CLUSTER_MAX {
+            return self.refuse("a character lost its end: it was over 128 bytes");
+        }
+        if width(&grown) == 2 && !was_wide {
             // U+FE0F asked an emoji for its picture, which takes a second column: the
             // character is put again, in a place of its own, and at a row's end it wraps whole.
             if cols < 2 || (col + 2 > cols && !autowrap) {
-                *cell = whole;
                 return;
             }
             if col + 2 > cols {
                 // It leaves the row's last cell as it found it.
-                *cell = under;
+                self.grid().put(row, col, under.0.str(&under.1), under.0.style, false);
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col, false);
-            self.cluster = self.cluster.map(|last| Last { at: None, ..last });
-            self.place(grown, true, 1);
+            if let Some(last) = &mut self.cluster {
+                last.at = None;
+            }
+            self.place(&grown, style, true, 1);
+        } else if !self.grid().put(row, col, &grown, style, true) {
+            self.refuse("a character lost its end: its row had 4 KiB of characters of more than one part");
         }
     }
 
     /// Puts a character at the cursor, on the next row if this one has no room, and moves on. In insert
     /// mode it puts in the columns it takes but the `has` it has there already (none, where it wraps).
-    fn place(&mut self, new: Cell, wide: bool, mut has: usize) {
+    fn place(&mut self, text: &str, style: Style, wide: bool, mut has: usize) {
         let mut wrapped = false;
         if wide && self.screen.cols() < 2 {
             return;
@@ -1192,7 +1144,7 @@ impl Term {
                 // (On the last row below the scroll region nothing scrolls and the cursor stays, as in
                 // xterm: that row is the line it was, and goes on from no other.)
                 let (waiting, row) = (self.screen.cursor.wrap, self.screen.cursor.row);
-                let last = self.screen.row(row).and_then(<[Cell]>::last);
+                let last = self.screen.buffer().grid.get(row).and_then(|row| row.cells().last());
                 if !waiting && last.is_some_and(|last| *last == Cell::blank(last.style)) {
                     self.grid().set_gap(row);
                 }
@@ -1207,13 +1159,13 @@ impl Term {
         let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
         let cells = 1 + usize::from(wide);
         let blank = self.blank();
-        let mut under = blank;
+        let mut under: Loose = (blank, String::new());
         if self.insert {
             // (The marks after it go with their cells, as when CSI @ makes the room.)
             self.shift(row, col + has, cells.saturating_sub(has), true, col + 1);
         }
         if row < self.screen.rows() {
-            let half = |screen: &Screen, col: usize| screen.cell_at(row, col).is_some_and(|c| c.ch == '\0');
+            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
             // What this overwrites or parts may be half of a wide character: blank the other half.
             if col > 0 && half(&self.screen, col) {
                 self.grid().fill(row, col - 1..col, blank);
@@ -1221,14 +1173,14 @@ impl Term {
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
-            under = self.screen.cell_at(row, col).copied().filter(|c| c.ch != '\0' && !self.insert).unwrap_or(blank);
+            let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.loose(col));
+            under = was.filter(|was| !was.0.is_tail() && !self.insert).unwrap_or(under);
             if half(&self.screen, col + cells) {
                 self.grid().fill(row, col + cells..col + cells + 1, blank);
             }
-            self.grid().fill(row, col..col + 1, new);
-            if wide {
-                self.grid().fill(row, col + 1..col + 2, Cell { ch: '\0', more: ['\0'; MORE], style: new.style });
-            }
+            // (Its second column is a blank if its text has no room in the row but its first character, which is narrow.)
+            self.grid().fill(row, col + 1..col + cells, blank);
+            self.grid().put(row, col, text, style, false);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
             }
@@ -1297,7 +1249,7 @@ impl Term {
         self.mark_texts(0..usize::MAX);
         let blank = Cell::blank(Style::default());
         let alt = self.screen.is_alt();
-        let last = self.going_on().and_then(|last| last.at).filter(|_| !alt);
+        let last = self.going_on().and_then(|last| last.at.clone()).filter(|_| !alt);
         let (main, cut) = (&mut self.screen.main.grid, &mut self.screen.alt.grid);
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
@@ -1306,7 +1258,7 @@ impl Term {
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
         let mut places = vec![if alt { saved } else { cursor }, saved];
-        places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
+        places.push(last.as_ref().map_or(cursor, |(row, col, _)| (*row, *col, false)));
         let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
@@ -1337,7 +1289,7 @@ impl Term {
         let mut full = false;
         for (row, goes_on) in with_next(&wrapped).take(up) {
             let text = row.text(goes_on);
-            full |= !Term::row_history(text, row.continues(), goes_on, self.history_max, &mut self.tail, &mut self.out);
+            full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
         }
         wrapped.drain(..up);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
@@ -1362,8 +1314,10 @@ impl Term {
             // The character printed last is where it was in the text: what comes next may join it.
             let (at_row, at_col) = fit(at(2));
             let place = last.filter(|_| at(2).0 >= up).map(|(.., under)| (at_row, at_col, under));
-            self.cluster =
-                self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
+            self.cluster = match (self.cluster.take(), place) {
+                (Some(last), Some(place)) => Some(Last { at: Some(place), cursor: here, ..last }),
+                _ => None,
+            };
         }
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
@@ -1569,7 +1523,8 @@ impl Term {
             (b'#', b'8') => {
                 // (A screen erased whole, as by every other erase of it, then written over.)
                 self.erase((0, 0), (self.screen.rows() - 1, self.screen.cols()));
-                self.fill(Cell { ch: 'E', ..Cell::blank(Style::default()) });
+                let (rows, cols) = (self.screen.rows(), self.screen.cols());
+                (0..rows * cols).for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", Style::default(), false));
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
                 (self.margins, self.screen.cursor.origin) = (Margins::full(self.screen.rows()), false);
                 self.move_to(0, 0);
@@ -1887,7 +1842,7 @@ impl Term {
                 let mut sum = 0u32;
                 for y in top..=bottom {
                     for cell in (left..=right).filter_map(|x| self.screen.cell_at(y, x)) {
-                        sum = cell.chars().fold(sum, |sum, c| sum.wrapping_add(u32::from(c)));
+                        sum = cell.text.chars().fold(sum, |sum, c| sum.wrapping_add(u32::from(c)));
                     }
                 }
                 let pid = self.arg(0, 0);
@@ -2199,7 +2154,9 @@ fn reflow<'a>(
     // The lines, what fills the rest of each one's last row (the colour of the blanks it ended
     // in), and whether its first row goes on from the row before still (history's last, or a row
     // that is kept as it is); and for each old row the line it is part of and where in it the row starts.
-    let mut lines: Vec<(Vec<Cell>, Cell, bool)> = Vec::new();
+    // (Each cell of a line with the row it is of, which has its text.)
+    type Line<'a> = (Vec<(&'a Row, Cell)>, Cell, bool);
+    let mut lines: Vec<Line> = Vec::new();
     let mut origin: Vec<(usize, usize)> = Vec::new();
     let mut old = old.enumerate().peekable();
     while let Some((y, row)) = old.next() {
@@ -2207,50 +2164,50 @@ fn reflow<'a>(
             lines.push((Vec::new(), blank, row.continues()));
         }
         let goes_on = old.peek().is_some_and(|(_, next)| next.continues()) && !keep.contains(&y);
-        let (text, row) = (row.text(true).len(), row.cells());
+        let (text, cells) = (row.text(true).len(), row.cells());
         // (What is cut off a line's end is what is the same as the fill, and nothing else.)
-        let end = row.last().map_or(blank, |last| Cell::blank(last.style));
+        let end = cells.last().map_or(blank, |last| Cell::blank(last.style));
         let mut used = match goes_on {
             true => text,
-            false => row.iter().rposition(|cell| *cell != end).map_or(0, |last| last + 1),
+            false => cells.iter().rposition(|cell| *cell != end).map_or(0, |last| last + 1),
         };
         if places.first().is_some_and(|cursor| cursor.0 == y) && !goes_on {
-            used = used.max(places.first().map_or(0, |cursor| cursor.1).min(row.len()));
+            used = used.max(places.first().map_or(0, |cursor| cursor.1).min(cells.len()));
         }
         if keep.contains(&y) {
             // Cut, never inside a wide character.
-            used = used.min(cols - usize::from(row.get(cols).is_some_and(|half| half.ch == '\0')));
+            used = used.min(cols - usize::from(cells.get(cols).is_some_and(Cell::is_tail)));
         }
         let number = lines.len().saturating_sub(1);
         let Some((line, fill, _)) = lines.last_mut() else { continue };
         origin.push((number, line.len()));
-        line.extend(row.iter().take(used));
-        *fill = if used < row.len() { end } else { blank };
+        line.extend(cells.iter().take(used).map(|cell| (row, *cell)));
+        *fill = if used < cells.len() { end } else { blank };
     }
     // The new rows, and for each the line it is part of and where in it the row starts.
     let (mut rows, mut starts): (Vec<Row>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     for (number, (line, fill, on)) in lines.iter().enumerate() {
-        let (mut row, mut continues) = (Vec::with_capacity(cols), *on);
+        let (mut row, mut continues) = (Row::default(), *on);
         starts.push((number, 0));
         let mut i = 0;
-        while let Some(cell) = line.get(i) {
-            let unit = 1 + usize::from(line.get(i + 1).is_some_and(|half| half.ch == '\0' && cell.ch != '\0'));
+        while let Some(&(from, cell)) = line.get(i) {
+            let unit = 1 + usize::from(line.get(i + 1).is_some_and(|half| half.1.is_tail() && !cell.is_tail()));
             // A wide character on a screen one column wide: a blank stands where it was.
             let room = unit.min(cols);
-            if row.len() + room > cols {
+            if row.cells().len() + room > cols {
                 // The row is full, or a wide character leaves a gap at its end; the next goes on from it.
-                let gap = row.len() < cols;
-                rows.push(Row::new(std::mem::replace(&mut row, Vec::with_capacity(cols)), cols, blank, continues, gap));
+                let gap = row.cells().len() < cols;
+                rows.push(std::mem::take(&mut row).end(cols, blank, continues, gap));
                 starts.push((number, i));
                 continues = true;
             }
             match line.get(i..i + unit).filter(|_| room == unit) {
-                Some(cells) => row.extend(cells),
-                None => row.push(Cell::blank(cell.style)),
+                Some(cells) => cells.iter().for_each(|(from, cell)| row.push(cell, from)),
+                None => row.push(&Cell::blank(cell.style), from),
             }
             i += unit;
         }
-        rows.push(Row::new(row, cols, *fill, continues, false));
+        rows.push(row.end(cols, *fill, continues, false));
     }
     for place in places.iter_mut() {
         let (line, offset) = origin.get(place.0).map_or((usize::MAX, 0), |&(line, start)| (line, start + place.1));

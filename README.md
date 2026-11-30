@@ -710,9 +710,10 @@ Of the mouse, the UTF-8 and urxvt report forms
 viewer's own;
 links (OSC 8: a link's text is drawn as any other text); reading the clipboard (setting it
 works); a colour by its name (`OSC 4;1;red`) and the colours xterm has past the cursor's (OSC 13 to 19); the visual bell, the printer codes and memory lock; left and right margins; line feed mode (`CSI 20 h`);
-more than ten
-parts in one character (a letter with twelve marks loses the last three,
-and the pane's `log` says so); prompts of the viewer's own (renaming a pane
+more than 128
+bytes in one character (a letter with seventy two-byte marks loses those past the 63rd),
+or more than 4 KiB of characters of more than one part in one row (past that a new one
+keeps its first part; the pane's `log` says so of both); prompts of the viewer's own (renaming a pane
 would be a script); a copy mode (`C-b [` is the
 editor on the pane's text); Windows. `clear` clears the screen, not the
 `history` file (`CSI 3 J` is ignored).
