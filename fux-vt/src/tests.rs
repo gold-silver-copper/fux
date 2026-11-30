@@ -1176,6 +1176,21 @@ fn a_mark_joins_its_letter_when_a_scroll_above_parts_its_row() {
     }
     // A move away and back leaves the cursor where the letter left it: the mark is its too, as before.
     assert_eq!(term(8, 2, "i\x1b[C\x1b[D\u{301}").plain(), "i\u{301}\n\n");
+    // But not once its cell was moved or written while the cursor was away: by a scroll (S, T, IL,
+    // DL) over its row, an insert or delete in its row at or before it, or an erase of it.
+    assert_eq!(term(4, 3, "\x1b[1;2ra\x1b[2Ha\x1b[3H\x1b[T\x1b[2;2H\u{301}").plain(), "\na\n\n");
+    assert_eq!(term(4, 3, "a\x1b[2Ha\x1b[H\x1b[L\x1b[2;2H\u{301}").plain(), "\na\na\n");
+    assert_eq!(term(4, 3, "abcdefghijk\x1b[2;3r\x1b[2;1Hi\x1b[H\x1b[S\x1b[2;2H\u{301}").plain(), "abcd\nijk\n\n");
+    assert_eq!(term(4, 3, "abcdefghijk\x1b[2;3r\x1b[2;1Hi\x1b[M\x1b[C\u{301}").plain(), "abcd\nijk\n\n");
+    // (CSI @ at column 0 moves the first b into the second's cell, CSI 2P the b at column 2 into the
+    // first's: " bb" and "b", the mark dropped.)
+    assert_eq!(term(8, 1, "bb\x1b[D\x1b[D\x1b[@\x1b[C\x1b[C\u{301}").plain(), " bb\n");
+    assert_eq!(term(8, 1, "\x1b[3Gb\x1b[Hb\x1b[D\x1b[2P\x1b[C\u{301}").plain(), "b\n");
+    assert_eq!(term(4, 1, " \x1b[1K\u{301}").plain(), "\n");
+    // (Asked for again, the alternate screen is cleared where the cursor stays.)
+    assert_eq!(term(4, 1, "\x1b[?1049h \x1b[?1049h\u{301}").plain(), "\n");
+    // An emoji that U+FE0F widens at the row's end scrolls up with its own wrap: it is still the letter.
+    assert_eq!(term(4, 1, "abc\u{2764}\u{fe0f}\u{301}").plain(), "\u{2764}\u{fe0f}\u{301}\n");
 }
 
 #[test]

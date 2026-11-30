@@ -358,7 +358,7 @@ pub struct Out {
 
 /// The character printed last: where the cursor was left, and the character's place, its
 /// cell as it was left and what was in that cell before (no place, if it found no room).
-/// The cell is compared by its contents, so a scroll past the unmoved cursor forgets it.
+/// Its cell moved or written over, it is forgotten: an equal cell there is not it.
 #[derive(Clone, Copy)]
 struct Last {
     at: Option<(usize, usize, Cell, Cell)>,
@@ -991,6 +991,7 @@ impl Term {
         let goes_on = col == 0 && self.screen.row_wraps(row);
         self.split(row, col);
         self.split(row, if on { col } else { col.saturating_add(n) });
+        self.forget((row, col)..(row + 1, 0));
         let to = |c: usize| if on { (c + n).min(cols) } else { c.saturating_sub(n).max(col) };
         self.move_marks(|r, c| (r, if r == row && c >= marks { to(c) } else { c }));
         self.grid().shift(row, col, n, on, blank);
@@ -1011,6 +1012,7 @@ impl Term {
         // (Half a wide character erased is the character erased: its other cell is of the erased part.)
         let half = |(row, at)| usize::from(self.screen.cell_at(row, at).is_some_and(|cell| cell.ch == '\0'));
         (from.1, to.1) = (from.1.saturating_sub(half(from)), to.1 + half(to));
+        self.forget(from..to);
         for row in from.0..=to.0 {
             let (start, end) = (if row == from.0 { from.1 } else { 0 }, if row == to.0 { to.1 } else { cols });
             if start == 0 && end == cols {
@@ -1032,6 +1034,10 @@ impl Term {
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
         let kept = from == 0 && !self.screen.is_alt();
+        // (The row the text is wrapping out of keeps the character being put: it goes on below.)
+        if !wrapping {
+            self.forget((from, 0)..(bottom + 1, 0));
+        }
         // A mark on a row that goes into history is from then on a place in the text; on a row
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
         if kept {
@@ -1083,6 +1089,7 @@ impl Term {
         let (bottom, cols) = (self.margins().1, self.screen.cols());
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
+        self.forget((from, 0)..(bottom + 1, 0));
         self.move_marks(|row, col| match row {
             row if row < from || row > bottom => (row, col),
             row if row + n > bottom => (bottom, cols),
@@ -1101,10 +1108,6 @@ impl Term {
     fn linefeed(&mut self, wrapping: bool) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().1 {
-            // The character printed last goes up with its row; one that wrapped goes on below it.
-            if !wrapping {
-                self.cluster = None;
-            }
             self.scroll_up(self.margins().0, 1, wrapping);
         } else if self.screen.cursor.row + 1 < self.screen.rows() {
             self.screen.cursor.row += 1;
@@ -1114,7 +1117,6 @@ impl Term {
     fn reverse_linefeed(&mut self) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().0 {
-            self.cluster = None;
             self.scroll_down(self.margins().0, 1);
         } else {
             self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
@@ -1128,9 +1130,17 @@ impl Term {
         self.screen.cursor.wrap = false;
     }
 
+    /// Forgets the character printed last if its cell is one of `cells` (in reading order): what
+    /// is there now was moved or written there.
+    fn forget(&mut self, cells: std::ops::Range<(usize, usize)>) {
+        if self.cluster.and_then(|last| last.at).is_some_and(|(row, col, ..)| cells.contains(&(row, col))) {
+            self.cluster = None;
+        }
+    }
+
     /// The character printed last, while text goes on from it: the cursor is where that left it
-    /// and its cell is as it left it. A change of style or a title between a letter and its
-    /// accent moves nothing, a move or an erase does.
+    /// and its cell was not moved or written since. A change of style or a title between a letter
+    /// and its accent, or a move away and back, moves nothing.
     fn going_on(&self) -> Option<&Last> {
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
         self.cluster.as_ref().filter(|last| {
@@ -1282,6 +1292,7 @@ impl Term {
 
     fn fill(&mut self, cell: Cell) {
         let cols = self.screen.cols();
+        self.forget((0, 0)..(self.screen.rows(), 0));
         (0..self.screen.rows()).for_each(|row| self.grid().fill(row, 0..cols, cell));
     }
 
@@ -1869,17 +1880,8 @@ impl Term {
                 }
                 self.move_to_col(0);
             }
-            (0, 0, b'S' | b'T') => {
-                // A scroll past the cursor moves the character printed last: what comes in is not it.
-                if (self.margins().0..=self.margins().1).contains(&row) {
-                    self.cluster = None;
-                }
-                if last == b'S' {
-                    self.scroll_up(self.margins().0, n, false);
-                } else {
-                    self.scroll_down(self.margins().0, n);
-                }
-            }
+            (0, 0, b'S') => self.scroll_up(self.margins().0, n, false),
+            (0, 0, b'T') => self.scroll_down(self.margins().0, n),
             (0, 0, b'b') => {
                 for _ in 0..n * usize::from(printed != '\0') {
                     // Each one a character of its own, whatever would join it to the one before.
