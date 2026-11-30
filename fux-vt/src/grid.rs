@@ -146,9 +146,9 @@ pub enum Width {
 /// counts while it is the last cell; one left inside by a wider screen counts again if the
 /// screen is made as narrow as it was. The text is appended to (a cluster that ends it is
 /// replaced there), and what no cell has is dropped when it would be over `ROW_TEXT_MAX`, or
-/// the row is written over whole.
+/// the row is written over whole. (A reader has its cells as `CellRef`s, from `Out::rows`.)
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Row {
+pub struct Row {
     cells: Vec<Cell>,
     text: String,
     continues: bool,
@@ -157,23 +157,23 @@ pub(crate) struct Row {
 
 impl Row {
     /// The row made `cols` wide, padded with `fill`; `gap`, its last cell is a gap.
-    pub fn end(mut self, cols: usize, fill: Cell, continues: bool, gap: bool) -> Row {
+    pub(crate) fn end(mut self, cols: usize, fill: Cell, continues: bool, gap: bool) -> Row {
         self.cells.resize(cols, fill);
         (self.continues, self.gaps) = (continues, cols.checked_sub(1).filter(|_| gap).into_iter().collect());
         self
     }
 
-    pub fn cells(&self) -> &[Cell] {
+    pub(crate) fn cells(&self) -> &[Cell] {
         &self.cells
     }
 
     /// The text of `cell`, one of its cells.
-    pub fn str<'a>(&'a self, cell: &'a Cell) -> &'a str {
+    pub(crate) fn str<'a>(&'a self, cell: &'a Cell) -> &'a str {
         cell.str(&self.text)
     }
 
     /// Adds the text of `cells`, cells of its own, to `out`.
-    pub fn push_text(&self, cells: &[Cell], out: &mut String) {
+    pub(crate) fn push_text(&self, cells: &[Cell], out: &mut String) {
         for cell in cells {
             match cell.glyph {
                 Glyph::Narrow(Text::Char(bytes)) | Glyph::Wide(Text::Char(bytes)) => out.push(decode(bytes)),
@@ -197,7 +197,7 @@ impl Row {
     }
 
     /// Cell `col` taken out: if it has a cluster, that is put in `text` (which it then reads from).
-    pub fn take(&self, col: usize, text: &mut String) -> Option<Cell> {
+    pub(crate) fn take(&self, col: usize, text: &mut String) -> Option<Cell> {
         let was = self.cells.get(col)?;
         let mut cell = *was;
         if let Some(Text::Cluster(at, _)) = cell.text_mut() {
@@ -208,16 +208,19 @@ impl Row {
         Some(cell)
     }
 
+    /// Whether its line goes on from the row above it (it was wrapped into).
     pub fn continues(&self) -> bool {
         self.continues
     }
 
+    /// Whether its last cell is a gap: a blank that is no text of its line, as a wide character
+    /// had no room there and went to the next row.
     pub fn gap(&self) -> bool {
         self.cells.len().checked_sub(1).is_some_and(|last| self.gaps.contains(&last))
     }
 
     /// The cells of its text: if its line goes on in the next row, all but a gap at its end.
-    pub fn text(&self, goes_on: bool) -> &[Cell] {
+    pub(crate) fn text(&self, goes_on: bool) -> &[Cell] {
         self.cells.split_last().filter(|_| goes_on && self.gap()).map_or(&self.cells, |(_, text)| text)
     }
 
@@ -253,7 +256,7 @@ impl Row {
     /// their text (those it is put over, and in insert mode those pushed off the row's end):
     /// all of it, or (no room) its first character, at that one's width. It is decided before
     /// anything moves, so that what moves follows what is kept.
-    pub fn kept<'t>(&self, text: &'t str, wide: bool, gone: impl Fn(usize) -> bool) -> (&'t str, bool) {
+    pub(crate) fn kept<'t>(&self, text: &'t str, wide: bool, gone: impl Fn(usize) -> bool) -> (&'t str, bool) {
         let first = text.char_indices().nth(1).map_or(text, |(end, _)| text.get(..end).unwrap_or(text));
         let live = self.cells.iter().enumerate().filter(|(col, _)| !gone(*col));
         let live = live.map(|(_, cell)| match cell.glyph {
@@ -321,7 +324,7 @@ impl Row {
     /// Puts `cell` of row `from` after its cells, with what it has room for of its text (`kept`),
     /// and says by how many bytes its text grew (less than none: the row's room cut it): the
     /// second column of a wide character is a blank if the first came out narrow.
-    pub fn push(&mut self, cell: &Cell, from: &Row) -> isize {
+    pub(crate) fn push(&mut self, cell: &Cell, from: &Row) -> isize {
         let (col, text, style) = (self.cells.len(), from.str(cell), cell.style);
         let glyph = match cell.glyph {
             Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => Glyph::WideTail,

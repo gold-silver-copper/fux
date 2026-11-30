@@ -4,8 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::{
-    BOLD, Blink, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Style, Term,
-    Underline, Width, files, with_next,
+    BOLD, Blink, Cell, CellRef, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, ROWS_FULL,
+    ROWS_MAX, Row, STRIKE, Style, Term, Underline, Width, files, with_next,
 };
 
 impl Term {
@@ -1905,4 +1905,84 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
         }
         assert_eq!(state(&mut runs), state(&mut bytes), "step {step}: {:?}", String::from_utf8_lossy(&chunk));
     }
+}
+
+#[test]
+fn the_rows_kept_for_the_holder_have_the_text_history_has_and_the_looks_they_had_on_the_screen() {
+    let owned = |cells: &mut dyn Iterator<Item = CellRef<'_>>| -> Vec<(String, Width, Style)> {
+        cells.map(|cell| (cell.text.to_string(), cell.width, cell.style)).collect()
+    };
+    let (mut on, mut off) = (Term::new(10, 4), Term::new(10, 4));
+    on.set_keep_rows(true);
+    // Each step writes only below the rows it pushes to history (so those are as they were shown).
+    let steps: &[(&str, Option<(usize, usize)>)] = &[
+        ("\x1b[1;31;44mred\x1b[0m \u{4e2d}\u{6587}\r\n", None),
+        ("e\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} x\r\n", None),
+        ("\x1b[4mabcdefghijklmnopqrstuv\x1b[0m\r\n", None),
+        ("123456789\u{4e2d}\r\n", None),
+        ("\n\n", None),
+        ("\x1b[2;4r\x1b[4H\n\nin\x1b[1;3r\x1b[3H\nzz\x1b[r\x1b[4H", None),
+        ("", Some((10, 2))),
+        ("\n", Some((10, 4))),
+        ("\x1b[?1049h\n\n\n\n\n\x1b[?1049l\x1b[4H", None),
+        ("ABCDEFGHIJKLMNO\r\n", None),
+        ("\n\n", None),
+        ("\x1b[1H\x1b[2K\x1b[4H", None),
+        ("\n\n\n\n", None),
+    ];
+    let (mut history, mut rows): (String, Vec<(Row, bool)>) = Default::default();
+    for (bytes, size) in steps {
+        let shown: Vec<_> = (0..on.shown().rows()).map(|y| owned(&mut on.shown().row(y).unwrap())).collect();
+        for term in [&mut on, &mut off] {
+            term.feed(bytes.as_bytes());
+            size.map(|(cols, rows)| term.resize(cols, rows));
+        }
+        let (now, other) = (on.take(0), off.take(0));
+        assert!(other.rows.is_empty());
+        assert_eq!(now.history, other.history, "{bytes:?}");
+        for (y, (row, _)) in now.rows.iter().enumerate() {
+            assert_eq!(owned(&mut row.iter()), shown[y], "{bytes:?}");
+        }
+        history += &now.history;
+        rows.extend(now.rows);
+    }
+    let (mut text, mut open) = (String::new(), false);
+    for (row, goes_on) in &rows {
+        if open && !row.continues() {
+            text.push('\n');
+        }
+        let mut cells: Vec<_> = row.iter().collect();
+        if *goes_on && row.gap() {
+            cells.pop();
+        }
+        while !goes_on && cells.last().is_some_and(|cell| cell.text.trim().is_empty()) {
+            cells.pop();
+        }
+        text.extend(cells.iter().map(|cell| cell.text));
+        if !goes_on {
+            text.push('\n');
+        }
+        open = *goes_on;
+    }
+    assert_eq!(text, history);
+    let has = |is: &dyn Fn(&CellRef<'_>) -> bool| rows.iter().any(|(row, _)| row.iter().any(|cell| is(&cell)));
+    assert!(
+        has(&|cell| cell.width == Width::Two)
+            && has(&|cell| cell.text.len() > 4)
+            && has(&|cell| cell.style.fg != Style::default().fg)
+    );
+    assert!(rows.iter().any(|(row, goes_on)| *goes_on && row.gap()) && rows.iter().any(|(row, _)| row.continues()));
+}
+
+#[test]
+fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
+    let mut term = Term::new(2, 1);
+    term.set_keep_rows(true);
+    term.feed("x\r\n".repeat(ROWS_MAX + 10).as_bytes());
+    let out = term.take(0);
+    assert_eq!((out.rows.len(), out.history.len()), (ROWS_MAX, 2 * (ROWS_MAX + 10)));
+    assert_eq!(out.refused, [ROWS_FULL]);
+    term.feed(b"y\n");
+    let out = term.take(0);
+    assert_eq!((out.rows.len(), out.refused.len()), (1, 0));
 }

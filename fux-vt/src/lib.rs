@@ -10,8 +10,8 @@ mod grid;
 mod tests;
 pub mod width;
 
-use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins, Row};
-pub use crate::grid::{CellRef, Width};
+use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
+pub use crate::grid::{CellRef, Row, Width};
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -26,6 +26,9 @@ const HISTORY_FULL: &str = "lines were not kept in history: 4 MiB of it were wai
 /// (Room for an answer to every question about a colour that a viewer asks at its start.)
 const REPLY_MAX: usize = 16 << 10;
 const DROPPED: &str = "an answer to the program was dropped: 16 KiB of answers were waiting";
+/// The most rows kept for the holder (`Term::set_keep_rows`) between two takes.
+const ROWS_MAX: usize = 4096;
+const ROWS_FULL: &str = "rows were not kept: 4096 were waiting to be taken";
 const ROW_FULL: &str = "a character lost its end: its row had 4 KiB of characters of more than one part";
 /// The keyboard flags fux passes on (all of the kitty protocol's: escape codes told apart,
 /// presses and releases, alternate keys, every key as an escape code, the text a key gives),
@@ -300,6 +303,10 @@ pub struct Out {
     pub reply: Vec<u8>,
     /// Lines that scrolled off the top of the main screen, as plain text. History only grows.
     pub history: String,
+    /// The rows that went to history (whether or not it kept their text), oldest first, each with
+    /// whether its line goes on in the next (a line ends too where the next does not go on from
+    /// it, `Row::continues`). Empty unless `Term::set_keep_rows`.
+    pub rows: Vec<(Row, bool)>,
     /// What was dropped for being over a bound, or refused, for the log (each kind once).
     pub refused: Vec<&'static str>,
     /// What the program put on the clipboard last.
@@ -547,6 +554,7 @@ pub struct Term {
     tail: Tail,
     /// The most pending history bytes buffered in `Out` (0 disables string history buffering).
     history_max: usize,
+    keep_rows: bool,
     state: State,
     csi: Csi,
     /// The bytes read so far of a character of more than one.
@@ -676,6 +684,7 @@ impl Term {
             dropped: 0,
             tail: Tail::default(),
             history_max: HISTORY_PENDING_MAX,
+            keep_rows: false,
             state: State::Ground,
             csi: Csi::default(),
             utf8: Vec::new(),
@@ -731,6 +740,11 @@ impl Term {
         self.history_max = bytes;
     }
 
+    /// Keeps each row of the main screen that goes to history, with its cells, in `Out::rows`.
+    pub fn set_keep_rows(&mut self, on: bool) {
+        self.keep_rows = on;
+    }
+
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
     pub fn told(&mut self) -> &mut Told {
         &mut self.told
@@ -746,12 +760,16 @@ impl Term {
         self.out.history.len()
     }
 
-    /// What was produced since the last time this was asked: the answers and refusals; the history
+    /// What was produced since the last time this was asked: the answers, refusals and rows; the history
     /// once `over` bytes of it wait; and the rest (what the program said once) when `over` is 0.
     pub fn take(&mut self, over: usize) -> Out {
-        let (reply, refused) = (std::mem::take(&mut self.out.reply), std::mem::take(&mut self.out.refused));
+        let (reply, refused, rows) = (
+            std::mem::take(&mut self.out.reply),
+            std::mem::take(&mut self.out.refused),
+            std::mem::take(&mut self.out.rows),
+        );
         let all = self.waits() >= over;
-        let mut out = Out { reply, refused, ..if all { std::mem::take(&mut self.out) } else { Out::default() } };
+        let mut out = Out { reply, refused, rows, ..if all { std::mem::take(&mut self.out) } else { Out::default() } };
         if all && over > 0 {
             (self.out.clipboard, self.out.cwd, self.out.notice) =
                 (out.clipboard.take(), out.cwd.take(), out.notice.take());
@@ -782,6 +800,15 @@ impl Term {
             tail.end(out);
         }
         true
+    }
+
+    /// Keeps `row` in `out` for the holder, unless `ROWS_MAX` wait (false).
+    fn keep_row(row: &Row, goes_on: bool, out: &mut Out) -> bool {
+        let kept = out.rows.len() < ROWS_MAX;
+        if kept {
+            out.rows.push((row.clone(), goes_on));
+        }
+        kept
     }
 
     /// How many bytes history has of the line it ends in, if that goes on in the screen's first row
@@ -995,7 +1022,7 @@ impl Term {
         if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
-        let mut full = false;
+        let (mut full, mut rows_full) = (false, false);
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1008,6 +1035,7 @@ impl Term {
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
                 full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
+                rows_full |= self.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
             }
             self.grid().empty(y, used, blank);
         }
@@ -1020,6 +1048,9 @@ impl Term {
         self.parts(self.margins().1 + 1);
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
+        }
+        if rows_full {
+            self.refuse(ROWS_FULL);
         }
     }
 
@@ -1342,10 +1373,11 @@ impl Term {
         }
         let up = wrapped.len().saturating_sub(rows);
         // The rows above the screen go to history, which never gives them back.
-        let mut full = false;
+        let (mut full, mut rows_full) = (false, false);
         for (row, goes_on) in with_next(&wrapped).take(up) {
             let text = row.text(goes_on);
             full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
+            rows_full |= self.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
         }
         wrapped.drain(..up);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
@@ -1375,6 +1407,9 @@ impl Term {
         }
         if full && self.history_max > 0 {
             self.refuse(HISTORY_FULL);
+        }
+        if rows_full {
+            self.refuse(ROWS_FULL);
         }
         if shortened {
             self.refuse(ROW_FULL);
