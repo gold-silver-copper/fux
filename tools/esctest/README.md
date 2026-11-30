@@ -37,7 +37,8 @@ lines by family. The OUTCOME is one of these:
 Two more outcomes are never accepted: a run with either fails, and `--update` will not write it.
 - `hang`: the test took more than a minute, or fux-vt did not exit within 5 s of its input ending.
 - `error`: any other exception, or one in esctest's reset; fux-vt or esctest exited non-zero (a panic, say);
-  or esctest did not run to its summary.
+  fux-vt's output ended before esctest did (even with fux-vt exiting 0); or esctest did not run to its
+  summary.
 
 The REASON starts with one of these:
 - `not implemented: <family>`: fux-vt does not have the function. By DEC STD 070 3.5.1.3, a function that is

@@ -79,7 +79,8 @@ def one(suite, vtpipe, logs, name):
                     break
             if vt.stdout in ready:
                 data = os.read(vt.stdout.fileno(), 1 << 16)
-                if not data:
+                if not data:  # fux-vt's output ended before esctest did, whatever its exit status
+                    outcome = "error"
                     break
                 os.write(master, data)
         else:

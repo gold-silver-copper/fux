@@ -138,26 +138,13 @@ DECSETTests.test_DECSET_ReverseWraparoundLastCol_BS	fail	xterm-only: reverse wra
 DECSETTests.test_DECSET_ReverseWraparound_BS	fail	xterm-only: reverse wraparound (modes 45 and 1045)
 DECSETTests.test_DECSET_ReverseWraparound_Multi	fail	xterm-only: reverse wraparound (modes 45 and 1045)
 
-# DECRQM of a mode fux-vt does not keep: it answers 0 (not recognized).
-DECRQMTests.test_DECRQM_ANSI_EBM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_FEAM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_FETM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_GATM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_HEM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_KAM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
+# DECRQM of a mode fux-vt does not keep: an ANSI one answers its one state (DEC STD 070 5-193, ECMA-48 7.1), a DEC one 0 (not recognized).
+DECRQMTests.test_DECRQM_ANSI_KAM	fail	not implemented: keyboard action mode (KAM, DEC STD 070 5-133): the keyboard is never locked, DECRQM answers 4 (reset for good)
 DECRQMTests.test_DECRQM_ANSI_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not
-DECRQMTests.test_DECRQM_ANSI_MATM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_PUM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_SATM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_SRM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_SRTM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_TSM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_TTM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
-DECRQMTests.test_DECRQM_ANSI_VEM	fail	not implemented: DECRQM of an ANSI mode fux-vt does not keep answers 0; DEC STD 070 5-193 reports every X3.64 mode set or reset
+DECRQMTests.test_DECRQM_ANSI_SRM	fail	not implemented: local echo (SRM, DEC STD 070 5-135): nothing typed is shown, DECRQM answers 3 (set for good)
 DECRQMTests.test_DECRQM_DEC_DECBKM	fail	not implemented: the mode DECBKM (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it
 DECRQMTests.test_DECRQM_DEC_DECHCCM	fail	not implemented: the mode DECHCCM (DECRQM answers 0, not recognized)
-DECRQMTests.test_DECRQM_DEC_DECNKM	fail	bug: keypad mode is kept (ESC = and ESC >) but ?66 (DECNKM) neither sets nor reports it
 DECRQMTests.test_DECRQM_DEC_DECNRCM	fail	not implemented: the mode DECNRCM (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECPEX	fail	not implemented: the mode DECPEX (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECPFF	fail	not implemented: the mode DECPFF (DECRQM answers 0, not recognized)
