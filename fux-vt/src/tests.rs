@@ -53,9 +53,9 @@ impl Term {
             Term::row_history(cells, goes_on, HISTORY_PENDING_MAX, &mut open, &mut all);
         }
         let whole = [&self.screen.grid, &self.other].iter().all(|grid| {
-            grid.len() == self.screen.rows
+            grid.len() == self.screen.rows()
                 && grid.iter().all(|cells| {
-                    cells.len() == self.screen.cols
+                    cells.len() == self.screen.cols()
                         && (0..=cells.len()).all(|x| {
                             let half = cells.get(x).is_some_and(|cell| cell.ch == '\0');
                             let lead = x.checked_sub(1).and_then(|x| cells.get(x));
@@ -552,7 +552,7 @@ fn what_fux_is_and_can_do_is_answered_under_its_own_name_and_no_more() {
     }
     let shaped = term(20, 5, "\x1b[4:3m\x1b[58:2::1:2:3mx\x1b[5 q\x1b[0 q");
     assert!(
-        shaped.styled().starts_with("\x1b[0;4m\x1b[4:3;58:2::1:2:3mx") && shaped.screen.cursor_shape == 0,
+        shaped.styled().starts_with("\x1b[0;4m\x1b[4:3;58:2::1:2:3mx") && shaped.screen.cursor_shape.number() == 0,
         "{:?}",
         shaped.styled()
     );
@@ -899,12 +899,14 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
         // A saved cursor is put somewhere on the screen, and then the cursor, on text or beside it
         // (not in the last column, where a cell may be the gap a wide character left: no place in the text).
         let place = |term: &Term| term.peek().history.clone() + &term.lines().1;
-        term.feed(format!("\x1b[{};{}H\x1b7", 1 + next(term.screen.rows), 1 + next(term.screen.cols - 1)).as_bytes());
+        term.feed(
+            format!("\x1b[{};{}H\x1b7", 1 + next(term.screen.rows()), 1 + next(term.screen.cols() - 1)).as_bytes(),
+        );
         let saved_before = place(&term);
-        term.feed(format!("\x1b[{};{}H", 1 + next(term.screen.rows), 1 + next(term.screen.cols - 1)).as_bytes());
+        term.feed(format!("\x1b[{};{}H", 1 + next(term.screen.rows()), 1 + next(term.screen.cols() - 1)).as_bytes());
         let (was, at, history) =
             (term.plain(), (term.screen.cursor.row, term.screen.cursor.col), term.peek().history.len());
-        let (before, size) = (place(&term), (term.screen.cols, term.screen.rows));
+        let (before, size) = (place(&term), (term.screen.cols(), term.screen.rows()));
         let (mut there, mut quiet) = (true, true);
         for _ in 0..1 + next(4) {
             // (1) Every character printed is in the screen or in history, once and in order; (3) the cursor
@@ -915,10 +917,15 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
                 everything(&term),
                 lines_of(&printed),
                 "seed {seed}: at {}x{}",
-                term.screen.cols,
-                term.screen.rows
+                term.screen.cols(),
+                term.screen.rows()
             );
-            assert!(term.lines().2, "seed {seed}: a character in half at {}x{}", term.screen.cols, term.screen.rows);
+            assert!(
+                term.lines().2,
+                "seed {seed}: a character in half at {}x{}",
+                term.screen.cols(),
+                term.screen.rows()
+            );
             // (Unless its own row had to go to history, to make room for text below it: then
             // it is at the top, and on another character from then on.)
             there &= term.screen.cursor.row > 0 || term.peek().history.len() == kept;
@@ -928,8 +935,8 @@ fn a_resize_wraps_the_main_screen_anew_and_loses_nothing() {
                     place(&term),
                     before,
                     "seed {seed}: the cursor at {}x{}",
-                    term.screen.cols,
-                    term.screen.rows
+                    term.screen.cols(),
+                    term.screen.rows()
                 );
             }
         }
@@ -970,12 +977,12 @@ fn a_resize_cuts_the_alternate_screen_and_a_size_no_terminal_has_is_the_nearest_
         // (5) Leaving the alternate screen gives the main one back at the new size, with all its text;
         // nothing of the alternate screen went to history.
         term.feed(b"\x1b[?1049l");
-        assert_eq!(everything(&term), main, "seed {seed}: at {}x{}", term.screen.cols, term.screen.rows);
-        assert!(!term.peek().history.contains("ALT") && term.plain().lines().count() == term.screen.rows);
+        assert_eq!(everything(&term), main, "seed {seed}: at {}x{}", term.screen.cols(), term.screen.rows());
+        assert!(!term.peek().history.contains("ALT") && term.plain().lines().count() == term.screen.rows());
         // (6) A size no terminal may have is the nearest one it may, as for a new terminal: none is refused.
         for (cols, rows) in [(0, 5), (5, 0), (501, 5), (5, 501)] {
             term.resize(cols, rows);
-            assert_eq!((term.screen.cols, term.screen.rows), (cols.clamp(1, 500), rows.clamp(1, 500)));
+            assert_eq!((term.screen.cols(), term.screen.rows()), (cols.clamp(1, 500), rows.clamp(1, 500)));
         }
         assert!(term.peek().refused.is_empty() && term.lines().2, "seed {seed}");
     }
@@ -1142,7 +1149,10 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
 #[test]
 fn a_screen_read_from_nothing_is_one_blank_cell_with_the_cursor_shown() {
     let screen = files::Shown::read("", 0, "0 0 shown 0", "");
-    assert_eq!((screen.rows.len(), screen.rows[0].len(), screen.cursor, screen.shape), (1, 1, Some((0, 0)), 0));
+    assert_eq!(
+        (screen.rows.len(), screen.rows[0].len(), screen.cursor, screen.shape.number()),
+        (1, 1, Some((0, 0)), 0)
+    );
     assert!(screen.cell_at(0, 0).is_some_and(|cell| cell.ch == ' '));
 }
 
@@ -1258,10 +1268,10 @@ fn a_sequence_with_an_intermediate_byte_too_many_is_none_of_the_ones_known() {
     let mut term = term(4, 2, "A\x1b##8");
     assert_eq!(term.plain(), "A\n\n");
     term.feed(b"\x1b[?25$$p\x1b[2 !q\x1b[!!p");
-    assert!(term.peek().reply.is_empty() && term.shown().cursor_shape == 0);
+    assert!(term.peek().reply.is_empty() && term.shown().cursor_shape().number() == 0);
     // (With one, each is what it was.)
     term.feed(b"\x1b[?25$p\x1b[2 q\x1b#8");
-    assert_eq!((term.peek().reply.as_slice(), term.shown().cursor_shape), (&b"\x1b[?25;1$y"[..], 2));
+    assert_eq!((term.peek().reply.as_slice(), term.shown().cursor_shape().number()), (&b"\x1b[?25;1$y"[..], 2));
     assert_eq!(term.plain(), "EEEE\nEEEE\n");
 }
 
@@ -1344,7 +1354,7 @@ fn in_memory_vt_api_for_external_consumers() {
     // A screen always has valid positive dimensions (1x1 blank cell at the least).
     let def = Term::new(0, 0);
     let def = def.shown();
-    assert_eq!((def.cols, def.rows, def.cursor_shown, def.is_alt()), (1, 1, true, false));
+    assert_eq!((def.cols(), def.rows(), def.cursor_shown(), def.is_alt()), (1, 1, true, false));
     assert_eq!(def.row(0).and_then(|r| r.first()).map(|c| c.ch), Some(' '));
 
     let mut t = Term::new(10, 4);

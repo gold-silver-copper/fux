@@ -5,8 +5,8 @@
 
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, FOREGROUND, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style, Term, continues,
-    text_cells, with_next,
+    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, MARKS, Mark, MarkKind, MouseMode, Own, PAD, SIZE_MAX, Screen,
+    Style, Term, continues, text_cells, with_next,
 };
 use std::fmt::Write as _;
 
@@ -33,7 +33,7 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
     let at = if term.screen.alt && !alt { term.saved[0] } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
-    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape);
+    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
     Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
 }
 
@@ -46,8 +46,7 @@ pub struct Shown {
     pub rows: Vec<Vec<Cell>>,
     /// Where the cursor is, if it is shown: on one of the rows, and inside `cols`.
     pub cursor: Option<(usize, usize)>,
-    /// Its shape (DECSCUSR's number).
-    pub shape: u8,
+    pub shape: CursorShape,
     pub modes: Modes,
 }
 
@@ -60,7 +59,7 @@ impl Shown {
         let shown = words.next() == Some("shown");
         let cursor =
             row.filter(|row| shown && *row < rows.len()).map(|row| (row, col.unwrap_or(0).min(cols.saturating_sub(1))));
-        let shape = words.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
+        let shape = words.next().and_then(|shape| CursorShape::of(shape.parse().ok()?)).unwrap_or_default();
         Shown { rows, cursor, shape, modes: Modes::parse(modes) }
     }
 
@@ -90,13 +89,12 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
         }
         text.push_str(rest);
         term.feed(format!("\x1b[{};1H\x1b[m{text}", row + 1).as_bytes());
-        term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols).as_bytes());
+        term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols()).as_bytes());
     }
     if cols > 0 {
         for row in &mut term.screen.grid {
             row.pop();
         }
-        term.screen.cols = term.screen.cols.saturating_sub(1);
     }
     term.screen
 }
@@ -109,8 +107,8 @@ pub struct Modes {
     pub paste: bool,
     /// The program asked to be told when its pane gains and loses the keys (mode 1004).
     pub focus: bool,
-    /// The mouse reports the program asked for: 0 for none, else 9, 1000, 1002 or 1003; and whether as SGR (1006).
-    pub mouse: u16,
+    /// The mouse reports the program asked for, and whether as SGR (1006).
+    pub mouse: MouseMode,
     pub mouse_sgr: bool,
     /// The keyboard flags in force (the kitty protocol): what the program on the screen shown asked for.
     pub keys: u8,
@@ -134,7 +132,8 @@ impl Modes {
         let has = |mode: &str| words.split_whitespace().any(|m| m == mode);
         let mut modes = Modes::default();
         modes.switches().into_iter().for_each(|(name, on)| *on = has(name));
-        modes.mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}"))).unwrap_or(0);
+        let mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}")));
+        modes.mouse = mouse.and_then(MouseMode::of).unwrap_or_default();
         modes.keys = words.split_whitespace().find_map(|m| m.strip_prefix("keys")?.parse().ok()).unwrap_or(0);
         modes
     }
@@ -143,7 +142,7 @@ impl Modes {
 /// How input is to be sent to the program, as words: what the `modes` file says.
 pub fn modes(term: &Term) -> String {
     let mut modes = term.screen.modes();
-    let mouse = (modes.mouse != 0).then(|| format!("mouse{}", modes.mouse));
+    let mouse = modes.mouse.number().map(|mouse| format!("mouse{mouse}"));
     // And the keyboard flags a program asked for (the kitty protocol), as a number.
     let keys = (modes.keys != 0).then(|| format!("keys{}", modes.keys));
     let on = modes.switches().into_iter().filter(|s| *s.1).map(|s| s.0.to_string());

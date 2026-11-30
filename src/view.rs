@@ -6,7 +6,7 @@
 
 use crate::sys::{self, Winsize};
 use crate::term::files::{Modes, Shown};
-use crate::term::{Cell, Color, MORE, SIZE_MAX, Style, Term, base64_encode};
+use crate::term::{Cell, Color, MORE, MouseMode, SIZE_MAX, Style, Term, base64_encode};
 use crate::width::Joiner;
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
@@ -648,7 +648,7 @@ impl View {
         let press = !release && button & 0x60 == 0 && button & 3 != 3;
         let term = asks(pane);
         // The oldest kind of report (9) knows only presses of the three buttons.
-        if term.mouse == 0 || (term.mouse == 9 && !press) {
+        if term.mouse == MouseMode::Off || (term.mouse == MouseMode::X10 && !press) {
             return;
         }
         if term.mouse_sgr {
@@ -867,7 +867,7 @@ impl View {
             }
             title = Some(pane.title.clone()).filter(|title| !title.is_empty());
             if let Some((row, col)) = pane.screen.cursor.filter(|(row, col)| *row < h && *col < w) {
-                cursor = format!("\x1b[{};{}H\x1b[{} q\x1b[?25h", row + 1, col + 1, pane.screen.shape);
+                cursor = format!("\x1b[{};{}H\x1b[{} q\x1b[?25h", row + 1, col + 1, pane.screen.shape.number());
             }
             // The outer terminal sends cursor and keypad keys the way the program asked for.
             cursor.push_str(if pane.screen.modes.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
@@ -876,8 +876,8 @@ impl View {
             // tells it when this terminal's window gains and loses the keys, and tells keys as it asked
             // (the kitty protocol), if the terminal can.
             if held {
-                if pane.screen.modes.mouse != 0 {
-                    modes.push_str(&format!("\x1b[?{}h\x1b[?1006h", pane.screen.modes.mouse.max(1000)));
+                if let Some(mouse) = pane.screen.modes.mouse.number() {
+                    modes.push_str(&format!("\x1b[?{}h\x1b[?1006h", mouse.max(1000)));
                 }
                 wants_focus = pane.screen.modes.focus.then(|| directory.clone());
                 keys = pane.screen.modes.keys;
@@ -982,7 +982,7 @@ fn cells(text: &str, style: Style) -> Vec<Cell> {
     // One row with room for all of it and a column to spare, so that nothing wraps.
     let mut row = Term::new(2 * text.len() + 1, 1);
     row.feed(bytes.as_bytes());
-    (0..row.shown().cursor.col).filter_map(|x| row.shown().cell_at(0, x).copied()).collect()
+    (0..row.shown().cursor().col()).filter_map(|x| row.shown().cell_at(0, x).copied()).collect()
 }
 
 /// Puts cells on a row from column `x`, at most `room` of them and none past

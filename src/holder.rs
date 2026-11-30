@@ -215,7 +215,7 @@ impl Holder {
             // How long it still is until `long` after a moment: no time, once that has come.
             let now = Instant::now();
             let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
-            let round = round_due(now, dirty, published, heard, budget, self.term.shown().sync && self.pty.is_some());
+            let round = round_due(now, dirty, published, heard, budget, self.term.shown().sync() && self.pty.is_some());
             // The budget is for what is read between two screens; while a program in the middle
             // of drawing is not shown, for what is read in the time of one.
             let refill = (budget == 0).then(|| left(filled, PUBLISH_EVERY));
@@ -486,7 +486,7 @@ impl Holder {
             ("title", title),
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
-            ("size", Some(format!("{} {}\n", screen.cols, screen.rows))),
+            ("size", Some(format!("{} {}\n", screen.cols(), screen.rows()))),
             ("modes", Some(format!("{}\n", words))),
             ("state", state),
         ];
