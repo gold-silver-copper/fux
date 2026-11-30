@@ -3,10 +3,11 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
+use crate::grid::Row;
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, MARKS, Mark, MarkKind, MouseMode, Own, PAD, SIZE_MAX, Screen,
-    Style, Term, continues, text_cells, with_next,
+    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, Mark, MarkKind, MouseMode, Own, SIZE_MAX, Screen, Style, Term,
+    with_next,
 };
 use std::fmt::Write as _;
 
@@ -52,7 +53,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let rows = read_screen(styled, cols).grid;
+        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).grid.iter().map(|row| row.cells().to_vec()).collect();
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());
@@ -92,9 +93,8 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
         term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols()).as_bytes());
     }
     if cols > 0 {
-        for row in &mut term.screen.grid {
-            row.pop();
-        }
+        let (cols, rows) = (term.screen.cols().saturating_sub(1), term.screen.rows());
+        term.screen.grid.resize(cols, rows, Cell::blank(Style::default()));
     }
     term.screen
 }
@@ -165,21 +165,17 @@ pub fn marks(term: &Term) -> String {
     out
 }
 
-/// A wrapped row keeps its trailing spaces, except for a wide character's padding cell.
+/// A row's `text` (`Row::text`): a wrapped row keeps its trailing spaces.
 pub(crate) fn row_text(row: &[Cell], goes_on: bool, out: &mut String) {
     let blank = |cell: &Cell| cell.ch == '\0' || (cell.ch == ' ' && cell.more.first() == Some(&'\0'));
-    let used = if goes_on {
-        text_cells(row).len()
-    } else {
-        row.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1)
-    };
+    let used = if goes_on { row.len() } else { row.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1) };
     out.extend(row.iter().take(used).flat_map(Cell::chars));
 }
 
-fn text(grid: &[Vec<Cell>]) -> String {
+fn text(grid: &[Row]) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_text(row, goes_on, &mut out);
+        row_text(row.text(goes_on), goes_on, &mut out);
         out.push('\n');
     }
     out
@@ -190,7 +186,7 @@ fn text(grid: &[Vec<Cell>]) -> String {
 /// or for the two it draws with by default is told as what it set (direct colour), wherever
 /// a cell has that number or that default: so with a background of its own every cell of
 /// the screen has it, the blank ones too, and every row is as long as the screen is wide.
-fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
+fn looks(grid: &[Row], own: &Own) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
         row_styled(row, goes_on, own, &mut out);
@@ -203,7 +199,8 @@ fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
 /// `own` are the colours the program set: a cell that has such a palette number or default
 /// is told in that colour. The cell a wide character left empty at the row's end is told
 /// too, if it has a look (it is no text: U+200B before it says so).
-fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
+fn row_styled(line: &Row, goes_on: bool, own: &Own, out: &mut String) {
+    let row = line.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
     let own = |color: Color, default: Option<u16>| {
@@ -216,15 +213,14 @@ fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell { style: Style { fg: own(Color::Default, Some(FOREGROUND)), ..plain }, ..Cell::blank(plain) };
-    // (The marks are no looks. An underline
-    // with no colour of its own has the text's.)
+    // (An underline with no colour of its own has the text's.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, flags } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(FOREGROUND)), own(bg, Some(BACKGROUND)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, ..*cell }
+        Cell { style: Style { fg, bg, ul, flags }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
-    let gap = row.last().filter(|cell| goes_on && cell.style.flags & PAD != 0);
+    let gap = row.last().filter(|_| goes_on && line.gap());
     let used = match goes_on {
         true => row.len() - usize::from(gap.is_some()),
         false => row.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
@@ -256,8 +252,8 @@ fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
 
 /// The rows of a screen that go on from the row above (the text wrapped into them), as numbers
 /// from 0: what its text cannot say. The main screen's first row may go on from history's last line.
-fn goes_on(term: &Term, grid: &[Vec<Cell>], main: bool) -> String {
+fn goes_on(term: &Term, grid: &[Row], main: bool) -> String {
     let open = term.tail.open.is_some() && main;
-    let rows = grid.iter().enumerate().filter(|(y, row)| continues(row) && (*y > 0 || open));
+    let rows = grid.iter().enumerate().filter(|(y, row)| row.continues() && (*y > 0 || open));
     rows.map(|(y, _)| y.to_string()).collect::<Vec<String>>().join(" ")
 }

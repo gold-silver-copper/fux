@@ -5,7 +5,7 @@
 
 use crate::{
     BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Term, UNDERLINE,
-    Underline, continues, files, with_next,
+    Underline, files, with_next,
 };
 
 impl Term {
@@ -45,16 +45,23 @@ impl Term {
         for (y, (cells, goes_on)) in with_next(main).enumerate() {
             if y == row {
                 before.clone_from(&all.history);
-                if open.open.is_some() && !continues(cells) {
+                if open.open.is_some() && !cells.continues() {
                     before.push('\n');
                 }
-                before.extend(cells.iter().take(self.screen.cursor.place().1).flat_map(Cell::chars));
+                before.extend(cells.cells().iter().take(self.screen.cursor.place().1).flat_map(Cell::chars));
             }
-            Term::row_history(cells, goes_on, HISTORY_PENDING_MAX, &mut open, &mut all);
+            Term::row_history(
+                cells.text(goes_on),
+                cells.continues(),
+                goes_on,
+                HISTORY_PENDING_MAX,
+                &mut open,
+                &mut all,
+            );
         }
         let whole = [&self.screen.grid, &self.other].iter().all(|grid| {
             grid.len() == self.screen.rows()
-                && grid.iter().all(|cells| {
+                && grid.iter().map(|row| row.cells()).all(|cells| {
                     cells.len() == self.screen.cols()
                         && (0..=cells.len()).all(|x| {
                             let half = cells.get(x).is_some_and(|cell| cell.ch == '\0');
@@ -1144,6 +1151,19 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
     assert_eq!(crate::width::width('1', &['\0', '\u{fe0f}']), 1);
     // A program that asks is told clusters are always on.
     assert_eq!(term(8, 1, "\x1b[?2027$p").take(0).reply, b"\x1b[?2027;3$y");
+}
+
+#[test]
+fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
+    // A wide character with no room at the row's end leaves a gap there and goes on in the next row.
+    let mut term = term(5, 3, "\x1b[44mabcd日e");
+    assert_eq!((term.wraps().as_str(), term.screen.grid[0].gap()), ("1", true));
+    assert!(term.screen.grid.iter().flat_map(|row| row.cells()).all(|cell| cell.style.flags == 0));
+    // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
+    term.feed(b"\x1b[1;5HX\x1b[2;1HY");
+    assert_eq!((term.screen.grid[0].gap(), term.wraps().as_str()), (false, "1"));
+    term.feed(b"\x1b[2;1H\x1b[X");
+    assert_eq!(term.wraps(), "");
 }
 
 #[test]
