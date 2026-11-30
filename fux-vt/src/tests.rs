@@ -156,8 +156,10 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     // `rgb:f/8/0` is ff 88 00), and what it did not set is told as before.
     let told = answers(&mut pane, "\x1b]4;1;#ff8000;2;rgb:1/22/333;1;?;2;?;3;?;3;rgb:ffff/0000/8000;3;?\x07");
     assert_eq!(told, " 4;1;rgb:ffff/8080/0000 4;2;rgb:1111/2222/3333 4;3;rgb:ffff/0000/8080");
-    let told = answers(&mut pane, "\x1b]10;#f80;rgb:f/8/0;#123456789abc\x07\x1b]10;?;?;?;?\x07\x1b]12;?\x07");
-    assert_eq!(told, " 10;rgb:f0f0/8080/0000 11;rgb:ffff/8888/0000 12;rgb:1212/5656/9a9a 12;rgb:1212/5656/9a9a");
+    // The cursor's colour (12) is not kept: it is neither set nor told.
+    let sets = "\x1b]10;#f80;rgb:f/8/0;#ccc\x07\x1b]4;9;#123456789abc\x07\x1b]12;#fff\x07";
+    let told = answers(&mut pane, &format!("{sets}\x1b]10;?;?;?\x07\x1b]4;9;?\x07\x1b]12;?\x07"));
+    assert_eq!(told, " 10;rgb:f0f0/8080/0000 11;rgb:ffff/8888/0000 4;9;rgb:1212/5656/9a9a");
     // The cells are as they were written, and are shown in the colours set, text that was there
     // before among it: direct colour for a palette number that was set and for the two defaults,
     // so that every cell of the screen has the background, the blank ones too.
@@ -206,9 +208,9 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     assert_eq!((gap.plain().as_str(), gap.wraps().as_str()), ("ABC\n\u{754c}\n", "1"));
     gap.feed(b"\r\n\r\n");
     assert_eq!(gap.peek().history, "ABC\u{754c}\n");
-    // Given back one by one (104 with numbers, 110, 111, 112), a colour is the terminal's again.
+    // Given back one by one (104 with numbers, 110, 111), a colour is the terminal's again.
     let asks = "\x1b]4;1;?;2;?;3;?\x07\x1b]10;?;?;?\x07";
-    let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07\x1b]112\x07{asks}"));
+    let told = answers(&mut pane, &format!("\x1b]104;1;x;300;3\x07\x1b]111\x07{asks}"));
     assert_eq!(told, " 4;2;rgb:1111/2222/3333 10;rgb:f0f0/8080/0000");
     assert_eq!(
         pane.styled().lines().next(),
@@ -224,7 +226,7 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
     assert_eq!(answers(&mut pane, &format!("\x1b]104\x07\x1b]110\x07{asks}")), "");
     assert_eq!(pane.styled(), before);
     // A full reset gives back all of them.
-    let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1b]12;#000003\x07\x1bc{asks}"));
+    let told = answers(&mut pane, &format!("\x1b]4;1;#000001\x07\x1b]11;#000002\x07\x1bc{asks}"));
     assert_eq!(told, "");
     assert_eq!(pane.styled(), "\n\n");
 }
@@ -242,13 +244,13 @@ fn a_program_says_where_it_is_what_to_notice_and_how_it_draws() {
         term.feed(format!("\x1b]7;file://far{path}\x07").as_bytes());
         assert_eq!(term.take(0).cwd, Some(("far".to_string(), String::new())));
     }
-    // What it wants noticed: the bell (no words), and words in three forms, the last of them kept.
+    // What it wants noticed: the bell (no words), and words (OSC 9), the last of them kept.
     term.feed(b"\x07");
     assert_eq!(term.take(0).notice.as_deref(), Some(""));
-    // (Not a progress bar or another numbered command after `9;`, nor a question in kitty's form.)
-    term.feed(b"\x1b]9;4;1;50\x07\x1b]9;9;/tmp\x07\x1b]99;i=1:p=?;\x07\x1b]99;i=1:e=1;aGk=\x07");
+    // (Not a progress bar or another numbered command after `9;`, nor rxvt's 777 or kitty's 99.)
+    term.feed(b"\x1b]9;4;1;50\x07\x1b]9;9;/tmp\x07\x1b]99;;hi\x07\x1b]777;notify;make;all\x07");
     assert_eq!(term.peek().notice, None);
-    term.feed(b"\x1b]9;done\x07\x1b]99;i=1;hello\x1b\\\x1b]777;notify;make;all\x01 built\x07");
+    term.feed(b"\x1b]9;hello\x07\x1b]9;make: all\x01 built\x1b\\");
     assert_eq!((term.take(0).notice.as_deref(), term.plain().as_str()), (Some("make: all built"), "\n\n"));
     // That it wants to be told when its pane gains the keys is a word among the modes; that it
     // is in the middle of drawing is the holder's to know. Both are told when asked.
@@ -1334,10 +1336,8 @@ fn in_memory_vt_api_for_external_consumers() {
     assert_eq!(def.row(0).and_then(|r| r.first()).map(|c| c.ch), Some(' '));
 
     let mut t = Term::new(10, 4);
-    assert_eq!(t.version(), 0);
     // Style flags and underline styles are all directly readable.
     t.feed(b"\x1b[1;2;3;4:3;5;7;8;9mX\x1b[m");
-    assert!(t.version() > 0);
     let st = t.shown().cell_at(0, 0).unwrap().style;
     assert_eq!(st.flags & (BOLD | DIM | ITALIC | UNDERLINE | BLINK | REVERSE | HIDDEN | STRIKE), 0xff);
     assert!(
@@ -1351,8 +1351,8 @@ fn in_memory_vt_api_for_external_consumers() {
     );
     assert_eq!(st.underline(), Some(Underline::Curly));
 
-    // OSC 4/10/11/12 colour getters + alt screen state.
-    t.feed(b"\x1b]4;5;#123456\x07\x1b]10;#abcdef\x07\x1b]11;#010203\x07\x1b]12;#fedcba\x07");
+    // OSC 4/10/11 colour getters + alt screen state.
+    t.feed(b"\x1b]4;5;#123456\x07\x1b]10;#abcdef\x07\x1b]11;#010203\x07");
     assert_eq!(t.palette(5), Some([0x12, 0x34, 0x56]));
     assert_eq!(t.foreground(), Some([0xab, 0xcd, 0xef]));
     assert_eq!(t.background(), Some([0x01, 0x02, 0x03]));

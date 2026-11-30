@@ -215,10 +215,9 @@ pub fn colour(text: &str) -> Option<[u8; 3]> {
 }
 
 /// Where a pane keeps a colour its program set that is no palette number's (those are 0 to
-/// 255): the two it draws with by default, and the cursor's (OSC 10, 11, 12).
+/// 255): the two it draws with by default (OSC 10, 11).
 const FOREGROUND: u16 = 256;
 const BACKGROUND: u16 = 257;
-const CURSOR: u16 = 258;
 type Own = BTreeMap<u16, [u8; 3]>;
 
 /// A character can have this many parts after its first; more are dropped.
@@ -489,8 +488,6 @@ pub struct Term {
     tail: Tail,
     /// The most pending history bytes buffered in `Out` (0 disables string history buffering).
     history_max: usize,
-    /// Monotonic revision bumped on `feed`, `resize`, and `notice`.
-    version: u64,
     state: State,
     csi: Csi,
     /// The bytes read so far of a character of more than one.
@@ -503,10 +500,10 @@ pub struct Term {
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8.
     title: String,
     titles: Vec<String>,
-    /// The colours this pane's program set (OSC 4, 10, 11, 12), by palette number, `FOREGROUND`,
-    /// `BACKGROUND` or `CURSOR`: 259 at most, and one set for both screens. They are the pane's:
-    /// its cells are shown in them and a question is answered with them, until the program
-    /// gives them back (OSC 104, 110 to 112, a full reset). The cells stay as they were written.
+    /// The colours this pane's program set (OSC 4, 10, 11), by palette number, `FOREGROUND` or
+    /// `BACKGROUND`: 258 at most, and one set for both screens. They are the pane's: its cells
+    /// are shown in them and a question is answered with them, until the program gives them back
+    /// (OSC 104, 110, 111, a full reset). The cells stay as they were written.
     own: Own,
 }
 
@@ -580,7 +577,6 @@ impl Term {
             dropped: 0,
             tail: Tail::default(),
             history_max: HISTORY_PENDING_MAX,
-            version: 0,
             state: State::Ground,
             csi: Csi::default(),
             utf8: Vec::new(),
@@ -622,11 +618,6 @@ impl Term {
     /// The program-set default background colour (OSC 11), if set.
     pub fn background(&self) -> Option<[u8; 3]> {
         self.own.get(&BACKGROUND).copied()
-    }
-
-    /// Monotonic revision bumped on `feed`, `resize`, and `notice`.
-    pub fn version(&self) -> u64 {
-        self.version
     }
 
     /// Bounds the pending history bytes kept in `Out` (0 disables string history buffering).
@@ -1268,7 +1259,6 @@ impl Term {
         }
         (self.screen.cols, self.screen.rows) = (cols, rows);
         (self.top, self.bottom) = (0, rows.saturating_sub(1));
-        self.version = self.version.wrapping_add(1);
         self.settle();
         let screen = |at: At| match at {
             At::Text(line, bytes) => self.screen_place(line, bytes).map_or(at, |(row, col)| At::Screen(row, col)),
@@ -1300,9 +1290,6 @@ impl Term {
             self.byte(byte);
         }
         self.settle();
-        if !bytes.is_empty() {
-            self.version = self.version.wrapping_add(1);
-        }
     }
 
     fn byte(&mut self, byte: u8) {
@@ -1447,7 +1434,6 @@ impl Term {
                     titles: std::mem::take(&mut self.titles),
                     tail: self.tail,
                     history_max: self.history_max,
-                    version: self.version,
                     marks: std::mem::take(&mut self.marks),
                     dropped: self.dropped,
                     ..Term::new(self.screen.cols, self.screen.rows)
@@ -1530,14 +1516,13 @@ impl Term {
 
     /// Something the program wants noticed: text without control characters, a kibibyte at most.
     pub fn notice(&mut self, text: &str) {
-        self.version = self.version.wrapping_add(1);
         let mut text: String = text.chars().filter(|c| !c.is_control()).collect();
         text.truncate(text.floor_char_boundary(1024));
         self.out.notice = Some(text);
     }
 
     /// An operating system command: a title (0, 2), the clipboard (52), or a question about a
-    /// colour (4, 10, 11, 12 with `?`) or a colour set for this pane (the same with a value).
+    /// colour (4, 10, 11 with `?`) or a colour set for this pane (the same with a value).
     fn command(&mut self, text: &str, end: &str) {
         let (number, rest) = text.split_once(';').unwrap_or((text, ""));
         match number {
@@ -1548,14 +1533,14 @@ impl Term {
                     self.refuse("a title over 256 characters was cut");
                 }
             }
-            "4" | "10" | "11" | "12" => {
-                // `4` takes pairs of a palette number and what to do with it; `10`, `11` and `12`
+            "4" | "10" | "11" => {
+                // `4` takes pairs of a palette number and what to do with it; `10` and `11`
                 // take one part each for the colours from theirs on (`10;?;?` asks for the
                 // foreground and the background). A part that is `?` asks; any other sets the
                 // colour for this pane, if it is one.
                 let mut parts = rest.split(';');
                 let first = FOREGROUND + number.parse::<u16>().map_or(0, |number| number.saturating_sub(10));
-                let mut slots = first..=CURSOR;
+                let mut slots = first..=BACKGROUND;
                 loop {
                     let slot = match (number, slots.next()) {
                         ("4", _) => parts.next().map(|index| index.parse::<u8>().ok().map(u16::from)),
@@ -1570,7 +1555,6 @@ impl Term {
                             let which = match slot {
                                 FOREGROUND => "10".to_string(),
                                 BACKGROUND => "11".to_string(),
-                                CURSOR => "12".to_string(),
                                 n => format!("4;{n}"),
                             };
                             if let Some([r, g, b]) = self.own.get(&slot).copied() {
@@ -1588,14 +1572,13 @@ impl Term {
                 }
             }
             // The colours are given back: every palette number or those named (104), the
-            // foreground (110), the background (111), the cursor's (112).
+            // foreground (110), the background (111).
             "104" if rest.is_empty() => self.own.retain(|slot, _| *slot >= FOREGROUND),
             "104" => {
                 rest.split(';').filter_map(|n| n.parse::<u8>().ok()).for_each(|n| _ = self.own.remove(&u16::from(n)))
             }
             "110" => _ = self.own.remove(&FOREGROUND),
             "111" => _ = self.own.remove(&BACKGROUND),
-            "112" => _ = self.own.remove(&CURSOR),
             // The directory the program is in: `file://HOST/PATH`, the path's odd bytes as `%XX`.
             "7" => {
                 let Some(uri) = rest.strip_prefix("file://") else { return };
@@ -1616,17 +1599,12 @@ impl Term {
                     self.out.cwd = Some((host.to_string(), path.unwrap_or_default()));
                 }
             }
-            // A notice: `9;TEXT` (but `9;4;…` is a progress bar's), `777;notify;TITLE;BODY`, `99;…;TEXT`.
+            // A notice: `9;TEXT` (but `9;4;…` is a progress bar's).
             "9" if !rest
                 .split_once(';')
                 .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
             {
                 self.notice(rest)
-            }
-            "777" => {
-                if let Some(text) = rest.strip_prefix("notify;") {
-                    self.notice(&text.replacen(';', ": ", 1));
-                }
             }
             // A shell marks its prompts: `133;A` where a prompt starts, `B` where the command
             // typed begins, `C` where its output begins, `D[;CODE]` where it ended. Each is kept
@@ -1662,23 +1640,6 @@ impl Term {
                 let extra = self.marks.len().saturating_sub(1000);
                 self.marks.drain(..extra);
                 self.dropped += extra as u64;
-            }
-            // (Of kitty's form only plain words to show: no questions, no parts, nothing encoded.)
-            "99" => {
-                let (about, words) = rest.split_once(';').unwrap_or_default();
-                let plain = |field: &str| {
-                    matches!(
-                        field.split_once('='),
-                        Some(("i" | "o" | "u" | "a" | "t" | "f" | "c" | "w" | "s" | "g" | "n", _))
-                            | Some(("p", "title" | "body"))
-                            | Some(("d", "1"))
-                            | Some(("e", "0"))
-                            | None
-                    )
-                };
-                if !words.is_empty() && about.split(':').all(plain) {
-                    self.notice(words);
-                }
             }
             "52" => match rest.split_once(';').map(|(_, what)| what) {
                 // Setting only: a program is never told what is on the clipboard.

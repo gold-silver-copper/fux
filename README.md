@@ -134,7 +134,7 @@ folder.
 | `title` | the window title the program set (OSC 0 or 2), one line, at most 256 characters, control characters taken out; rewritten only when it changes, and not there while the program has set none, or an empty one |
 | `clipboard` | the bytes the program last put on the clipboard (OSC 52), at most 1 MiB, replaced in one step: `cat clipboard \| wl-copy`. A program that asks to read the clipboard is refused, with a line in `log` |
 | `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`"$(fux lib)"/here` says which that is): `pwd > "$P/cwd"` |
-| `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
+| `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
 | `log` | what this holder refused or lost and why (a command it does not know, history it could not write), appended only while `generation` is odd (a line that cannot be is lost); stops at 64 KiB |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
@@ -304,7 +304,7 @@ that asks from a shell's prompt finds it on the command line.
 
 A colour a program sets is its pane's, and no other's. It sets one with OSC
 4 (a palette number, any number of pairs in one string), 10 (the
-foreground), 11 (the background) or 12 (the cursor's) and a value: `#` and
+foreground) or 11 (the background) and a value: `#` and
 3, 6, 9 or 12 hex digits, or `rgb:R/G/B` with one to four hex digits each.
 Each part is kept as eight bits (the first eight of `#` digits; `rgb:f/f/f` is white). What sets nothing is said in the pane's
 `log`: a value that is none of these (a name such as `red`, `rgbi:` and the
@@ -325,14 +325,13 @@ it sets is set all the same. From then on:
   long as the pane is wide (the cell a wide character left empty at a
   row's end among them), and the pane is that colour to its edges. The
   plain `screen` and `history` have no colours and do not change;
-- the cursor's colour a program sets (OSC 12) is not kept in any file: the
-  cursor is drawn in the terminal's own colour;
 - the program gives a colour back with OSC 104 (the whole palette, or the
-  numbers it names), 110, 111, 112, or a full reset (`ESC c`): then a program that asks is told
+  numbers it names), 110, 111, or a full reset (`ESC c`): then a program that asks is told
   nothing, and the screen is drawn in your terminal's own colour.
 
 The pane has one set of colours for its main and its alternate screen: the
-256 palette numbers and these three, no more. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+256 palette numbers and these two, no more. The cursor's colour (OSC 12)
+is not kept, set or told: the cursor is drawn in the terminal's own colour. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 
@@ -600,11 +599,11 @@ does something else is a row below with a case that shows it.
 
 | Question | Authority |
 | --- | --- |
-| What a control sequence does | xterm. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the keypad's mode as DECNKM (`CSI ? 66 h`, as `ESC =`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), OSC 7, 8, 9, 777, 99 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's and the cursor's, OSC 4, 12, 104 and 112) |
+| What a control sequence does | xterm. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the keypad's mode as DECNKM (`CSI ? 66 h`, as `ESC =`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), OSC 7, 8, 9 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's, OSC 4 and 104, and the cursor's, OSC 12 and 112, which fux ignores) |
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
 | A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
-| What a colour is (OSC 10, 11, 12, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11, 12 with a value, until 104, 110 to 112 or a full reset gives it back); otherwise no answer |
+| What a colour is (OSC 10, 11, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11 with a value, until 104, 110, 111 or a full reset gives it back); otherwise no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
 witnesses, and compares the screen's text and the cursor: xterm (under Xvfb,
