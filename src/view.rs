@@ -792,11 +792,10 @@ impl View {
         if out.is_empty() && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
-        let colour = |fg: u8, bg: Option<u8>, flags: u16| Style {
+        let colour = |fg: u8, bg: Option<u8>| Style {
             fg: Color::Indexed(fg),
             bg: bg.map_or(Color::Default, Color::Indexed),
-            ul: Color::Default,
-            flags,
+            ..Style::default()
         };
         let mut back = vec![Cell::blank(Style::default()); w * h];
         let mut cursor = String::new();
@@ -848,7 +847,7 @@ impl View {
                 (false, "" | "hungup") => " lost ".into(),
                 (_, state) => format!(" {state} "),
             };
-            let state = cells(&state, colour(11, Some(236), 0));
+            let state = cells(&state, colour(11, Some(236)));
             let room = state.len().min(w);
             let last = h.saturating_sub(1);
             put_cells(back.get_mut(last * w..(last + 1) * w).unwrap_or_default(), w - room, room, &state);
@@ -889,7 +888,7 @@ impl View {
         let note = if current.is_none() && self.message.is_empty() { &hint } else { &self.message };
         if !note.is_empty() {
             let last = h.saturating_sub(1);
-            let note = cells(&format!(" {note} "), colour(11, Some(236), 0));
+            let note = cells(&format!(" {note} "), colour(11, Some(236)));
             let room = note.len().min(w.saturating_sub(1));
             put_cells(
                 back.get_mut(last * w..(last + 1) * w).unwrap_or_default(),

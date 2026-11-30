@@ -57,50 +57,44 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-pub const BOLD: u16 = 1;
-pub const DIM: u16 = 2;
-pub const ITALIC: u16 = 4;
-pub const UNDERLINE: u16 = 8;
-pub const BLINK: u16 = 16;
-pub const REVERSE: u16 = 32;
-pub const HIDDEN: u16 = 64;
-pub const STRIKE: u16 = 128;
-/// The kind of an underline that is not one plain line (with `UNDERLINE`).
-const DOUBLE: u16 = 1024;
-const CURLY: u16 = 2048;
-const DOTTED: u16 = 4096;
-const DASHED: u16 = 8192;
-const KIND: [u16; 4] = [DOUBLE, CURLY, DOTTED, DASHED];
-const KINDS: u16 = DOUBLE | CURLY | DOTTED | DASHED;
+pub const BOLD: u8 = 1;
+pub const DIM: u8 = 2;
+pub const ITALIC: u8 = 4;
+pub const REVERSE: u8 = 8;
+pub const HIDDEN: u8 = 16;
+pub const STRIKE: u8 = 32;
 
-/// The underline style of a cell, when underlined.
+/// The underline style of a cell, when underlined: SGR `4:N` numbers them 1 to 5.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Underline {
-    Single,
+    Single = 1,
     Double,
     Curly,
     Dotted,
     Dashed,
 }
+
+/// How a cell blinks, when it blinks: SGR 5 and 6.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Blink {
+    Slow = 5,
+    Rapid,
+}
+
 /// The looks that are one bit each: the SGR code that sets it, the bit, the code that takes it away.
-/// (In the order a style's codes are written in, which is xterm's: 1, 4, 5, 7, 8, 2, 3, 9.)
-const LOOKS: [(u16, u16, u16); 8] = [
-    (1, BOLD, 22),
-    (4, UNDERLINE, 24),
-    (5, BLINK, 25),
-    (7, REVERSE, 27),
-    (8, HIDDEN, 28),
-    (2, DIM, 22),
-    (3, ITALIC, 23),
-    (9, STRIKE, 29),
-];
+/// (In the order a style's codes are written in, which is xterm's: 1, 4, 5, 7, 8, 2, 3, 9, with
+/// the underline and the blink after the first.)
+const LOOKS: [(u16, u8, u16); 6] =
+    [(1, BOLD, 22), (7, REVERSE, 27), (8, HIDDEN, 28), (2, DIM, 22), (3, ITALIC, 23), (9, STRIKE, 29)];
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
     /// The underline's colour, if it has one of its own.
     pub ul: Color,
-    pub flags: u16,
+    pub underline: Option<Underline>,
+    pub blink: Option<Blink>,
+    pub flags: u8,
 }
 
 impl Style {
@@ -113,9 +107,6 @@ impl Style {
     pub fn is_italic(self) -> bool {
         self.flags & ITALIC != 0
     }
-    pub fn is_blink(self) -> bool {
-        self.flags & BLINK != 0
-    }
     pub fn is_reverse(self) -> bool {
         self.flags & REVERSE != 0
     }
@@ -125,22 +116,10 @@ impl Style {
     pub fn is_strike(self) -> bool {
         self.flags & STRIKE != 0
     }
-    pub fn underline(self) -> Option<Underline> {
-        if self.flags & UNDERLINE == 0 {
-            return None;
-        }
-        Some(match self.kind() {
-            Some(2) => Underline::Double,
-            Some(3) => Underline::Curly,
-            Some(4) => Underline::Dotted,
-            Some(5) => Underline::Dashed,
-            _ => Underline::Single,
-        })
-    }
 
     /// Which of the kinds of underline that are not one plain line it has: 2 to 5, as SGR `4:N` counts them.
-    fn kind(self) -> Option<usize> {
-        KIND.iter().position(|kind| self.flags & kind != 0).map(|kind| kind + 2)
+    fn kind(self) -> Option<u8> {
+        self.underline.filter(|kind| *kind != Underline::Single).map(|kind| kind as u8)
     }
 
     /// The SGR codes of a colour, each after a `;`: `base` is 30 for the text's, 40 for the
@@ -159,10 +138,19 @@ impl Style {
 
     /// The SGR codes of its looks and of its two colours, each after a `;`: with `colons`, an underline with its kind.
     fn codes(self, out: &mut String, colons: bool) {
-        for (code, bit, _) in LOOKS.iter().filter(|look| self.flags & look.1 != 0) {
-            let kind = if colons && *bit == UNDERLINE { self.kind() } else { None };
-            let _ = if let Some(kind) = kind { write!(out, ";4:{kind}") } else { write!(out, ";{code}") };
+        let mut looks = LOOKS.iter().filter(|look| self.flags & look.1 != 0).map(|look| look.0).peekable();
+        if let Some(bold) = looks.next_if_eq(&1) {
+            let _ = write!(out, ";{bold}");
         }
+        let _ = match (self.underline, self.kind().filter(|_| colons)) {
+            (_, Some(kind)) => write!(out, ";4:{kind}"),
+            (Some(_), None) => write!(out, ";4"),
+            (None, None) => Ok(()),
+        };
+        if let Some(blink) = self.blink {
+            let _ = write!(out, ";{}", blink as u8);
+        }
+        looks.for_each(|code| _ = write!(out, ";{code}"));
         Style::colour(out, 30, self.fg, colons);
         Style::colour(out, 40, self.bg, colons);
     }
@@ -2112,22 +2100,31 @@ impl Term {
         let mut i = 0;
         while let Some(&(code, _)) = self.csi.params.get(i) {
             i += 1;
-            let flag = |flags: u16, bit: u16, on: bool| if on { flags | bit } else { flags & !bit };
             let style = &mut self.screen.cursor.style;
             match code {
                 0 => *style = Style::default(),
                 4 | 21 => {
-                    // `4:0` is "no underline"; `4:2` to `4:5` (and 21) are double, curly, dotted, dashed.
+                    // `4:0` is "no underline"; `4:2` to `4:5` (and 21) are double, curly, dotted, dashed; any
+                    // other is one plain line.
+                    use Underline::*;
                     let kind = self.csi.params.get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
-                    style.flags = flag(style.flags & !KINDS, UNDERLINE, kind != 0);
-                    style.flags |= KIND.get(usize::from(kind).wrapping_sub(2)).copied().unwrap_or(0);
+                    style.underline = match kind {
+                        0 => None,
+                        2 => Some(Double),
+                        3 => Some(Curly),
+                        4 => Some(Dotted),
+                        5 => Some(Dashed),
+                        _ => Some(Single),
+                    };
                 }
-                24 => style.flags &= !(UNDERLINE | KINDS),
+                24 => style.underline = None,
                 // (6 blinks as 5 does.)
+                5 | 6 => style.blink = Some(Blink::Slow),
+                25 => style.blink = None,
                 1..=9 | 22..=29 => {
                     for (set, bit, reset) in LOOKS {
-                        let on = style.flags & bit != 0 || code == set || (code, set) == (6, 5);
-                        style.flags = flag(style.flags, bit, on && code != reset);
+                        let on = style.flags & bit != 0 || code == set;
+                        style.flags = if on && code != reset { style.flags | bit } else { style.flags & !bit };
                     }
                 }
                 59 => style.ul = Color::Default,

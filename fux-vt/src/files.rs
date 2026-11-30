@@ -187,9 +187,9 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
         Cell { style: Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain }, ..Cell::blank(plain) };
     // (An underline with no colour of its own has the text's.)
     let look = |cell: &Cell| {
-        let Style { fg, bg, ul, flags } = cell.style;
+        let Style { fg, bg, ul, .. } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, flags }, ..*cell }
+        Cell { style: Style { fg, bg, ul, ..cell.style }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = cells.last().filter(|_| goes_on && row.gap());

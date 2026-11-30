@@ -4,7 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::{
-    BLINK, BOLD, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Term, UNDERLINE,
+    BOLD, Blink, Cell, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE, STRIKE, Style, Term,
     Underline, files, with_next,
 };
 
@@ -1202,7 +1202,14 @@ fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
     // A wide character with no room at the row's end leaves a gap there and goes on in the next row.
     let mut term = term(5, 3, "\x1b[44mabcd日e");
     assert_eq!((term.wraps().as_str(), term.screen.buffer().grid[0].gap()), ("1", true));
-    assert!(term.screen.buffer().grid.iter().flat_map(|row| row.cells()).all(|cell| cell.style.flags == 0));
+    assert!(
+        term.screen
+            .buffer()
+            .grid
+            .iter()
+            .flat_map(|row| row.cells())
+            .all(|cell| cell.style == Style { bg: cell.style.bg, ..Style::default() })
+    );
     // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
     term.feed(b"\x1b[1;5HX\x1b[2;1HY");
     assert_eq!((term.screen.buffer().grid[0].gap(), term.wraps().as_str()), (false, "1"));
@@ -1442,17 +1449,17 @@ fn in_memory_vt_api_for_external_consumers() {
     // Style flags and underline styles are all directly readable.
     t.feed(b"\x1b[1;2;3;4:3;5;7;8;9mX\x1b[m");
     let st = t.shown().cell_at(0, 0).unwrap().style;
-    assert_eq!(st.flags & (BOLD | DIM | ITALIC | UNDERLINE | BLINK | REVERSE | HIDDEN | STRIKE), 0xff);
+    assert_eq!(st.flags, BOLD | DIM | ITALIC | REVERSE | HIDDEN | STRIKE);
     assert!(
         st.is_bold()
             && st.is_dim()
             && st.is_italic()
-            && st.is_blink()
+            && st.blink == Some(Blink::Slow)
             && st.is_reverse()
             && st.is_hidden()
             && st.is_strike()
     );
-    assert_eq!(st.underline(), Some(Underline::Curly));
+    assert_eq!(st.underline, Some(Underline::Curly));
 
     // OSC 4/10/11 colour getters + alt screen state.
     t.feed(b"\x1b]4;5;#123456\x07\x1b]10;#abcdef\x07\x1b]11;#010203\x07");
