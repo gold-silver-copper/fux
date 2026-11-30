@@ -1049,9 +1049,6 @@ impl Term {
             return;
         }
         let mut full = false;
-        // (Blanks that have a colour are a row's looks to its end: also the background's, if the
-        // program set one of its own.)
-        let cut = blank == Cell::blank(Style::default()) && self.palette.get(Slot::Background).is_none();
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1062,7 +1059,7 @@ impl Term {
             // nor written again.)
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
-                let text = row.cells().get(..used.max(1)).filter(|_| cut && !goes_on).unwrap_or(row.text(goes_on));
+                let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
                 let continues = row.continues();
                 full |= !Term::row_history(text, continues, goes_on, self.history_max, &mut self.tail, &mut self.out);
             }
