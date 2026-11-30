@@ -6,8 +6,7 @@
 use crate::grid::Row;
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, CursorShape, FOREGROUND, Mark, MarkKind, Modes, MouseMode, Own, SIZE_MAX, Screen, Style,
-    Term, with_next,
+    Cell, Color, CursorShape, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term, with_next,
 };
 use std::fmt::Write as _;
 
@@ -34,7 +33,7 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     let at = if term.screen.is_alt() && !alt { term.screen.main.saved } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
     let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
-    Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
+    Some(Files { screen, styled: looks(grid, &term.palette), lines, cursor })
 }
 
 /// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its
@@ -158,37 +157,31 @@ fn text(grid: &[Row]) -> String {
 /// or for the two it draws with by default is told as what it set (direct colour), wherever
 /// a cell has that number or that default: so with a background of its own every cell of
 /// the screen has it, the blank ones too, and every row is as long as the screen is wide.
-fn looks(grid: &[Row], own: &Own) -> String {
+fn looks(grid: &[Row], palette: &Palette) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_styled(row, goes_on, own, &mut out);
+        row_styled(row, goes_on, palette, &mut out);
         out.push('\n');
     }
     out
 }
 
 /// A row with its looks, from the default style to the default style, and no line's end.
-/// `own` are the colours the program set: a cell that has such a palette number or default
+/// `palette` has the colours the program set: a cell that has such a palette number or default
 /// is told in that colour. The cell a wide character left empty at the row's end is told
 /// too, if it has a look (it is no text: U+200B before it says so).
-fn row_styled(row: &Row, goes_on: bool, own: &Own, out: &mut String) {
+fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
     let cells = row.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
-    let own = |color: Color, default: Option<u16>| {
-        let slot = match color {
-            Color::Default => default,
-            Color::Indexed(n) => Some(u16::from(n)),
-            Color::Rgb(..) => None,
-        };
-        slot.and_then(|slot| own.get(&slot)).map_or(color, |[r, g, b]| Color::Rgb(*r, *g, *b))
-    };
+    let own = |color: Color, default: Option<Slot>| palette.shows(color, default);
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
-    let blank = Cell { style: Style { fg: own(Color::Default, Some(FOREGROUND)), ..plain }, ..Cell::blank(plain) };
+    let blank =
+        Cell { style: Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain }, ..Cell::blank(plain) };
     // (An underline with no colour of its own has the text's.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, flags } = cell.style;
-        let (fg, bg, ul) = (own(fg, Some(FOREGROUND)), own(bg, Some(BACKGROUND)), own(ul, None));
+        let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
         Cell { style: Style { fg, bg, ul, flags }, ..*cell }
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)

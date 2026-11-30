@@ -208,11 +208,55 @@ pub fn colour(text: &str) -> Option<[u8; 3]> {
     Some([value(r)?, value(g)?, value(b)?])
 }
 
-/// Where a pane keeps a colour its program set that is no palette number's (those are 0 to
-/// 255): the two it draws with by default (OSC 10, 11).
-const FOREGROUND: u16 = 256;
-const BACKGROUND: u16 = 257;
-type Own = BTreeMap<u16, [u8; 3]>;
+/// A colour a program can set for its pane: a palette number's (OSC 4), or one of the two it
+/// draws with by default (OSC 10, 11).
+#[derive(Clone, Copy)]
+enum Slot {
+    Indexed(u8),
+    Foreground,
+    Background,
+}
+
+/// The colours a pane's program set, and one set for both screens. They are the pane's: its
+/// cells are shown in them and a question is answered with them, until the program gives them
+/// back (OSC 104, 110, 111, a full reset). The cells stay as they were written.
+#[derive(Default)]
+struct Palette {
+    indexed: BTreeMap<u8, [u8; 3]>,
+    fg: Option<[u8; 3]>,
+    bg: Option<[u8; 3]>,
+}
+
+impl Palette {
+    fn get(&self, slot: Slot) -> Option<[u8; 3]> {
+        match slot {
+            Slot::Indexed(n) => self.indexed.get(&n).copied(),
+            Slot::Foreground => self.fg,
+            Slot::Background => self.bg,
+        }
+    }
+
+    /// Sets the colour for `slot`, or (none) gives it back.
+    fn set(&mut self, slot: Slot, rgb: Option<[u8; 3]>) {
+        match (slot, rgb) {
+            (Slot::Indexed(n), Some(rgb)) => _ = self.indexed.insert(n, rgb),
+            (Slot::Indexed(n), None) => _ = self.indexed.remove(&n),
+            (Slot::Foreground, _) => self.fg = rgb,
+            (Slot::Background, _) => self.bg = rgb,
+        }
+    }
+
+    /// What a cell's colour is shown as: the colour set for its palette number, or for the
+    /// default it is (`default`: the foreground's, the background's, or none, as an underline's).
+    fn shows(&self, color: Color, default: Option<Slot>) -> Color {
+        let slot = match color {
+            Color::Default => default,
+            Color::Indexed(n) => Some(Slot::Indexed(n)),
+            Color::Rgb(..) => None,
+        };
+        slot.and_then(|slot| self.get(slot)).map_or(color, |[r, g, b]| Color::Rgb(r, g, b))
+    }
+}
 
 /// A character can have this many parts after its first; more are dropped.
 pub const MORE: usize = 9;
@@ -578,11 +622,8 @@ pub struct Term {
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8.
     title: String,
     titles: Vec<String>,
-    /// The colours this pane's program set (OSC 4, 10, 11), by palette number, `FOREGROUND` or
-    /// `BACKGROUND`: 258 at most, and one set for both screens. They are the pane's: its cells
-    /// are shown in them and a question is answered with them, until the program gives them back
-    /// (OSC 104, 110, 111, a full reset). The cells stay as they were written.
-    own: Own,
+    /// The colours this pane's program set (OSC 4, 10, 11).
+    palette: Palette,
 }
 
 impl Screen {
@@ -705,7 +746,7 @@ impl Term {
             out: Out::default(),
             title: String::new(),
             titles: Vec::new(),
-            own: BTreeMap::new(),
+            palette: Palette::default(),
         }
     }
 
@@ -732,17 +773,17 @@ impl Term {
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.
     pub fn palette(&self, index: u8) -> Option<[u8; 3]> {
-        self.own.get(&u16::from(index)).copied()
+        self.palette.get(Slot::Indexed(index))
     }
 
     /// The program-set default foreground colour (OSC 10), if set.
     pub fn foreground(&self) -> Option<[u8; 3]> {
-        self.own.get(&FOREGROUND).copied()
+        self.palette.fg
     }
 
     /// The program-set default background colour (OSC 11), if set.
     pub fn background(&self) -> Option<[u8; 3]> {
-        self.own.get(&BACKGROUND).copied()
+        self.palette.bg
     }
 
     /// Bounds the pending history bytes kept in `Out` (0 disables string history buffering).
@@ -1042,7 +1083,7 @@ impl Term {
         let mut full = false;
         // (Blanks that have a colour are a row's looks to its end: also the background's, if the
         // program set one of its own.)
-        let cut = blank == Cell::blank(Style::default()) && !self.own.contains_key(&BACKGROUND);
+        let cut = blank == Cell::blank(Style::default()) && self.palette.bg.is_none();
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1655,12 +1696,11 @@ impl Term {
                 // foreground and the background). A part that is `?` asks; any other sets the
                 // colour for this pane, if it is one.
                 let mut parts = rest.split(';');
-                let first = FOREGROUND + number.parse::<u16>().map_or(0, |number| number.saturating_sub(10));
-                let mut slots = first..=BACKGROUND;
+                let mut defaults = [Slot::Foreground, Slot::Background].into_iter().skip(usize::from(number == "11"));
                 loop {
-                    let slot = match (number, slots.next()) {
-                        ("4", _) => parts.next().map(|index| index.parse::<u8>().ok().map(u16::from)),
-                        (_, slot) => slot.map(Some),
+                    let slot = match number {
+                        "4" => parts.next().map(|index| index.parse::<u8>().ok().map(Slot::Indexed)),
+                        _ => defaults.next().map(Some),
                     };
                     let (Some(slot), Some(part)) = (slot, parts.next()) else { break };
                     match (slot, part) {
@@ -1669,17 +1709,17 @@ impl Term {
                         (Some(_), "?") if self.out.reply.len() + 28 > REPLY_MAX => self.refuse(DROPPED),
                         (Some(slot), "?") => {
                             let which = match slot {
-                                FOREGROUND => "10".to_string(),
-                                BACKGROUND => "11".to_string(),
-                                n => format!("4;{n}"),
+                                Slot::Foreground => "10".to_string(),
+                                Slot::Background => "11".to_string(),
+                                Slot::Indexed(n) => format!("4;{n}"),
                             };
-                            if let Some([r, g, b]) = self.own.get(&slot).copied() {
+                            if let Some([r, g, b]) = self.palette.get(slot) {
                                 let answer = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
                                 self.respond(&format!("\x1b]{which};{answer}{end}"));
                             }
                         }
                         (Some(slot), set) => match colour(set) {
-                            Some(rgb) => _ = self.own.insert(slot, rgb),
+                            Some(rgb) => self.palette.set(slot, Some(rgb)),
                             None => self.refuse("a colour was not set: it was not `#` with hex digits or `rgb:R/G/B`"),
                         },
                         (None, "?") => {}
@@ -1689,12 +1729,12 @@ impl Term {
             }
             // The colours are given back: every palette number or those named (104), the
             // foreground (110), the background (111).
-            "104" if rest.is_empty() => self.own.retain(|slot, _| *slot >= FOREGROUND),
+            "104" if rest.is_empty() => self.palette.indexed.clear(),
             "104" => {
-                rest.split(';').filter_map(|n| n.parse::<u8>().ok()).for_each(|n| _ = self.own.remove(&u16::from(n)))
+                rest.split(';').filter_map(|n| n.parse().ok()).for_each(|n| self.palette.set(Slot::Indexed(n), None))
             }
-            "110" => _ = self.own.remove(&FOREGROUND),
-            "111" => _ = self.own.remove(&BACKGROUND),
+            "110" => self.palette.set(Slot::Foreground, None),
+            "111" => self.palette.set(Slot::Background, None),
             // The directory the program is in: `file://HOST/PATH`, the path's odd bytes as `%XX`.
             "7" => {
                 let Some(uri) = rest.strip_prefix("file://") else { return };
