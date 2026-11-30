@@ -94,8 +94,10 @@ struct View {
     out: mpsc::Sender<String>,
     unwritten: usize,
     size: Winsize,
-    /// What the terminal shows now, to send only what changes.
+    /// What the terminal shows now, to send only what changes; and what it is to show (kept, so
+    /// that its cells' text is written over and not made again every frame).
     front: Vec<Drawn>,
+    back: Vec<Drawn>,
     /// What the last frame was drawn from.
     from: Option<From>,
     /// The workspace's panes, in birth order, as last looked at; the stamp of its folder then and
@@ -224,6 +226,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         unwritten: 0,
         size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
         front: Vec::new(),
+        back: Vec::new(),
         from: None,
         tabs: Vec::new(),
         listed: None,
@@ -761,7 +764,7 @@ impl View {
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
         if size != self.size || self.front.len() != w * h {
             self.size = size;
-            self.front = vec![Drawn { text: "\u{1}".into(), ..Drawn::blank(Style::default()) }; w * h];
+            self.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
             out.push_str("\x1b[m\x1b[2J");
         }
         self.list(false);
@@ -797,7 +800,10 @@ impl View {
             bg: bg.map_or(Color::Default, Color::Indexed),
             ..Style::default()
         };
-        let mut back = vec![Drawn::blank(Style::default()); w * h];
+        let mut back = std::mem::take(&mut self.back);
+        back.resize(w * h, Drawn::of(blank(Style::default())));
+        // (With a pane, every cell is written below; with none, they are blanks.)
+        back.iter_mut().filter(|_| current.is_none()).for_each(|cell| cell.set(blank(Style::default())));
         let mut cursor = String::new();
         let mut title = None;
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
@@ -822,10 +828,10 @@ impl View {
             }
             for y in 0..h {
                 for x in 0..w {
-                    let mut cell = pane.screen.cell_at(y, x).map_or(Drawn::blank(Style::default()), Drawn::of);
+                    let mut cell = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
                     // Half a wide character at the terminal's edge is drawn as a blank.
                     let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail);
-                    cell = if cut { Drawn::blank(cell.style) } else { cell };
+                    cell = if cut { blank(cell.style) } else { cell };
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
                     let first = x - usize::from(cell.width == Width::Tail && x > 0);
@@ -834,10 +840,10 @@ impl View {
                         pane.screen.cell_at(y, first).filter(|c| spill(c.text) > 0 && self.joins.is_none())
                         && first + 1 + usize::from(whole.width == Width::Two) + spill(whole.text) > w
                     {
-                        cell = Drawn { text: "?".into(), width: Width::One, style: cell.style };
+                        cell = CellRef { text: "?", width: Width::One, style: cell.style };
                     }
                     if let Some(slot) = back.get_mut(y * w + x) {
-                        *slot = cell;
+                        slot.set(cell);
                     }
                 }
             }
@@ -923,7 +929,9 @@ impl View {
             }
             chars.for_each(|c| _ = joiner.joins(c));
             let same = new == old;
-            old.clone_from(new);
+            if !same {
+                old.set(new.cell());
+            }
             if same && i >= again {
                 continue;
             }
@@ -931,8 +939,9 @@ impl View {
                 continue;
             }
             let place = format!("\x1b[{};{}H", y + 1, x + 1);
-            // Anything but plain ASCII is placed by its row and column, and so is what follows it:
-            // your terminal's idea of a character's columns, or of what joins what, may not be fux's.
+            // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
+            // so is what follows it: your terminal's idea of a character's columns, or of what joins
+            // what, may not be fux's.
             let ascii = new.text.len() == 1;
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
@@ -956,6 +965,7 @@ impl View {
             again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
             at = ascii.then_some(i + 1);
         }
+        self.back = back;
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
         if title != self.title {
             out.push_str(&title.as_ref().map_or("\x1b[23;2t\x1b[22;2t".into(), |title| format!("\x1b]2;{title}\x07")));
@@ -987,6 +997,11 @@ fn cells(text: &str, style: Style) -> Vec<Drawn> {
     (0..row.shown().cursor().col()).filter_map(|x| row.shown().cell_at(0, x).map(Drawn::of)).collect()
 }
 
+/// A blank cell of `style`'s background.
+fn blank(style: Style) -> CellRef<'static> {
+    CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() } }
+}
+
 /// A cell as drawn: its own copy of its text, the columns it takes and its looks.
 #[derive(Clone, PartialEq)]
 struct Drawn {
@@ -996,12 +1011,19 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn blank(style: Style) -> Drawn {
-        Drawn { text: " ".into(), width: Width::One, style: Style { bg: style.bg, ..Style::default() } }
-    }
-
     fn of(cell: CellRef<'_>) -> Drawn {
         Drawn { text: cell.text.into(), width: cell.width, style: cell.style }
+    }
+
+    fn cell(&self) -> CellRef<'_> {
+        CellRef { text: &self.text, width: self.width, style: self.style }
+    }
+
+    /// It is `cell` (its text written over its own).
+    fn set(&mut self, cell: CellRef<'_>) {
+        self.text.clear();
+        self.text.push_str(cell.text);
+        (self.width, self.style) = (cell.width, cell.style);
     }
 }
 
@@ -1019,11 +1041,11 @@ fn put_cells(row: &mut [Drawn], x: usize, room: usize, cells: &[Drawn]) {
         && row.get(x).is_some_and(|c| c.width == Width::Tail)
         && let Some(left) = row.get_mut(x.wrapping_sub(1))
     {
-        *left = Drawn::blank(left.style);
+        left.set(blank(left.style));
     }
     for (i, (slot, cell)) in row.iter_mut().skip(x).zip(cells).take(room).enumerate() {
         let cut = i + 1 == room && cells.get(i + 1).is_some_and(|next| next.width == Width::Tail);
-        *slot = if cut { Drawn::blank(cell.style) } else { cell.clone() };
+        slot.set(if cut { blank(cell.style) } else { cell.cell() });
     }
 }
 
