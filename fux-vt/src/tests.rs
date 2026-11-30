@@ -1319,6 +1319,19 @@ fn the_keypad_mode_is_decnkm_whichever_way_it_is_set() {
 }
 
 #[test]
+fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
+    // nvim, lazygit, fish and Claude Code ask these: a mode fux-vt has is reset (2), grapheme
+    // clusters are set for good (3), and one it lacks is unknown (0), so no program turns it on.
+    let asked = term(
+        8,
+        1,
+        "\x1b[?2026$p\x1b[?2027$p\x1b[?2031$p\x1b[?2048$p\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p\x1b[?1016$p\x1b[?12$p\x1b[?69$p",
+    );
+    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;0$y\x1b[?2048;0$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
+    assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
+}
+
+#[test]
 fn a_program_that_asks_about_a_mode_that_is_not_private_is_answered() {
     // Insert mode (4) has a state, 2 for reset and 1 for set; the other modes ECMA-48 defines have
     // one state for good (4 reset, 3 set: KAM 2, SRM 12); no other is known (0), and each is

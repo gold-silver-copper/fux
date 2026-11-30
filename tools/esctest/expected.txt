@@ -140,7 +140,7 @@ DECSETTests.test_DECSET_ReverseWraparound_Multi	fail	xterm-only: reverse wraparo
 
 # DECRQM of a mode fux-vt does not keep: an ANSI one answers its one state (DEC STD 070 5-193, ECMA-48 7.1), a DEC one 0 (not recognized).
 DECRQMTests.test_DECRQM_ANSI_KAM	fail	not implemented: keyboard action mode (KAM, DEC STD 070 5-133): the keyboard is never locked, DECRQM answers 4 (reset for good)
-DECRQMTests.test_DECRQM_ANSI_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not
+DECRQMTests.test_DECRQM_ANSI_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not (DECRQM answers 4, reset for good)
 DECRQMTests.test_DECRQM_ANSI_SRM	fail	not implemented: local echo (SRM, DEC STD 070 5-135): nothing typed is shown, DECRQM answers 3 (set for good)
 DECRQMTests.test_DECRQM_DEC_DECBKM	fail	not implemented: the mode DECBKM (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it

@@ -1928,7 +1928,7 @@ impl Term {
             // recommended; DEC STD 070 5-193: every X3.64 mode reports set or reset. Reset for good:
             // GATM 1, KAM 2 (the keyboard is never locked), CRM 3, SRTM 5, ERM 6 (nothing is
             // protected), VEM 7, BDSM 8, DCSM 9, HEM 10, PUM 11, FEAM 13, FETM 14, MATM 15, TTM 16,
-            // SATM 17, TSM 18; EBM 19 (DEC STD 070 5.10.1.3, 5-194: "always Reset"); LNM 20 (a
+            // SATM 17, TSM 18; EBM 19 (DEC STD 070 5-194: the VT420 reports it reset); LNM 20 (a
             // line feed never returns the carriage: a departure, DEC STD 070 5-57).
             1..=3 | 5..=11 | 13..=20 => ModeReport::PermanentlyReset,
             // Set for good: SRM 12 (ECMA-48 7.2.15 SIMULTANEOUS, DEC STD 070 5-135 "local echo
@@ -1940,7 +1940,8 @@ impl Term {
     }
 
     /// What DECRQM answers for a DEC private mode (`CSI ? n $ p`): the modes fux-vt keeps report
-    /// their state. DEC STD 070 5-193: a DEC private mode the host cannot set is not recognized.
+    /// their state. DEC STD 070 5-193: a DEC private mode the host cannot set is not recognized
+    /// (that rule is for DEC's modes; 2027 is a later extension, reported set for good).
     fn dec_mode(&mut self, mode: usize) -> ModeReport {
         match mode {
             47 | 1047 | 1049 => ModeReport::kept(self.screen.alt),
