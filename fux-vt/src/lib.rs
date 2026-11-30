@@ -363,9 +363,6 @@ struct Last {
     at: Option<(usize, usize, Cell, Cell)>,
     cursor: (usize, usize, bool),
     joiner: Joiner,
-    /// Whether its row went on from the one above: a character in a row's first cell is as it
-    /// was left while that is so too.
-    continues: bool,
 }
 
 /// The cursor: where it is, and what a program saves and brings back with it (DECSC, DECRC).
@@ -1135,10 +1132,7 @@ impl Term {
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
         self.cluster.as_ref().filter(|last| {
             last.cursor == here
-                && last.at.as_ref().is_none_or(|(row, col, cell, _)| {
-                    self.screen.cell_at(*row, *col) == Some(cell)
-                        && (*col > 0 || self.screen.row_wraps(*row) == last.continues)
-                })
+                && last.at.as_ref().is_none_or(|(row, col, cell, _)| self.screen.cell_at(*row, *col) == Some(cell))
         })
     }
 
@@ -1155,7 +1149,7 @@ impl Term {
             self.cluster = None;
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
-            (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner, continues: false }));
+            (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
             let new = Cell { ch: c, more: ['\0'; MORE], style: self.screen.cursor.style };
             self.place(new, width(c, &[]) == 2, 0);
         }
@@ -1164,7 +1158,6 @@ impl Term {
         if let Some(last) = &mut self.cluster {
             (last.cursor, last.joiner) = (here, joiner);
             last.at = last.at.and_then(|(row, col, _, under)| Some((row, col, *self.screen.cell_at(row, col)?, under)));
-            last.continues = last.at.is_some_and(|(row, ..)| self.screen.row_wraps(row));
         }
     }
 
@@ -1380,7 +1373,7 @@ impl Term {
             let (at_row, at_col) = fit(at(2));
             self.cluster = last.filter(|_| at(2).0 >= up).and_then(|(.., under)| {
                 let at = Some((at_row, at_col, *self.screen.cell_at(at_row, at_col)?, under));
-                Some(Last { at, cursor: here, continues: self.screen.row_wraps(at_row), ..self.cluster? })
+                Some(Last { at, cursor: here, ..self.cluster? })
             });
         }
         if full && self.history_max > 0 {

@@ -1159,6 +1159,16 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
 }
 
 #[test]
+fn a_mark_joins_its_letter_in_a_rows_first_cell_whatever_the_row_goes_on_from() {
+    // The letter and the cursor stay put while a scroll above changes whether its row goes on
+    // from the one above it: the mark is still the letter's (UAX #29, xterm).
+    let scrolled = term(4, 3, "abcdefghijk\x1b[1;2r\x1b[3;1Hi\x1b[S\u{301}");
+    assert_eq!(scrolled.plain(), "efgh\n\ni\u{301}jk\n");
+    // A move away and back leaves the cursor where the letter left it: the mark is its too.
+    assert_eq!(term(8, 2, "i\x1b[C\x1b[D\u{301}").plain(), "i\u{301}\n\n");
+}
+
+#[test]
 fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
     // A wide character with no room at the row's end leaves a gap there and goes on in the next row.
     let mut term = term(5, 3, "\x1b[44mabcd日e");
