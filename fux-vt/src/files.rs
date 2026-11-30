@@ -24,15 +24,14 @@ pub struct Files {
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
 pub fn render(term: &Term, alt: bool) -> Option<Files> {
-    let grid = match (alt, term.screen.alt) {
-        (false, true) => &term.other,
-        (true, false) => return None,
-        _ => &term.screen.grid,
-    };
+    if alt && !term.screen.is_alt() {
+        return None;
+    }
+    let grid = if alt { &term.screen.alt.grid } else { &term.screen.main.grid };
     let top = if alt { 0 } else { term.tail.lines };
     let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
     // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
-    let at = if term.screen.alt && !alt { term.saved[0] } else { term.screen.cursor };
+    let at = if term.screen.is_alt() && !alt { term.screen.main.saved } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
     let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
     Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
@@ -53,7 +52,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).grid.into_cells().collect();
+        let rows: Vec<Vec<Cell>> = read_screen(styled, cols).main.grid.into_cells().collect();
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());
@@ -94,7 +93,7 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     }
     if cols > 0 {
         let (cols, rows) = (term.screen.cols().saturating_sub(1), term.screen.rows());
-        term.screen.grid.resize(cols, rows, Cell::blank(Style::default()));
+        term.grid().resize(cols, rows, Cell::blank(Style::default()));
     }
     term.screen
 }

@@ -12,18 +12,20 @@ impl Term {
     /// For tests: of the screen shown, its text plain and with its looks, the rows that go on,
     /// and the lines before it.
     pub fn plain(&self) -> String {
-        files::render(self, self.screen.alt).map(|files| files.screen).unwrap_or_default()
+        files::render(self, self.screen.is_alt()).map(|files| files.screen).unwrap_or_default()
     }
     pub fn styled(&self) -> String {
-        files::render(self, self.screen.alt).map(|files| files.styled).unwrap_or_default()
+        files::render(self, self.screen.is_alt()).map(|files| files.styled).unwrap_or_default()
     }
     pub fn wraps(&self) -> String {
-        files::render(self, self.screen.alt)
+        files::render(self, self.screen.is_alt())
             .and_then(|files| files.lines.lines().nth(1).map(String::from))
             .unwrap_or_default()
     }
     pub fn top(&self) -> usize {
-        files::render(self, self.screen.alt).and_then(|files| files.lines.lines().next()?.parse().ok()).unwrap_or(0)
+        files::render(self, self.screen.is_alt())
+            .and_then(|files| files.lines.lines().next()?.parse().ok())
+            .unwrap_or(0)
     }
     fn words(&mut self) -> String {
         files::modes(self)
@@ -40,7 +42,8 @@ impl Term {
     /// For tests: the main screen's text as lines (rows that go on joined), all of it and the part
     /// before the cursor; and whether every wide character on both screens has both its cells.
     pub fn lines(&self) -> (String, String, bool) {
-        let (main, row) = (self.main(), if self.screen.alt { self.saved[0].row } else { self.screen.cursor.row });
+        let (main, row) =
+            (self.main(), if self.screen.is_alt() { self.screen.main.saved.row } else { self.screen.cursor.row });
         let (mut all, mut before, mut open) = (Out::default(), String::new(), self.tail);
         for (y, (cells, goes_on)) in with_next(main).enumerate() {
             if y == row {
@@ -59,7 +62,7 @@ impl Term {
                 &mut all,
             );
         }
-        let whole = [&self.screen.grid, &self.other].iter().all(|grid| {
+        let whole = [&self.screen.main.grid, &self.screen.alt.grid].iter().all(|grid| {
             grid.len() == self.screen.rows()
                 && grid.iter().map(|row| row.cells()).all(|cells| {
                     cells.len() == self.screen.cols()
@@ -675,7 +678,7 @@ fn what_is_malformed_changes_nothing_and_what_is_cut_leaves_no_half() {
 #[test]
 fn the_alternate_screen_gives_the_main_one_back_and_keeps_no_history() {
     let mut term = term(20, 4, "one\r\ntwo\x1b[?1049h\x1b[2Jfull\r\n\n\n\n\n\nscreen");
-    assert!(term.screen.alt && term.peek().history.is_empty());
+    assert!(term.screen.is_alt() && term.peek().history.is_empty());
     term.feed(b"\x1b[?1049l!");
     assert_eq!(term.plain(), "one\ntwo!\n\n\n");
 }
@@ -1157,11 +1160,11 @@ fn a_character_takes_the_columns_the_width_rule_gives_it_and_one_cell() {
 fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
     // A wide character with no room at the row's end leaves a gap there and goes on in the next row.
     let mut term = term(5, 3, "\x1b[44mabcd日e");
-    assert_eq!((term.wraps().as_str(), term.screen.grid[0].gap()), ("1", true));
-    assert!(term.screen.grid.iter().flat_map(|row| row.cells()).all(|cell| cell.style.flags == 0));
+    assert_eq!((term.wraps().as_str(), term.screen.buffer().grid[0].gap()), ("1", true));
+    assert!(term.screen.buffer().grid.iter().flat_map(|row| row.cells()).all(|cell| cell.style.flags == 0));
     // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
     term.feed(b"\x1b[1;5HX\x1b[2;1HY");
-    assert_eq!((term.screen.grid[0].gap(), term.wraps().as_str()), (false, "1"));
+    assert_eq!((term.screen.buffer().grid[0].gap(), term.wraps().as_str()), (false, "1"));
     term.feed(b"\x1b[2;1H\x1b[X");
     assert_eq!(term.wraps(), "");
 }
@@ -1171,16 +1174,16 @@ fn a_gap_left_inside_a_widened_row_is_one_again_when_the_row_is_as_narrow_as_it_
     // (On the alternate screen, which is cut and padded where it is, not wrapped anew.)
     let mut term = term(4, 2, "\x1b[?1049habc日");
     term.resize(8, 2);
-    assert!(!term.screen.grid[0].gap());
+    assert!(!term.screen.buffer().grid[0].gap());
     // Another gap at the wider width does not take its place.
     term.feed("\x1b[1;5Hdef日".as_bytes());
     term.resize(4, 2);
-    assert_eq!((term.screen.grid[0].gap(), term.plain().as_str()), (true, "abc\n日\n"));
+    assert_eq!((term.screen.buffer().grid[0].gap(), term.plain().as_str()), (true, "abc\n日\n"));
     // Written over while the row was wider, it is no gap.
     term.resize(8, 2);
     term.feed(b"\x1b[1;4HX");
     term.resize(4, 2);
-    assert!(!term.screen.grid[0].gap());
+    assert!(!term.screen.buffer().grid[0].gap());
 }
 
 #[test]
@@ -1506,4 +1509,17 @@ fn what_decides_how_the_next_bytes_act_can_be_read() {
     assert!(term.shown().autowrap());
     term.feed(b"\x1b[?7l\x1b[r");
     assert_eq!((term.shown().autowrap(), term.margins()), (false, (0, 5)));
+}
+
+#[test]
+fn each_screen_keeps_its_own_saved_cursor_and_keyboard_flags_across_switches() {
+    let mut term = term(10, 6, "\x1b[2;3H\x1b7\x1b[>1u\x1b[>3u\x1b[?1047h\x1b[4;5H\x1b7\x1b[>5u\x1b[?1047l");
+    let at = |cursor: crate::Cursor| (cursor.row(), cursor.col());
+    assert_eq!((at(term.saved(false)), at(term.saved(true)), term.shown().modes().keys), ((1, 2), (3, 4), 3));
+    term.feed(b"\x1b[<u\x1b[?1047h");
+    assert_eq!(term.shown().modes().keys, 5);
+    term.feed(b"\x1b[H\x1b8\x1b[<u");
+    assert_eq!((at(term.shown().cursor()), term.shown().modes().keys), ((3, 4), 0));
+    term.feed(b"\x1b[?1047l\x1b8");
+    assert_eq!((at(term.shown().cursor()), term.shown().modes().keys), ((1, 2), 1));
 }

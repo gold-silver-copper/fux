@@ -506,18 +506,33 @@ enum State {
 /// What is shown: the grid, the cursor and the modes. Whoever keeps a terminal reads its own
 /// by reference; a reader of a pane's files has what they say (`files::Shown`).
 pub struct Screen {
-    grid: Grid,
-    alt: bool,
-    /// The kitty keyboard protocol: the flags a program asked for on the main screen and on
-    /// the alternate one, with the flags it pushed aside on each.
-    keys: [(u8, Vec<u8>); 2],
+    main: Buffer,
+    alt: Buffer,
+    which: Which,
     cursor: Cursor,
     cursor_shown: bool,
     cursor_shape: CursorShape,
     sync: bool,
-    /// How input is to be sent, but for the keyboard flags (`keys` has those).
+    /// How input is to be sent, but for the keyboard flags (each buffer has its own).
     modes: Modes,
     autowrap: bool,
+}
+
+/// What each screen has of its own: its rows, the cursor saved on it (DECSC; on the main screen
+/// also mode 1049's), and the kitty keyboard protocol's flags its program asked for, with the flags
+/// it pushed aside.
+#[derive(Clone)]
+struct Buffer {
+    grid: Grid,
+    saved: Cursor,
+    keys: (u8, Vec<u8>),
+}
+
+/// Which screen is shown.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Main,
+    Alt,
 }
 
 /// What whoever keeps a terminal tells it of the world outside it.
@@ -537,12 +552,10 @@ impl Default for Told {
 pub struct Term {
     screen: Screen,
     told: Told,
-    other: Grid,
     top: usize,
     bottom: usize,
     insert: bool,
     tabs: Vec<bool>,
-    saved: [Cursor; 2],
     last: char,
     /// The character printed last, and what the next one needs to know to join it.
     cluster: Option<Last>,
@@ -574,12 +587,26 @@ pub struct Term {
 }
 
 impl Screen {
+    fn buffer(&self) -> &Buffer {
+        match self.which {
+            Which::Main => &self.main,
+            Which::Alt => &self.alt,
+        }
+    }
+
+    fn buffer_mut(&mut self) -> &mut Buffer {
+        match self.which {
+            Which::Main => &mut self.main,
+            Which::Alt => &mut self.alt,
+        }
+    }
+
     pub fn cols(&self) -> usize {
-        self.grid.cols()
+        self.buffer().grid.cols()
     }
 
     pub fn rows(&self) -> usize {
-        self.grid.len()
+        self.buffer().grid.len()
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -600,20 +627,20 @@ impl Screen {
     }
 
     pub fn is_alt(&self) -> bool {
-        self.alt
+        self.which == Which::Alt
     }
 
     pub fn row(&self, row: usize) -> Option<&[Cell]> {
-        self.grid.get(row).map(Row::cells)
+        self.buffer().grid.get(row).map(Row::cells)
     }
 
     /// Whether `row` continues from the row above it (soft-wrapped).
     pub fn row_wraps(&self, row: usize) -> bool {
-        self.grid.get(row).is_some_and(Row::continues)
+        self.buffer().grid.get(row).is_some_and(Row::continues)
     }
 
     pub fn cell_at(&self, row: usize, col: usize) -> Option<&Cell> {
-        self.grid.get(row)?.cells().get(col)
+        self.buffer().grid.get(row)?.cells().get(col)
     }
 
     /// The modes that are one switch (`Modes::switches`, and these), by the DEC mode that sets it.
@@ -630,8 +657,7 @@ impl Screen {
     /// How input is to be sent to the program (what the `modes` file says).
     pub fn modes(&self) -> Modes {
         // (The keyboard flags in force are those the program on the screen shown asked for.)
-        let keys = self.keys.get(usize::from(self.alt)).map_or(0, |(flags, _)| *flags);
-        Modes { keys, ..self.modes }
+        Modes { keys: self.buffer().keys.0, ..self.modes }
     }
 
     /// Whether a character written at the row's end wraps to the next row (mode 7).
@@ -649,11 +675,12 @@ impl Term {
     pub(crate) fn sized(cols: usize, rows: usize, wrap: bool) -> Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
         let grid = Grid::new(cols, Vec::new(), rows, Cell::blank(Style::default()));
+        let buffer = Buffer { grid, saved: Cursor::default(), keys: (0, Vec::new()) };
         Term {
             screen: Screen {
-                grid: grid.clone(),
-                alt: false,
-                keys: [(0, Vec::new()), (0, Vec::new())],
+                main: buffer.clone(),
+                alt: buffer,
+                which: Which::Main,
                 cursor: Cursor::default(),
                 cursor_shown: true,
                 cursor_shape: CursorShape::Default,
@@ -662,12 +689,10 @@ impl Term {
                 autowrap: wrap,
             },
             told: Told::default(),
-            other: grid,
             top: 0,
             bottom: rows - 1,
             insert: false,
             tabs: (0..SIZE_MAX).map(|c| c % 8 == 0).collect(),
-            saved: [Cursor::default(); 2],
             last: '\0',
             cluster: None,
             marks: Vec::new(),
@@ -686,6 +711,11 @@ impl Term {
         }
     }
 
+    /// The rows of the screen shown, to be written.
+    fn grid(&mut self) -> &mut Grid {
+        &mut self.screen.buffer_mut().grid
+    }
+
     /// The screen currently shown (main or alternate).
     pub fn shown(&self) -> &Screen {
         &self.screen
@@ -694,7 +724,7 @@ impl Term {
     /// The cursor saved on the main screen, or (`alt`) on the alternate one (DECSC; on the
     /// main screen also mode 1049, which brings it back as it leaves the alternate one).
     pub fn saved(&self, alt: bool) -> Cursor {
-        self.saved.get(usize::from(alt)).copied().unwrap_or_default()
+        if alt { self.screen.alt.saved } else { self.screen.main.saved }
     }
 
     /// The scroll region: its first and last rows, from 0 (DECSTBM).
@@ -812,7 +842,7 @@ impl Term {
 
     /// The main screen's rows, whichever screen is shown.
     fn main(&self) -> &Grid {
-        if self.screen.alt { &self.other } else { &self.screen.grid }
+        &self.screen.main.grid
     }
 
     /// The place on the main screen of a line of the pane's text and so many bytes into it, if
@@ -898,7 +928,7 @@ impl Term {
     /// What is done to the main screen's rows is done to the marks on them: `to` says where a
     /// mark at a row and column goes.
     fn move_marks(&mut self, to: impl Fn(usize, usize) -> (usize, usize)) {
-        for mark in self.marks.iter_mut().filter(|_| !self.screen.alt) {
+        for mark in self.marks.iter_mut().filter(|_| !self.screen.is_alt()) {
             if let At::Screen(row, col) = &mut mark.0 {
                 (*row, *col) = to(*row, *col);
             }
@@ -921,7 +951,7 @@ impl Term {
 
     /// Repairs a row after cells moved: half of a wide character becomes a blank.
     fn tidy(&mut self, row: usize) {
-        let Some(cells) = self.screen.grid.cells_mut(row) else {
+        let Some(cells) = self.grid().cells_mut(row) else {
             return;
         };
         let mut lead = false;
@@ -940,7 +970,7 @@ impl Term {
     fn split(&mut self, row: usize, at: usize) {
         let blank = self.blank();
         if self.screen.cell_at(row, at).is_some_and(|c| c.ch == '\0') {
-            self.screen.grid.fill(row, at.saturating_sub(1)..at + 1, blank);
+            self.grid().fill(row, at.saturating_sub(1)..at + 1, blank);
         }
     }
 
@@ -955,16 +985,16 @@ impl Term {
         self.split(row, if on { col } else { col.saturating_add(n) });
         let to = |c: usize| if on { (c + n).min(cols) } else { c.saturating_sub(n).max(col) };
         self.move_marks(|r, c| (r, if r == row && c >= marks { to(c) } else { c }));
-        self.screen.grid.shift(row, col, n, on, blank);
+        self.grid().shift(row, col, n, on, blank);
         if col == 0 {
-            self.screen.grid.set_continues(row, goes_on);
+            self.grid().set_continues(row, goes_on);
         }
         self.tidy(row);
     }
 
     /// Row `row` no longer goes on from the one above it: its neighbour is another now.
     fn parts(&mut self, row: usize) {
-        self.screen.grid.set_continues(row, false);
+        self.grid().set_continues(row, false);
     }
 
     /// Blanks the cells from `from` up to `to`, each a row and a column: the rows between whole.
@@ -979,7 +1009,7 @@ impl Term {
                 // A row erased whole is an empty line: the next row does not go on from it.
                 self.parts(row + 1);
             }
-            self.screen.grid.fill(row, start..end, blank);
+            self.grid().fill(row, start..end, blank);
         }
         self.screen.cursor.wrap = false;
         // (The marks on what is erased are, in their order, where the erased part begins: what
@@ -992,7 +1022,7 @@ impl Term {
     fn scroll_up(&mut self, from: usize, n: usize, wrapping: bool) {
         let n = n.min(self.bottom + 1 - from.min(self.bottom));
         let blank = self.blank();
-        let kept = from == 0 && !self.screen.alt;
+        let kept = from == 0 && !self.screen.is_alt();
         // A mark on a row that goes into history is from then on a place in the text; on a row
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
         let bottom = self.bottom;
@@ -1008,7 +1038,7 @@ impl Term {
             row if row >= from + n => (row - n, col),
             _ => (from, 0),
         });
-        if self.screen.grid.get(from..=bottom).is_none() {
+        if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
         let mut full = false;
@@ -1016,7 +1046,7 @@ impl Term {
         // program set one of its own.)
         let cut = blank == Cell::blank(Style::default()) && !self.own.contains_key(&BACKGROUND);
         for y in from..from + n {
-            let grid = &self.screen.grid;
+            let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
             let goes_on = if y < bottom { grid.get(y + 1).is_some_and(Row::continues) } else { wrapping };
             let Some(row) = grid.get(y) else { break };
@@ -1029,9 +1059,9 @@ impl Term {
                 let continues = row.continues();
                 full |= !Term::row_history(text, continues, goes_on, self.history_max, &mut self.tail, &mut self.out);
             }
-            self.screen.grid.empty(y, used, blank);
+            self.grid().empty(y, used, blank);
         }
-        self.screen.grid.rotate(from..=bottom, n, true);
+        self.grid().rotate(from..=bottom, n, true);
         // The rows have new neighbours at both ends of what moved. (The row now at the top of
         // the main screen may go on from the line that history has the start of.)
         if !kept {
@@ -1053,11 +1083,11 @@ impl Term {
             row if row + n > bottom => (bottom, cols),
             row => (row + n, col),
         });
-        if self.screen.grid.get(from..=bottom).is_none() {
+        if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
-        self.screen.grid.rotate(from..=bottom, n, false);
-        (from..from + n).for_each(|row| self.screen.grid.fill(row, 0..cols, blank));
+        self.grid().rotate(from..=bottom, n, false);
+        (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
         // Rows have new neighbours at both ends of what moved.
         self.parts(from + n);
         self.parts(self.bottom + 1);
@@ -1132,7 +1162,7 @@ impl Term {
     fn join(&mut self, c: char) {
         let Some((row, col, _, under)) = self.cluster.and_then(|last| last.at) else { return };
         let (cols, autowrap) = (self.screen.cols(), self.screen.autowrap);
-        let Some(cell) = self.screen.grid.cells_mut(row).and_then(|cells| cells.get_mut(col)) else { return };
+        let Some(cell) = self.grid().cells_mut(row).and_then(|cells| cells.get_mut(col)) else { return };
         let (whole, was_wide) = (*cell, cell.wide());
         let Some(slot) = cell.more.iter_mut().find(|m| **m == '\0') else {
             return self.refuse("a character lost its end: it had more than ten parts");
@@ -1172,7 +1202,7 @@ impl Term {
                 let (waiting, row) = (self.screen.cursor.wrap, self.screen.cursor.row);
                 let last = self.screen.row(row).and_then(<[Cell]>::last);
                 if !waiting && last.is_some_and(|last| *last == Cell::blank(last.style)) {
-                    self.screen.grid.set_gap(row);
+                    self.grid().set_gap(row);
                 }
                 (self.screen.cursor.col, has) = (0, 0);
                 self.linefeed(true);
@@ -1194,21 +1224,21 @@ impl Term {
             let half = |screen: &Screen, col: usize| screen.cell_at(row, col).is_some_and(|c| c.ch == '\0');
             // What this overwrites or parts may be half of a wide character: blank the other half.
             if col > 0 && half(&self.screen, col) {
-                self.screen.grid.fill(row, col - 1..col, blank);
+                self.grid().fill(row, col - 1..col, blank);
             }
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             under = self.screen.cell_at(row, col).copied().filter(|c| c.ch != '\0' && !self.insert).unwrap_or(blank);
             if half(&self.screen, col + cells) {
-                self.screen.grid.fill(row, col + cells..col + cells + 1, blank);
+                self.grid().fill(row, col + cells..col + cells + 1, blank);
             }
-            self.screen.grid.fill(row, col..col + 1, new);
+            self.grid().fill(row, col..col + 1, new);
             if wide {
-                self.screen.grid.fill(row, col + 1..col + 2, Cell { ch: '\0', more: ['\0'; MORE], style: new.style });
+                self.grid().fill(row, col + 1..col + 2, Cell { ch: '\0', more: ['\0'; MORE], style: new.style });
             }
             if col == 0 {
-                self.screen.grid.set_continues(row, goes_on);
+                self.grid().set_continues(row, goes_on);
             }
         }
         if let Some(last) = &mut self.cluster {
@@ -1223,23 +1253,21 @@ impl Term {
     }
 
     fn save_cursor(&mut self) {
-        if let Some(slot) = self.saved.get_mut(usize::from(self.screen.alt)) {
-            *slot = self.screen.cursor;
-        }
+        self.screen.buffer_mut().saved = self.screen.cursor;
     }
 
     fn restore_cursor(&mut self) {
-        let saved = self.saved.get(usize::from(self.screen.alt)).copied().unwrap_or_default();
+        let saved = self.screen.buffer().saved;
         let (row, col) = (saved.row.min(self.screen.rows() - 1), saved.col.min(self.screen.cols() - 1));
         self.screen.cursor = Cursor { row, col, wrap: saved.wrap && saved.col + 1 == self.screen.cols(), ..saved };
     }
 
     fn set_alt(&mut self, alt: bool, clear: bool) {
-        if alt != self.screen.alt {
-            std::mem::swap(&mut self.screen.grid, &mut self.other);
+        let which = if alt { Which::Alt } else { Which::Main };
+        if which != self.screen.which {
             // (A character still being joined is of the screen it was printed on.)
             self.cluster = None;
-            self.screen.alt = alt;
+            self.screen.which = which;
         }
         if alt && clear {
             self.fill(Cell::blank(Style::default()));
@@ -1248,7 +1276,7 @@ impl Term {
 
     fn fill(&mut self, cell: Cell) {
         let cols = self.screen.cols();
-        (0..self.screen.rows()).for_each(|row| self.screen.grid.fill(row, 0..cols, cell));
+        (0..self.screen.rows()).for_each(|row| self.grid().fill(row, 0..cols, cell));
     }
 
     /// Takes a new size (the nearest a terminal may have, as `new`). The main screen's
@@ -1275,16 +1303,16 @@ impl Term {
         // (The marks on the screen are places in the text while it is wrapped anew.)
         self.mark_texts(0..usize::MAX);
         let blank = Cell::blank(Style::default());
-        let last = self.going_on().and_then(|last| last.at).filter(|_| !self.screen.alt);
-        let (shown, hidden) = (&mut self.screen.grid, &mut self.other);
-        let (main, cut) = if self.screen.alt { (hidden, shown) } else { (shown, hidden) };
+        let alt = self.screen.is_alt();
+        let last = self.going_on().and_then(|last| last.at).filter(|_| !alt);
+        let (main, cut) = (&mut self.screen.main.grid, &mut self.screen.alt.grid);
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
         // stands (behind the alternate screen, the saved cursor is the one that will come back);
         // then the saved cursor and the character printed last.
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
-        let (saved, cursor) = (waits(self.saved.first().copied().unwrap_or_default()), waits(self.screen.cursor));
-        let mut places = vec![if self.screen.alt { saved } else { cursor }, saved];
+        let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
+        let mut places = vec![if alt { saved } else { cursor }, saved];
         places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
         let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
@@ -1292,7 +1320,7 @@ impl Term {
         // that is sure to be the shell's own line: the cursor is at or after where the command
         // begins and on its line, and the prompt began that line or an earlier one (so nothing
         // before it on the line is finished output). Anything else is wrapped anew, whole.
-        let typed = pending.filter(|_| !self.screen.alt && cols != was).and_then(|(prompt, command)| {
+        let typed = pending.filter(|_| !alt && cols != was).and_then(|(prompt, command)| {
             let goes_on = |y: usize| main.get(y).is_some_and(Row::continues);
             let first = (1..=command.0).rev().find(|&y| !goes_on(y)).unwrap_or(0);
             let end = (command.0 + 1..main.len()).find(|&y| !goes_on(y)).unwrap_or(main.len());
@@ -1324,10 +1352,10 @@ impl Term {
         *main = Grid::new(cols, wrapped, rows, blank);
         let fit = |(row, col): (usize, usize)| (row.saturating_sub(up).min(rows - 1), col);
         let ((row, col), saved_at) = (fit(at(0)), fit(at(1)));
-        let [main, _] = &mut self.saved;
+        let main = &mut self.screen.main.saved;
         (main.row, main.col, main.wrap) = (saved_at.0, saved_at.1.min(cols - 1), saved_at.1 >= cols);
         self.interrupt();
-        if self.screen.alt {
+        if alt {
             self.cluster = None;
             // (A wrap that waits is done still if the width is the one it waited at, as in xterm,
             // and its row was not cut.)
@@ -1699,7 +1727,7 @@ impl Term {
             // A shell marks its prompts: `133;A` where a prompt starts, `B` where the command
             // typed begins, `C` where its output begins, `D[;CODE]` where it ended. Each is kept
             // as the place the cursor is at.
-            "133" if !self.screen.alt => {
+            "133" if !self.screen.is_alt() => {
                 let kind = match rest.split(';').next() {
                     Some("A") => MarkKind::Prompt,
                     Some("B") => MarkKind::Command,
@@ -1922,7 +1950,7 @@ impl Term {
                 // (The cursor stays where it is, and is otherwise as it starts.)
                 let Cursor { row, col, wrap, .. } = self.screen.cursor;
                 self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
-                self.saved = [Cursor::default(); 2];
+                (self.screen.main.saved, self.screen.alt.saved) = (Cursor::default(), Cursor::default());
             }
             (0, b' ', b'q') => {
                 if let Some(shape) = CursorShape::of(self.arg(0, 0)) {
@@ -1944,7 +1972,6 @@ impl Term {
             // takes is put in force, as that is known when the program asks: with no such
             // terminal known, nothing is, and the answer is 0. What a program was told stays so.
             (b'=' | b'>' | b'<' | b'?', 0, b'u') => {
-                let alt = usize::from(self.screen.alt);
                 // (A number too large to be flags is no flags, not the largest number kept.)
                 let given = if self.csi.huge { 0 } else { self.arg(0, 0) };
                 let (asked, how) = ((given & usize::from(KEYS)) as u8, self.arg(1, 1));
@@ -1952,7 +1979,7 @@ impl Term {
                 let out = (given & usize::from(KEYS)) as u8;
                 // (Going back takes a count: one if none is given, none if it is 0.)
                 let (back, which) = (if self.csi.bare { 1 } else { self.arg(0, 0) }, self.csi.private);
-                let Some((flags, kept)) = self.screen.keys.get_mut(alt) else { return };
+                let (flags, kept) = &mut self.screen.buffer_mut().keys;
                 match which {
                     b'=' => {
                         *flags =
@@ -2038,7 +2065,7 @@ impl Term {
     /// (that rule is for DEC's modes; 2027 is a later extension, reported set for good).
     fn dec_mode(&mut self, mode: usize) -> ModeReport {
         match mode {
-            47 | 1047 | 1049 => ModeReport::kept(self.screen.alt),
+            47 | 1047 | 1049 => ModeReport::kept(self.screen.is_alt()),
             9 | 1000 | 1002 | 1003 => ModeReport::kept(self.screen.modes.mouse as usize == mode),
             // Text is always cut into grapheme clusters (2027, as in kitty and Ghostty).
             2027 => ModeReport::PermanentlySet,
@@ -2056,11 +2083,11 @@ impl Term {
             6 => self.move_to(0, 0),
             47 => self.set_alt(on, false),
             1047 => {
-                if !on && self.screen.alt {
+                if !on && self.screen.is_alt() {
                     self.fill(Cell::blank(Style::default()));
                 }
                 // Asked for while already there, it is left as it is (as in xterm).
-                self.set_alt(on, on && !self.screen.alt);
+                self.set_alt(on, on && !self.screen.is_alt());
             }
             1048 if on => self.save_cursor(),
             1048 => self.restore_cursor(),
