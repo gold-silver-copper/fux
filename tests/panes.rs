@@ -2134,15 +2134,19 @@ fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it
     let session = Session::new("inband");
     let ready = session.root().join("ready");
     assert!(Command::new("mkfifo").arg(&ready).ended().success());
-    let report = |rows: u32, cols: u32, (w, h): (u32, u32)| {
-        let report = format!("\\033[48;{rows};{cols};{};{}t", rows * h, cols * w);
-        format!("[ \"$(head -c {})\" = \"$(printf '{report}')\" ]", report.len() - 3) // (`\\033` is one byte)
+    // (Reports that come together are read together: a `head` may read past the bytes it prints, as macOS's does.)
+    let reads = |reports: &[(u32, u32, u32, u32)]| {
+        let reports: String = reports
+            .iter()
+            .map(|(rows, cols, w, h)| format!("\\033[48;{rows};{cols};{};{}t", rows * h, cols * w))
+            .collect();
+        let bytes = reports.len() - 3 * reports.matches("\\033").count(); // (`\\033` is one byte)
+        format!("[ \"$(head -c {bytes})\" = \"$(printf '{reports}')\" ]")
     };
     let waits = format!(
-        "stty raw -echo; printf '\\033[?2048h'; {}; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; {} && {}",
-        report(24, 80, (0, 0)),
-        report(12, 40, (9, 21)),
-        report(10, 30, (0, 0)),
+        "stty raw -echo; printf '\\033[?2048h'; {}; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; {}",
+        reads(&[(24, 80, 0, 0)]),
+        reads(&[(12, 40, 9, 21), (10, 30, 0, 0)]),
     );
     let pane = session.start("p", &["sh", "-c", &waits, "sh", ready.to_str().unwrap()]);
     // (Opening the FIFO waits for the program to open it.)
