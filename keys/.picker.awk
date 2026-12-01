@@ -1,10 +1,13 @@
 # .picker.awk: one frame of .picker. Its rows are in the file ROWS, a line a row, of tab-separated
 # fields: 1 key, 2 order (a tab's number, in the viewer's order), 3 want (0 a notice, 1 idle, 2 runs,
 # 3 ended), 4 an unseen notice (1), 5 shown now (1), 6 name, 7 title, 8 where (a tab's directory; a
-# workspace's tabs), 9 state, 10 directory, 11 a workspace's tabs (NAME GS TITLE GS STATE GS NOTICE,
-# each ended by RS), 12 the directory of its newest pane. The rest is told by the environment: MODE
+# workspace's tabs), 9 state (a workspace's: runs or ended), 10 directory, 11 a workspace's tabs
+# (NAME GS TITLE GS STATE GS NOTICE, each ended by RS), 12 the directory of its newest pane. The
+# directories are not taken as they are: a row's is IN (the folder of the rows) / its key, and its
+# newest pane's that / the last name of field 12. The rest is told by the environment: MODE
 # (t tabs, o grid, w workspaces), SEL (the key chosen), DEF (the key chosen if none is), OP (a move),
-# FILTERING (1 while / is open), F (the filter), COLS, LINES, WSNAME, POS (the shown tab's place),
+# FILTERING (1 while / is open), F (the filter), COLS, LINES (below 24 columns or 8 lines, a frame
+# of what is chosen alone, as much as fits), WSNAME, POS (the shown tab's place),
 # NT, NWL, NWA, KEYS (the key scripts: NAME GS CAPTION, each ended by RS), PROMPT, MSG. It writes to
 # STATE what is chosen then: key, directory, how many rows, title, shown now, want (or `new`: the
 # row of a name typed that no row has, to start), and the next tab after it that wants you.
@@ -122,11 +125,16 @@ BEGIN {
   E = "\033["; Z = E "m"; BOLD = E "1m"; DIM = E "2m"; REV = E "7m"; GREY = E "90m"; YEL = E "33m"; GRN = E "32m"; CYAN = E "36m"
   GS = "\035"; RSEP = "\034"
   mode = ENVIRON["MODE"]; W = ENVIRON["COLS"] + 0; H = ENVIRON["LINES"] + 0
+  # (Too small for the frame: what is chosen is still worked out at the least size, but drawn at the
+  # real one, at the end.)
+  RW = W; RH = H
   if (W < 24) W = 24; if (W > 400) W = 400; if (H < 8) H = 8
   typed = ENVIRON["F"]; F = tolower(typed); want = ENVIRON["SEL"]; op = ENVIRON["OP"]; filtering = ENVIRON["FILTERING"] == 1
   rows = ENVIRON["ROWS"]; n = 0; hid = 0; taken = 0
   while ((getline line < rows) > 0) {
-    if (split(line, x, "\t") < 12) continue
+    if (split(line, x, "\t") != 12 || x[1] !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/) continue
+    x[10] = ENVIRON["IN"] "/" x[1]
+    if (x[12] != "") { nb = x[12]; sub(/.*\//, "", nb); x[12] = nb ~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ ? x[10] "/" nb : "" }
     if (x[1] == typed) taken = 1
     # (The ended workspaces are many, and wanted seldom: they are left out until you filter.)
     if (mode == "w" && F == "" && x[3] == 3 && x[5] != 1) { hid++; continue }
@@ -281,6 +289,15 @@ BEGIN {
   # (A question, or a word, takes the foot's first line.)
   if (ENVIRON["PROMPT"] != "") LN[H - nf + 1] = YEL BOLD fit(" " (ENVIRON["MSG"] != "" ? clean(ENVIRON["MSG"]) " · " : "") clean(ENVIRON["PROMPT"]), W) Z
   else if (ENVIRON["MSG"] != "") LN[H - nf + 1] = BOLD fit(" " clean(ENVIRON["MSG"]), W) Z
+  if (RW < 24 || RH < 8) {
+    # (Too small: the chosen row, and how to see more, each line cut to the screen, as many as it has.)
+    if (RW < 1) RW = 1; if (RH < 1) RH = 1
+    split("", LN); H = RH
+    LN[1] = BOLD cut(n ? " " clean(R[O[sel], 1]) (ttl(O[sel]) != "" ? " · " ttl(O[sel]) : "") : " nothing here", RW) Z
+    LN[2] = GREY cut(" " (n ? sel "/" n " " : "") "↑↓ enter esc", RW) Z
+    LN[3] = GREY cut(" (a bigger window shows all)", RW) Z
+    if (ENVIRON["PROMPT"] != "" || ENVIRON["MSG"] != "") LN[RH] = YEL BOLD cut(" " clean(ENVIRON["PROMPT"] != "" ? ENVIRON["PROMPT"] : ENVIRON["MSG"]), RW) Z
+  }
   out = E "H"
   # (Each line is cleared before it is drawn: cleared after, a line as wide as the screen would lose its last column.)
   for (y = 1; y <= H; y++) out = out E "2K" LN[y] (y < H ? "\r\n" : "")

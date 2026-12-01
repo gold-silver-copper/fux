@@ -12,7 +12,7 @@ m=
 if [ -s pane/marks ] && [ "$(readlink pane/shown)" != alt ]; then
   m=$(mktemp "$s/.text.XXXXXX") || { rm -f "$f"; exit; }
 fi
-add=$("$(fux lib)/text" pane "$f" $m); [ $? != 1 ] || { rm -f "$f" $m; exit; }
+add=$("$(fux lib)/text" pane "$f" ${m:+"$m"}); [ $? != 1 ] || { rm -f "$f" ${m:+"$m"}; exit; }
 # (The marks of the same read as the text: the last prompt but one is where the last command was typed.)
 line=; [ -z "$m" ] || { line=$(awk '$3 == "prompt" { before = last; last = $1 } END { print (before != "" ? before : last) }' "$m"); rm -f "$m"; }
 if [ -n "$line" ]; then n=$((line + add)); [ "$n" -ge 1 ] || n=1; else n=$(($(wc -l < "$f"))); fi

@@ -4,7 +4,9 @@
 # script, in its folder (C-b).
 # The tabs are in the viewer's order, numbered as C-b 1-9 has them, the one shown chosen (*); a tab
 # with a notice you have not seen has ●, an idle one (its title says idle, waiting, ready or done) is
-# green, an ended one dim. The workspaces are newest first, the ended left out until you filter.
+# green, an ended one dim. The workspaces: those with a notice you have not seen, then those that
+# run, then the ended (left out until you filter), each group by when one of its screens was last
+# drawn, the latest first.
 # A key is a command. A key script of C-b.d/ (C-b.d/x for x; a folder is a question of its own
 # keys) runs as if on the chosen tab: its `pane` is that one. So C-b n, C-b x y, C-b [ are what they
 # were, and the same keys after ↑ ↓ are about another tab. The picker's own keys come first:
@@ -13,39 +15,54 @@
 #   that starts one, esc ends it · , rename · space the next tab that wants you (●, else idle) ·
 #   tab, S-tab the next view, the one before · w g s tabs, grid, workspaces · ← the workspaces, →
 #   (there) a workspace's tabs · x close, C-d remove the ended (there) · esc leave
-# Needs no more than sh, awk and stty: `.picker.awk` draws each frame.
+# Needs no more than sh, awk, stty, stat and sort: `.picker.awk` draws each frame. (Closing a
+# workspace, and C-d, need fux's `close` and `held`, which need perl.)
 # (As fux's menu does, the pane is in a dot-named workspace of its own, `.ui.XXXXXX`, and the viewer
 # is told to `show` it. The pane renames and removes by itself; what is chosen (to go somewhere, to
-# start a tab or workspace, a key script to run) it writes to a file, which this reads once the pane
-# has ended, and does.)
+# start a tab or workspace, a key script to run) it writes to a file in that folder, `.ans`, which
+# this reads once the pane has ended, and does.)
 k=${0%/*}
 # went ws NAME | tab WORKSPACE NAME: the lines that tell the viewer to show it.
 went() {
   case $1 in
-    ws) echo "workspace $2" ;;
-    tab) [ "$2" = "$w" ] || echo "workspace ${2##*/}"; "$k/.go" "=$3" "$2" ;;
+    ws) printf 'workspace %s\n' "$2" ;;
+    tab) [ "$2" = "$w" ] || printf 'workspace %s\n' "${2##*/}"; "$k/.go" "=$3" "$2" ;;
   esac
 }
 if [ "$1" = --draw ]; then
   mode=$2 s=$3 w=$4 focus=$5 ans=$6 ui=$7 vctl=$8
   c=${XDG_CACHE_HOME:-$HOME/.cache}/fux-keys
-  # (What goes wrong is written to picker.log in the cache, not over the frame.)
-  mkdir -p "$c" && exec 2>> "$c/picker.log"
+  # (What goes wrong is written to picker.log in the cache, not over the frame; past 64 KiB it is
+  # begun again.)
+  mkdir -p "$c" && { [ ! -f "$c/picker.log" ] || [ "$(wc -c < "$c/picker.log")" -le 65536 ] || : > "$c/picker.log"; } && exec 2>> "$c/picker.log"
   T=$(printf '\t') e=$(printf '\033') GS=$(printf '\035') RS=$(printf '\034')
   TW=$w nt=0 nwl= nwa= pos= built=
-  # facts DIR: of a pane, its title t, its state st (runs, lost, or how it ended), live (1 or empty),
-  # mark (1: a notice newer than the last seen), pid p, and pr, whether it wants you (0 to 3, above).
+  # flat VAR...: each variable with its control characters (tab, line end, escape...) made blanks:
+  # the rows are lines of tab-separated fields, and a program's title or directory is any text.
+  flat() {
+    for fv; do
+      eval "fx=\$$fv"
+      case $fx in *[[:cntrl:]]*) fx=$(printf '%s' "$fx" | tr '\001-\037\177' ' '); eval "$fv=\$fx" ;; esac
+    done
+  }
+  # facts DIR: of a pane, its title t, its state st (runs, hungup, lost, or how it ended), live (1 or
+  # empty: its holder lives, and it has not ended), mark (1: a notice newer than the last seen), pid
+  # p, and pr, whether it wants you (0 to 3, above).
   facts() {
     t= st= h= p= live= mark=0 nn= sn= r=
     [ -f "$1/title" ] && IFS= read -r t < "$1/title"
-    case $t in *"$T"*) t=$(printf '%s' "$t" | tr '\t' ' ') ;; esac
     [ -f "$1/state" ] && IFS= read -r st < "$1/state"
+    flat t st
     if [ -f "$1/holder" ]; then
       read -r h < "$1/holder"; [ -f "$1/pid" ] && read -r p < "$1/pid"
     elif [ -f "$1/status" ]; then
       while read -r a b; do case $a in holder) h=$b ;; pid) p=$b ;; esac; done < "$1/status"
     fi
-    case $st in '' | running) if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then live=1 st=runs; else st=lost; fi ;; esac
+    # (As FORMAT has it: held and no state, it runs; held and hungup, it runs, hung up; not held and
+    # either, lost. Here "held" is that the holder lives; what removes a workspace asks the lock.)
+    case $st in '' | running | hungup)
+      if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then live=1; [ "$st" = hungup ] || st=runs; else st=lost; fi ;;
+    esac
     [ -f "$1/notice" ] && read -r nn _ < "$1/notice"
     [ -f "$1/run" ] && read -r r < "$1/run"
     [ -n "$r" ] && [ -f "$c/seen/$r" ] && read -r sn < "$c/seen/$r"
@@ -54,19 +71,19 @@ if [ "$1" = --draw ]; then
       case $t in *[Ii]dle* | *[Ww]aiting* | *[Rr]eady* | *[Dd]one*) pr=1 ;; *) pr=2 ;; esac
     fi
   }
-  # The rows (.picker.awk says their fields): the tabs of TW, in the viewer's order (the time each
-  # one's `run` was written), and the session's workspaces.
+  # The rows (.picker.awk says their fields): the tabs of TW, in the viewer's order (.go's), and the
+  # session's workspaces. (A row's directory is not taken from it: .picker.awk makes it of the name.)
   tabs() {
-    ls -tr -- "$TW"/*/run 2>/dev/null | {
+    "$k/.go" --tabs "$TW" | {
       i=0
-      while IFS= read -r f; do
-        d=${f%/run} n=${f%/run}; n=${n##*/}
-        case $n in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
+      while IFS= read -r n; do
+        d=$TW/$n
         i=$((i + 1)); facts "$d"
         where=
         if [ -f "$d/cwd" ]; then IFS= read -r where < "$d/cwd"
         elif [ -n "$p" ] && [ -d "/proc/$p" ]; then where=$(readlink "/proc/$p/cwd" 2>/dev/null); fi
         case $where in "$HOME" | "$HOME"/*) where="~${where#"$HOME"}" ;; esac
+        flat where
         now=0; [ "$TW" = "$w" ] && [ "$n" = "$focus" ] && now=1
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\n' "$n" "$i" "$pr" "$mark" "$now" "$n" "$t" "$where" "$st" "$d" "$d"
       done
@@ -76,40 +93,44 @@ if [ "$1" = --draw ]; then
   }
   workspaces() {
     built=1
-    # (Newest first: the order of their panes' screens, by when each was last drawn.)
+    # (Each with the pane whose screen was drawn last, by when that was: the latest first.)
     { ls -td -- "$s"/*/*/shown/screen 2>/dev/null | awk '{ p = $0; sub(/\/shown\/screen$/, "", p); d = p; sub(/\/[^\/]*$/, "", d); print d "\t" p }'
       for d in "$s"/*/; do printf '%s\t\n' "${d%/}"; done
     } | awk -F '\t' '!($1 in seen) { seen[$1]; print }' | {
-      rank=0
+      rank=0 got=' '
       while IFS="$T" read -r d recent; do
         n=${d##*/}
         case $n in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
+        case $got in *" $n "*) continue ;; esac
+        got="$got$n " d=$s/$n
         [ ${#n} -le 64 ] && [ -d "$d" ] && [ ! -L "$d" ] || continue
+        case $recent in "$d"/*) recent=$d/${recent##*/} ;; *) recent= ;; esac
         rank=$((rank + 1)) tot=0 run=0 marks=0 names= extra=
         for f in "$d"/*/run; do
           [ -f "$f" ] || continue
-          q=${f%/run}; facts "$q"
+          q=${f%/run}; ok "${q##*/}" || continue; facts "$q"
           tot=$((tot + 1)); [ -n "$live" ] && run=$((run + 1)); [ "$mark" = 1 ] && marks=$((marks + 1))
           names="$names ${q##*/}" extra="$extra${q##*/}$GS$t$GS$st$GS$mark$RS"
           [ -n "$recent" ] || recent=$q
         done
         if [ $marks -gt 0 ]; then pr=0; elif [ $run -gt 0 ]; then pr=2; else pr=3; fi
+        ended=runs; [ $run -gt 0 ] || ended=ended
         case $tot/$run in 0/*) ti=empty ;; */0) ti="$tot ended" ;; *) ti="$run of $tot running" ;; esac
         now=0; [ "$d" = "$w" ] && now=1
         names=${names# }; [ -n "$names" ] || names=-
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t%s\t%s\t%s\n' "$n" "$rank" "$pr" "$((marks > 0))" "$now" "$n" "$ti" "$names" "$d" "$extra" "$recent"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$rank" "$pr" "$((marks > 0))" "$now" "$n" "$ti" "$names" "$ended" "$d" "$extra" "$recent"
       done
     } | sort -t "$T" -k3,3n -k2,2n > "$ui/.w"
     set -- $(awk -F '\t' '{ a++ } $3 < 3 { l++ } END { print a + 0, l + 0 }' "$ui/.w")
     nwa=$1 nwl=$2
   }
-  # Whether a workspace's folder has a pane that runs, of this fux or an older one.
+  # Whether a workspace's folder has a pane that runs: one whose lock is held (fux's `held`), or that
+  # cannot be told.
   runs() {
+    lib=$(fux lib) || return 0
     for q in "$1"/*/; do
-      h=
-      if [ -f "$q/holder" ]; then read -r h < "$q/holder"
-      elif [ -f "$q/status" ]; then while read -r a b; do [ "$a" = holder ] && h=$b; done < "$q/status"; fi
-      [ -n "$h" ] && kill -0 "$h" 2>/dev/null && return 0
+      [ -d "$q" ] || continue
+      "$lib/held" "$q"; [ $? = 1 ] || return 0
     done
     return 1
   }
@@ -129,9 +150,9 @@ if [ "$1" = --draw ]; then
   done
   render() {
     set -- $(stty size 2>/dev/null)
-    rows=$ui/.t; [ "$mode" = w ] && rows=$ui/.w
+    rows=$ui/.t in=$TW; [ "$mode" = w ] && rows=$ui/.w in=$s
     def=; [ "$mode" != w ] && [ "$TW" = "$w" ] && [ -z "$filter" ] && def=$focus
-    ROWS=$rows MODE=$mode SEL=$selkey DEF=$def OP=$op FILTERING=$filtering F=$filter COLS=${2:-80} LINES=${1:-24} \
+    ROWS=$rows IN=$in MODE=$mode SEL=$selkey DEF=$def OP=$op FILTERING=$filtering F=$filter COLS=${2:-80} LINES=${1:-24} \
       WSNAME=${TW##*/} POS=$pos NT=$nt NWL=$nwl NWA=$nwa KEYS=$keys PROMPT=$prompt MSG=$msg STATE=$ui/.state LC_ALL=C \
       awk -f "$k/.picker.awk" > "$ui/.new"
     op=
@@ -145,9 +166,10 @@ if [ "$1" = --draw ]; then
     b=$(dd bs=1 count=1 2>/dev/null | od -An -tu1); set -- $b; b=${1:-}
   }
   # plain BYTE: the key K a byte is (enter, tab, bs, esc, ctrl, char), and its name N, as a key
-  # script's file has it (C-b, space, dot, S-a, x); for a character, C, the character's byte.
+  # script's file has it (C-b, space, dot, S-a, x); for a character, C, the character's byte; NS, N
+  # as it is said in a word (a byte above 127, alone no character: <0xNN>).
   plain() {
-    C= N=
+    C= N= NS=
     case $1 in
       13 | 10) K=enter N=enter ;; 9) K=tab N=tab ;; 127 | 8) K=bs N=backspace ;; 27) K=esc N=esc ;;
       0) K=ctrl N=C-space ;;
@@ -157,8 +179,10 @@ if [ "$1" = --draw ]; then
         if [ "$1" -le 255 ]; then
           K=char C=$(printf "\\$(printf %03o "$1")") N=$C
           case $1 in 32) N=space ;; 46) N=dot ;; 47) N=slash ;; 6[5-9] | [78][0-9] | 90) N=S-$(printf "\\$(printf %03o $(($1 + 32)))") ;; esac
+          [ "$1" -le 127 ] || NS=$(printf '<0x%02x>' "$1")
         else K=none; fi ;;
     esac
+    NS=${NS:-$N}
   }
   # key BYTE: K (and N, C) for the key that begins with BYTE, reading the rest of a sequence (arrows
   # and the like, and the kitty protocol's `CSI code;mods u`).
@@ -215,24 +239,37 @@ if [ "$1" = --draw ]; then
       caption "$1"; prompt="$cap $prompt · any other key: nothing"
     elif [ -f "$1" ]; then
       if [ "$mode" = w ]; then go run "$1" "${focus:+$w/$focus}"; else go run "$1" "$seldir"; fi
-    else msg="C-b $N: no key script ($1)"; fi
+    else msg="C-b $NS: no key script (${1%/*}/$NS)"; fi
   }
+  # act close|clean|rename: what a question was asked of, once answered. Close and rename are of the
+  # row chosen when it was asked (pdir, pkey), which must still be there.
   act() {
     case $1 in
-      close) rm -rf -- "$seldir"; msg="closed workspace $selkey" ;;
+      close)
+        # (Each pane is closed as C-b x y closes one, its holder told to leave; then the folder goes.)
+        bad=
+        if [ ! -d "$pdir" ] || [ -L "$pdir" ]; then msg="workspace $pkey is gone"
+        elif [ "$pdir" = "$w" ]; then msg="that is the workspace shown: close its tabs instead"
+        else
+          lib=$(fux lib) || bad=1
+          [ -n "$bad" ] || for q in "$pdir"/*/; do [ ! -d "$q" ] || "$lib/close" "${q%/}" || bad=1; done
+          if [ -z "$bad" ] && rm -rf -- "$pdir"; then msg="closed workspace $pkey"; else msg="could not close workspace $pkey"; fi
+        fi ;;
       clean)
         gone=0
-        while IFS="$T" read -r n _ pr _ now _ _ _ _ d _; do
-          [ "$pr" = 3 ] && [ "$now" != 1 ] && [ "$d" != "$w" ] && ! runs "$d" && rm -rf -- "$d" && gone=$((gone + 1))
+        while IFS="$T" read -r n _ _ _ now _ _ _ ended _ _; do
+          d=$s/$n
+          [ "$ended" = ended ] && [ "$now" != 1 ] && [ "$d" != "$w" ] && ! runs "$d" && rm -rf -- "$d" && gone=$((gone + 1))
         done < "$ui/.w"
         msg="removed $gone ended workspaces" ;;
       rename)
         renamed=
-        if ! ok "$ptext"; then msg="not a name: letters, digits, . _ - (not first: . -), 64 at most"
-        elif [ -e "${seldir%/*}/$ptext" ]; then msg="$ptext is taken"
-        elif mv -- "$seldir" "${seldir%/*}/$ptext"; then msg="renamed $selkey to $ptext" selkey=$ptext renamed=1
+        if [ ! -e "$pdir" ]; then msg="$pkey is gone" pact=
+        elif ! ok "$ptext"; then msg="not a name: letters, digits, . _ - (not first: . -), 64 at most"
+        elif [ -e "${pdir%/*}/$ptext" ]; then msg="$ptext is taken"
+        elif mv -- "$pdir" "${pdir%/*}/$ptext"; then msg="renamed $pkey to $ptext" selkey=$ptext renamed=1
           # (The viewer's tab is gone under its old name: it is told the new one when this ends.)
-          [ "$mode" = w ] || [ "$TW" != "$w" ] || [ "$focus" != "${seldir##*/}" ] || focus=$ptext refocus=$ptext
+          [ "$mode" = w ] || [ "${pdir%/*}" != "$w" ] || [ "$focus" != "$pkey" ] || focus=$ptext refocus=$ptext
         fi ;;
     esac
     tabs; [ -z "$built" ] || workspaces
@@ -249,13 +286,15 @@ if [ "$1" = --draw ]; then
   trap 'exit 1' HUP INT TERM
   stty raw -echo min 0 time 2
   printf '%s[?25l' "$e"
-  op= filter= filtering= selkey= prompt= pact= ptext= msg= tick=0 seldir= count=0 refocus= renamed= sub= pend=
+  op= filter= filtering= selkey= prompt= pact= ptext= pdir= pkey= msg= tick=0 seldir= count=0 refocus= renamed= sub= pend=
   # (The tabs first, at once; the workspaces when they are asked for, or once you pause.)
   tabs; [ "$mode" = w ] && workspaces
   while :; do
     render
     byte
     if [ -z "$b" ]; then
+      # (A viewer that has gone shows this no more.)
+      [ -z "$vctl" ] || [ -p "$vctl" ] || exit 0
       tick=$((tick + 1))
       if [ -z "$built" ]; then workspaces
       elif [ $((tick % 5)) -eq 0 ]; then if [ "$mode" = w ]; then workspaces; else tabs; fi; fi
@@ -275,7 +314,7 @@ if [ "$1" = --draw ]; then
           enter) act rename; [ -z "$renamed" ] || pact= ;; esc) pact= ;; bs) ptext=${ptext%?} ;;
           ctrl) [ "$N" = C-u ] && ptext= ;; char) ptext=$ptext$C ;;
         esac
-        [ -z "$pact" ] && prompt= || prompt="rename $selkey to: ${ptext}▏ (enter, esc)"
+        [ -z "$pact" ] && prompt= || prompt="rename $pkey to: ${ptext}▏ (enter, esc)"
       else
         [ "$K" = char ] && [ "$C" = y ] && act "$pact"
         pact= prompt=
@@ -320,16 +359,16 @@ if [ "$1" = --draw ]; then
       char/,)
         [ "$count" -gt 0 ] && [ "$selpr" != new ] || continue
         if [ "$mode" = w ] && [ "$selnow" = 1 ]; then msg="that is the workspace shown: it keeps its name"
-        else pact=rename ptext=$selkey prompt="rename $selkey to: ${ptext}▏ (enter, esc)"; fi ;;
+        else pact=rename ptext=$selkey pdir=$seldir pkey=$selkey prompt="rename $selkey to: ${ptext}▏ (enter, esc)"; fi ;;
       char/x | ctrl/C-d)
         if [ "$mode" != w ]; then [ -n "$N" ] && script "$k/C-b.d/$N"
         elif [ "$N" = C-d ]; then
-          set -- $(awk -F '\t' '$3 == 3 && $5 != 1 { n++ } END { print n + 0 }' "$ui/.w")
+          set -- $(awk -F '\t' '$9 == "ended" && $5 != 1 { n++ } END { print n + 0 }' "$ui/.w")
           if [ "$1" -gt 0 ]; then pact=clean prompt="remove the $1 ended workspaces, and what their panes left? y removes them, any other key does not"
           else msg="no workspace has ended"; fi
         elif [ "$count" -gt 0 ] && [ "$selpr" != new ]; then
           if [ "$selnow" = 1 ]; then msg="that is the workspace shown: close its tabs instead"
-          else pact=close prompt="close workspace $selkey ($seltitle)? y closes it, any other key does not"; fi
+          else pact=close pdir=$seldir pkey=$selkey prompt="close workspace $selkey ($seltitle)? y closes it, any other key does not"; fi
         fi ;;
       */?*)
         if [ "$mode" != w ] && [ "$count" -eq 0 ]; then msg="no tab is chosen"
@@ -340,37 +379,45 @@ fi
 mode=${1:-t}
 s=$(readlink session) w=$(readlink workspace) || { echo "picker: run it from a key's script" >&2; exit 1; }
 focus=; [ -L pane ] && focus=$(readlink pane) && "$k/.go" --seen "$focus" && focus=${focus##*/}
-ui= ans= run=
-trap 'rm -rf "$ui" "$ans" "$run"' EXIT
+ui= run=
+trap 'rm -rf "$ui" "$run"' EXIT
 trap 'exit 1' HUP INT TERM
-# (What an earlier picker left, killed outright: a minute old, its pane's holder gone.)
-for d in $(find "$s" -maxdepth 1 \( -name '.ui.*' -o -name '.pick.*' \) -mmin +1 2> /dev/null); do
+# (What an earlier picker left, killed outright: a minute old, its pane's holder gone. Each path
+# whole, as the glob gives it: the session's may have blanks.)
+for d in "$s"/.ui.*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -n "$(find "$d" -prune -mmin +1 2> /dev/null)" ] || continue
   h=; for f in "$d"/*/holder; do [ -f "$f" ] && read -r h < "$f"; done
   [ -n "$h" ] && kill -0 "$h" 2> /dev/null || rm -rf -- "$d"
 done
-ui=$(mktemp -d "$s/.ui.XXXXXX") && ans=$(mktemp "$s/.pick.XXXXXX") || exit 1
+ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
+ans=$ui/.ans; : > "$ans" || exit 1
 # (The pane is born the size of the one shown, which is the terminal's: its first frame is drawn at
 # the size it is seen at. And it is shown once that frame is in its screen, not blank before it.)
 size=; [ -f pane/size ] && read -r cols lines _ < pane/size && size="COLUMNS=$cols LINES=$lines"
 p=$(env $size fux start "$ui/" -- sh "$0" --draw "$mode" "$s" "$w" "$focus" "$ans" "$ui" "$(readlink ctl)") || exit 1
 i=0
 while [ $i -lt 100 ] && ! grep -q '[^ ]' "$p/shown/screen" 2> /dev/null; do sleep 0.01; i=$((i + 1)); done
-echo "show $p"
+printf 'show %s\n' "$p"
 fux wait "$p" > /dev/null
-{ read -r what; IFS= read -r a; IFS= read -r b; } < "$ans"
+what= a= b=; { read -r what; IFS= read -r a; IFS= read -r b; } < "$ans"
 # (The pane's folder goes a tenth of a second after its holder: removed at once, it may go in the
 # middle of the one frame the viewer began while the holder lived, which then draws it as nothing,
 # a blank frame. Any frame begun after sees that the pane has ended, and draws no more of it.)
 sleep 0.1
-rm -rf "$ui" "$ans"; ui= ans=
+rm -rf "$ui"; ui=
 case $what in
   ws | tab) went "$what" "$a" "$b" ;;
   run)
     # A key script, run as the viewer runs one, but on the chosen tab: in a folder of its own beside
-    # this one (in the viewer's), whose `pane` is that tab and `workspace` the tab's.
+    # this one (in the viewer's), whose `pane` is that tab, `workspace` the tab's, and `shown` the
+    # tab the viewer showed. The viewer is told that workspace first, if it is another: what the
+    # script tells it (`pane N`) is of that workspace.
     run=$(mktemp -d "${PWD%/*}/.pick.XXXXXX") || exit 1
     for l in session keys ctl; do ln -s "$(readlink "$l")" "$run/$l"; done
-    if [ -n "$b" ] && [ -d "$b" ]; then ln -s "$b" "$run/pane"; ln -s "${b%/*}" "$run/workspace"
+    [ -z "$focus" ] || ln -s "$w/$focus" "$run/shown"
+    if [ -n "$b" ] && [ -d "$b" ]; then
+      ln -s "$b" "$run/pane"; ln -s "${b%/*}" "$run/workspace"
+      x=${b%/*}; [ "$x" = "$w" ] || printf 'workspace %s\n' "${x##*/}"
     else ln -s "$w" "$run/workspace"; fi
     (cd "$run" && "$a") ;;
   newtab | newws)
@@ -378,7 +425,7 @@ case $what in
     at() { d=$(cat "$1") && [ -n "$d" ] && cd "$d"; } 2>/dev/null
     at pane/cwd || at ../cwd || cd 2>/dev/null || cd /
     if [ "$what" = newws ]; then
-      fux start "$s/$a/" -- "$k/.shell" "$s" > /dev/null && echo "workspace $a"
+      fux start "$s/$a/" -- "$k/.shell" "$s" > /dev/null && printf 'workspace %s\n' "$a"
     else
       fux start "$a/$b" -- "$k/.shell" "$s" > /dev/null && went tab "$a" "$b"
     fi ;;
