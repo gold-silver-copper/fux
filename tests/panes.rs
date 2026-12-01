@@ -2135,7 +2135,7 @@ fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it
     assert!(Command::new("mkfifo").arg(&ready).ended().success());
     let report = |rows: u32, cols: u32| format!("\\033[48;{rows};{cols};{};{}t", rows * 20, cols * 10);
     let waits = format!(
-        "stty raw -echo; printf '\\033[?2048h'; [ \"$(head -c 19)\" = \"$(printf '{}')\" ] || exit 1; : > \"$1\"; \
+        "stty raw -echo; printf '\\033[?2048h'; [ \"$(head -c 19)\" = \"$(printf '{}')\" ]; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; \
          [ \"$(head -c 19)\" = \"$(printf '{}')\" ]",
         report(24, 80),
         report(12, 40),

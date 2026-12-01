@@ -1452,8 +1452,14 @@ impl Term {
 
     /// The size in-band (mode 2048), in pixels with the cell `CSI 14 t` counts.
     fn report_size(&mut self) {
-        let (cols, rows, (w, h)) = (self.screen.cols(), self.screen.rows(), self.told.cell);
-        self.respond(&format!("\x1b[48;{rows};{cols};{};{}t", rows * h, cols * w));
+        let ((rows, cols), (height, width)) = ((self.screen.rows(), self.screen.cols()), self.pixels());
+        self.respond(&format!("\x1b[48;{rows};{cols};{height};{width}t"));
+    }
+
+    /// The screen's size in pixels, height and width, by the cell the holder told (at most `usize::MAX`).
+    fn pixels(&self) -> (usize, usize) {
+        let (w, h) = self.told.cell;
+        (self.screen.rows().saturating_mul(h), self.screen.cols().saturating_mul(w))
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.
@@ -2129,7 +2135,10 @@ impl Term {
             (0, 0, b't') => {
                 let (cols, rows, (w, h)) = (self.screen.cols(), self.screen.rows(), self.told.cell);
                 match self.arg(0, 0) {
-                    14 => self.respond(&format!("\x1b[4;{};{}t", rows * h, cols * w)),
+                    14 => {
+                        let (height, width) = self.pixels();
+                        self.respond(&format!("\x1b[4;{height};{width}t"));
+                    }
                     16 => self.respond(&format!("\x1b[6;{h};{w}t")),
                     18 => self.respond(&format!("\x1b[8;{rows};{cols}t")),
                     // The title put aside (the oldest is forgotten past 8), and brought back.
@@ -2218,7 +2227,6 @@ impl Term {
                 self.set_alt(on, on && !self.screen.is_alt());
             }
             1048 if on => self.save_cursor(),
-            2048 if on => self.report_size(),
             1048 => self.restore_cursor(),
             1049 if on => {
                 self.save_cursor();
@@ -2228,6 +2236,7 @@ impl Term {
                 self.set_alt(false, false);
                 self.restore_cursor();
             }
+            2048 if on => self.report_size(),
             9 | 1000 | 1002 | 1003 => self.screen.modes.mouse = MouseMode::of(mode).filter(|_| on).unwrap_or_default(),
             _ => {}
         }

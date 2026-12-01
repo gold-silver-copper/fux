@@ -1436,6 +1436,14 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     term.feed(b"\x1b[?2048h\x1bc\x1b[?2048$p");
     term.resize(9, 3);
     assert_eq!(term.take(0).reply, b"\x1b[48;3;8;60;80t\x1b[?2048;2$y");
+    // A cell told too big for the sum is answered at the most there is, as `CSI 14 t` is.
+    term.told().cell = (usize::MAX, usize::MAX);
+    term.feed(b"\x1b[?2048h\x1b[14t");
+    let most = usize::MAX;
+    assert_eq!(
+        String::from_utf8_lossy(&term.take(0).reply),
+        format!("\x1b[48;3;9;{most};{most}t\x1b[4;{most};{most}t")
+    );
 }
 
 #[test]
