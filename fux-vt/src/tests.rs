@@ -5,7 +5,7 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellRef, Colours, Cursor, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
+    BOLD, Blink, Cell, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
     REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
@@ -2099,10 +2099,8 @@ fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
     assert_eq!((out.rows.len(), out.refused.len()), (1, 0));
 }
 
-#[test]
-fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
-    // The ASCII run test's bits, and the harness's chunks of state, each after a `|`.
-    let bits = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08ab7|\r\n|\x08|\t|\x1b[3b|日|e\u{301}|\
+/// The ASCII run test's bits, and the harness's chunks of state, each after a `|`.
+const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08ab7|\r\n|\x08|\t|\x1b[3b|日|e\u{301}|\
         \u{301}|\u{fe0f}|#|\u{200d}|\u{2764}|\u{1f1e6}|\u{600}|\u{1100}|\u{1161}|\u{915}\u{94d}|\
         \u{1f468}\u{200d}|\x1b[4h|\x1b[4l|\x1b[?7l|\x1b[?7h|\x1b(0|\x1b(B|\x1b)0|\x1b)B|\x0e|\x0f|qx|\
         \x1b[?6h|\x1b[?6l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
@@ -2113,7 +2111,10 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
         \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
-    let bits: Vec<&[u8]> = bits.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
+
+#[test]
+fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
+    let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = |n: usize| {
         seed ^= seed << 13;
@@ -2238,6 +2239,115 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         {skipped} not compared"
     );
     assert!(seen.iter().all(|n| *n > 100) && skipped < 20, "{seen:?} {skipped}");
+}
+
+/// Whether `frame` says only what `Term::frame` may: text, CUP, CHA, SGR, EL, ECH, a link (OSC 8), the input
+/// modes and their keypad's, synchronized output, autowrap off, the cursor's look, the kitty flags assigned.
+fn only_frames_say(frame: &str) -> bool {
+    let mut rest = frame;
+    while let Some(c) = rest.chars().next() {
+        let said = match rest.strip_prefix("\x1b") {
+            None if c.is_control() => return false,
+            None => c.len_utf8(),
+            Some(esc) if esc.starts_with('=') || esc.starts_with('>') => 2,
+            Some(esc) if esc.starts_with("]8;;") => match esc.find("\x1b\\") {
+                Some(end) if !esc[4..end].contains(|c: char| c.is_control()) => end + 3,
+                _ => return false,
+            },
+            Some(esc) => {
+                let Some(csi) = esc.strip_prefix('[') else { return false };
+                let Some(end) = csi.find(|c: char| ('@'..='~').contains(&c)) else { return false };
+                let (params, last) = (&csi[..end], &csi[end..=end]);
+                let digits = |text: &str, with: &str| text.chars().all(|c| c.is_ascii_digit() || with.contains(c));
+                let modes = ["1", "9", "25", "1000", "1002", "1003", "1004", "1006", "2004", "2026"];
+                let ok = match last {
+                    "H" => digits(params, ";"),
+                    "G" | "K" | "X" => digits(params, ""),
+                    "m" => digits(params, ";:"),
+                    "h" | "l" => {
+                        params.strip_prefix('?').is_some_and(|n| modes.contains(&n) || n == "7" && last == "l")
+                    }
+                    "q" => params.strip_suffix(' ').is_some_and(|n| n.len() == 1 && digits(n, "")),
+                    "u" => params.strip_prefix('=').and_then(|n| n.strip_suffix(";1")).is_some_and(|n| digits(n, "")),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                end + 3
+            }
+        };
+        rest = &rest[said..];
+    }
+    true
+}
+
+#[test]
+fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
+    let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
+    let mut next = numbers(9);
+    // What a frame tells: the shown screen's cells (a cluster a terminal not joining it draws past the row's
+    // end, by its first), the cursor's place and looks, the input modes with the keyboard flags.
+    let state = |term: &Term| {
+        let screen = &term.screen;
+        let (rows, cols) = (screen.rows(), screen.cols());
+        let cells: Vec<Vec<_>> = (0..rows)
+            .map(|y| {
+                let row = (0..cols).filter_map(|x| screen.cell_at(y, x).map(|c| (x, c)));
+                row.map(|(x, c)| (told(c.text, cols - x).to_string(), c.width, c.style, c.link.map(String::from)))
+                    .collect()
+            })
+            .collect();
+        let cursor = (screen.cursor.row.min(rows - 1), screen.cursor.col.min(cols - 1));
+        (cells, cursor, screen.modes(), screen.cursor_shown, screen.cursor_shape)
+    };
+    let anew = |term: &Term| {
+        let grid = &term.screen.buffer().grid;
+        grid.iter().flat_map(|row| row.iter()).all(|cell| {
+            let mut joiner = crate::width::Joiner::default();
+            cell.text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
+        })
+    };
+    let (mut compared, mut skipped, mut quiet) = (0, 0, 0);
+    for round in 0..100 {
+        let (cols, rows) = (1 + next(12), 1 + next(5));
+        // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to.
+        let [mut a, mut again, mut b] = [0; 3].map(|_| Term::new(cols, rows));
+        let (mut sent, mut sent_again) = (Frame::default(), Frame::default());
+        for step in 0..200 {
+            let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
+            a.feed(&chunk);
+            again.feed(&chunk);
+            if next(25) == 0 {
+                let (cols, rows) = (1 + next(12), 1 + next(5));
+                for term in [&mut a, &mut again, &mut b] {
+                    term.resize(cols, rows);
+                }
+            }
+            // (Frames skipped, as for a terminal that takes them slower than they come.)
+            if next(3) == 0 {
+                skipped += 1;
+                continue;
+            }
+            let frame = a.frame(&mut sent);
+            assert!(frame == again.frame(&mut sent_again), "round {round} step {step}");
+            let said = String::from_utf8(frame).unwrap();
+            assert!(only_frames_say(&said), "round {round} step {step}: {said:?}");
+            quiet += usize::from(said.is_empty());
+            // (Cut anywhere, a frame is what it is whole.)
+            let cut = said.len().min(next(said.len() + 1));
+            b.feed(&said.as_bytes()[..cut]);
+            b.feed(&said.as_bytes()[cut..]);
+            if !anew(&a) {
+                continue;
+            }
+            compared += 1;
+            let what = String::from_utf8_lossy(&chunk);
+            assert_eq!(state(&a), state(&b), "round {round} step {step}: {what:?}, frame {said:?}");
+        }
+    }
+    eprintln!("compared {compared}, skipped {skipped}, nothing to say {quiet}");
+    assert!(compared > 10_000 && skipped > 5_000 && quiet > 100, "{compared} {skipped} {quiet}");
 }
 
 #[test]

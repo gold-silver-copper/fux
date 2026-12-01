@@ -2,7 +2,8 @@
 
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
-use crate::{Cursor, Links, Style, Term, Which, with_next};
+use crate::{Cursor, CursorShape, Links, Modes, Style, Term, Which, with_next};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
@@ -121,6 +122,86 @@ impl Term {
         out.into_bytes()
     }
 
+    /// The bytes that bring a terminal shown `sent` (what the last of these said, then made what this one
+    /// says now) to show the screen shown here: the rows that differ, the cursor, its shape and whether it
+    /// is shown, the input modes (`Modes`: the keypad by `ESC =` and `ESC >`, the keyboard flags assigned to
+    /// the entry on top of the stack, which its holder pushed for this), all at once (synchronized
+    /// output); none, if nothing differs. A row is printed from its first column, as `replay` prints one
+    /// (its CHA, its U+200B, its links each ended at the row's end, a cluster a terminal not joining it draws
+    /// past the row's end as its first character), and erased past its last cell in the default pen (EL).
+    /// Nothing else is said, so nothing of the terminal's user is taken: no colour, title, tab stop, scroll
+    /// region, character set, reset or scroll; nor anything the program asked of the terminal that is not
+    /// the screen's (the bell, the clipboard, images). Of a terminal of which nothing is known
+    /// (`Frame::default()`) every row and mode is told, and autowrap turned off (7), so that no row
+    /// printed wider than here scrolls it. A `sent` of another size is told every row.
+    pub fn frame(&self, sent: &mut Frame) -> Vec<u8> {
+        let (screen, mut out) = (&self.screen, String::new());
+        let (grid, links) = (&screen.buffer().grid, &screen.links);
+        let was = sent.0.take().filter(|was| was.rows.len() == grid.len());
+        let mut style = None;
+        for (y, row) in grid.iter().enumerate() {
+            if was.as_ref().is_some_and(|was| was.rows.get(y).is_some_and(|old| same(old, &was.links, row, links))) {
+                continue;
+            }
+            let style = style.get_or_insert_with(|| {
+                out.push_str("\x1b[m");
+                Style::default()
+            });
+            let (end, mut joiner) = (used(row), Joiner::default());
+            let _ = write!(out, "\x1b[{};1H", y + 1);
+            let odd = print(row, end, &mut joiner, style, links, &mut out);
+            if end < row.cells().len() {
+                pen(style, Style::default(), &mut out);
+                let _ = write!(out, "{}\x1b[K", if odd { format!("\x1b[{}G", end + 1) } else { String::new() });
+            }
+        }
+        let mut modes = screen.modes();
+        let mut old = was.as_ref().map(|was| was.modes);
+        if was.is_none() {
+            out.push_str("\x1b[?7l");
+        }
+        let olds = old.as_mut().map(|old| old.switches().map(|(.., on)| *on));
+        for (i, (mode, _, on)) in modes.switches().into_iter().enumerate() {
+            if olds.and_then(|olds| olds.get(i).copied()) != Some(*on) {
+                let _ = match mode {
+                    66 => write!(out, "{}", if *on { "\x1b=" } else { "\x1b>" }),
+                    _ => write!(out, "\x1b[?{mode}{}", if *on { 'h' } else { 'l' }),
+                };
+            }
+        }
+        if old.map(|old| old.mouse) != Some(modes.mouse) {
+            let off = old.map_or(vec![9, 1000, 1002, 1003], |old| old.mouse.number().into_iter().collect());
+            off.iter().for_each(|mode| _ = write!(out, "\x1b[?{mode}l"));
+            if let Some(mode) = modes.mouse.number() {
+                let _ = write!(out, "\x1b[?{mode}h");
+            }
+        }
+        if old.map(|old| old.keys) != Some(modes.keys) {
+            let _ = write!(out, "\x1b[={};1u", modes.keys);
+        }
+        let look = (screen.cursor_shown, screen.cursor_shape);
+        if was.as_ref().map(|was| was.look.0) != Some(look.0) {
+            let _ = write!(out, "\x1b[?25{}", if look.0 { 'h' } else { 'l' });
+        }
+        if was.as_ref().map(|was| was.look.1) != Some(look.1) {
+            let _ = write!(out, "\x1b[{} q", look.1.number());
+        }
+        let last = |n: usize| n.saturating_sub(1);
+        let cursor = (screen.cursor.row.min(last(grid.len())), screen.cursor.col.min(last(grid.cols())));
+        if style.is_some() || was.as_ref().map(|was| was.cursor) != Some(cursor) {
+            let _ = write!(out, "\x1b[{};{}H", cursor.0 + 1, cursor.1 + 1);
+        }
+        let mut kept = BTreeMap::new();
+        for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.style.link != 0) {
+            kept.entry(cell.style.link).or_insert_with(|| links.get(cell.style.link).map(Box::from));
+        }
+        sent.0 = Some(Sent { rows: grid.to_vec(), links: kept, cursor, look, modes });
+        match out.is_empty() {
+            true => Vec::new(),
+            false => format!("\x1b[?2026h{out}\x1b[?2026l").into_bytes(),
+        }
+    }
+
     /// Each tab stop left of the right edge, set or cleared.
     fn tab_stops(&self, out: &mut String) {
         for col in 0..self.screen.cols() {
@@ -128,6 +209,30 @@ impl Term {
             let _ = write!(out, "\x1b[{}G{}", col + 1, if set { "\x1bH" } else { "\x1b[g" });
         }
     }
+}
+
+/// What a terminal was last sent of a `Term` by `Term::frame`, to tell it what changed since: none
+/// (`Frame::default()`) for a terminal of which nothing is known.
+#[derive(Clone, Default)]
+pub struct Frame(Option<Sent>);
+
+/// The rows, with the targets of their links, the cursor's place, whether it is shown and its shape, and the modes.
+#[derive(Clone)]
+struct Sent {
+    rows: Vec<Row>,
+    links: BTreeMap<u16, Option<Box<str>>>,
+    cursor: (usize, usize),
+    look: (bool, CursorShape),
+    modes: Modes,
+}
+
+/// Whether row `old`, its links' targets being `was`, shows as `row` does with `links`.
+fn same(old: &Row, was: &BTreeMap<u16, Option<Box<str>>>, row: &Row, links: &Links) -> bool {
+    let (cells, olds) = (row.cells(), old.cells());
+    let target = |old: &Cell| was.get(&old.style.link).and_then(Option::as_deref);
+    cells.len() == olds.len()
+        && (0..cells.len()).all(|x| row.cell(x) == old.cell(x))
+        && cells.iter().zip(olds).all(|(cell, old)| links.get(cell.style.link) == target(old))
 }
 
 /// The rows of a screen, cleared first, each from its first column: a row that the next goes on from is
@@ -138,12 +243,7 @@ impl Term {
 /// that would read as one where they are kept as one.
 fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, out: &mut String) {
     out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
-    let (mut style, mut link, mut joiner) = (Style::default(), 0, Joiner::default());
-    // (A link is told apart from the looks.)
-    let mut pen = |out: &mut String, to: Style| {
-        let to = Style { link: 0, ..to };
-        (std::mem::replace(&mut style, to) != to).then(|| to.sgr(out))
-    };
+    let (mut style, mut joiner) = (Style::default(), Joiner::default());
     for (y, (row, goes_on)) in with_next(grid).enumerate() {
         let wrapped = y > 0 && row.continues();
         if !wrapped {
@@ -152,43 +252,61 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, 
         }
         let wide = grid.get(y + 1).and_then(|next| next.cells().first()).is_some_and(Cell::is_wide);
         let (cells, gap) = (row.cells(), goes_on && wide && row.gap() && !waits.iter().flatten().any(|at| at.0 == y));
-        let used = match goes_on {
-            true => cells.len().saturating_sub(usize::from(gap)),
-            false => cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1),
-        };
-        // (Wrapped into, a row has a character at least. `odd`: the cell before is not one ASCII character.)
-        let (mut odd, end) = (false, used.max(usize::from(wrapped)));
-        let cells = cells.iter().enumerate().take(end);
-        for (x, cell) in cells.filter(|(_, cell)| !cell.is_tail()) {
-            if std::mem::take(&mut odd) {
-                let _ = write!(out, "\x1b[{}G", x + 1);
-            }
-            if std::mem::replace(&mut link, cell.style.link) != cell.style.link {
-                links.tell(link, out);
-            }
-            pen(out, cell.style);
-            let text = told(row.str(cell), row.cells().len().saturating_sub(x));
-            let mut chars = text.chars();
-            if chars.next().is_some_and(|first| joiner.joins(first)) {
-                (joiner, chars) = (Joiner::default(), text.chars());
-                out.push('\u{200b}');
-            }
-            chars.for_each(|c| _ = joiner.joins(c));
-            out.push_str(text);
-            odd = !(text.len() == 1 && text.is_ascii());
-        }
-        if std::mem::take(&mut link) != 0 {
-            links.tell(0, out);
-        }
-        if odd && !goes_on && end < row.cells().len() {
-            pen(out, Style::default());
+        let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(row) };
+        // (Wrapped into, a row has a character at least.)
+        let end = used.max(usize::from(wrapped));
+        if print(row, end, &mut joiner, &mut style, links, out) && !goes_on && end < row.cells().len() {
+            pen(&mut style, Style::default(), out);
             let _ = write!(out, "\x1b[{}G\x1b[K", end + 1);
         }
         if let Some(last) = row.cells().last().filter(|_| gap) {
-            pen(out, last.style);
+            pen(&mut style, last.style, out);
             let _ = write!(out, "\x1b[{}G\x1b[X", row.cells().len());
         }
     }
+}
+
+/// How many of a row's cells are up to its last that is not a blank of the default pen.
+fn used(row: &Row) -> usize {
+    row.cells().iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
+}
+
+/// The pen `to`, if `style` is not it already (a link is told apart from the looks).
+fn pen(style: &mut Style, to: Style, out: &mut String) {
+    let to = Style { link: 0, ..to };
+    if std::mem::replace(style, to) != to {
+        to.sgr(out);
+    }
+}
+
+/// Prints the cells of `row` before column `end`, from where the cursor is, in their pens and links: after a
+/// cell that is not one ASCII character the next is put by its column (CHA), and U+200B keeps apart two
+/// characters that would read as one where they are kept as one (`joiner` has those printed before). Whether
+/// the last is not one ASCII character.
+fn print(row: &Row, end: usize, joiner: &mut Joiner, style: &mut Style, links: &Links, out: &mut String) -> bool {
+    let (mut odd, mut link) = (false, 0);
+    for (x, cell) in row.cells().iter().enumerate().take(end).filter(|(_, cell)| !cell.is_tail()) {
+        if std::mem::take(&mut odd) {
+            let _ = write!(out, "\x1b[{}G", x + 1);
+        }
+        if std::mem::replace(&mut link, cell.style.link) != cell.style.link {
+            links.tell(link, out);
+        }
+        pen(style, cell.style, out);
+        let text = told(row.str(cell), row.cells().len().saturating_sub(x));
+        let mut chars = text.chars();
+        if chars.next().is_some_and(|first| joiner.joins(first)) {
+            (*joiner, chars) = (Joiner::default(), text.chars());
+            out.push('\u{200b}');
+        }
+        chars.for_each(|c| _ = joiner.joins(c));
+        out.push_str(text);
+        odd = !(text.len() == 1 && text.is_ascii());
+    }
+    if link != 0 {
+        links.tell(0, out);
+    }
+    odd
 }
 
 /// Puts the cursor as `cursor` is, the scroll region being `top` to `bottom`: origin mode first (it moves the

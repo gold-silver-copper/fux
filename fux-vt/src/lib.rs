@@ -13,6 +13,7 @@ pub mod width;
 
 use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
 pub use crate::grid::{CellRef, Row, Width};
+pub use crate::replay::Frame;
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
