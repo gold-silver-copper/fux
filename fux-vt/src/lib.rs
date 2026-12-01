@@ -579,9 +579,11 @@ pub struct Term {
     /// (A control byte came inside it and was dropped: what is left is not what was sent.)
     string_holed: bool,
     out: Out,
-    /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8.
+    /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8;
+    /// the icon's name (OSC 0 sets both, OSC 1 the icon's alone, and is not put aside).
     title: String,
     titles: Vec<String>,
+    icon: String,
     palette: Palette,
     /// (Tests: every byte is printed alone, as runs of ASCII are to come out.)
     #[cfg(test)]
@@ -708,6 +710,7 @@ impl Term {
             out: Out::default(),
             title: String::new(),
             titles: Vec::new(),
+            icon: String::new(),
             palette: Palette::default(),
             #[cfg(test)]
             bytewise: false,
@@ -1657,6 +1660,7 @@ impl Term {
                     out,
                     title,
                     titles: std::mem::take(&mut self.titles),
+                    icon: std::mem::take(&mut self.icon),
                     tail: self.tail,
                     history_max: self.history_max,
                     marks: std::mem::take(&mut self.marks),
@@ -1749,16 +1753,22 @@ impl Term {
         self.out.notice = Some(text);
     }
 
-    /// An operating system command: a title (0, 2), the clipboard (52), or a question about a
-    /// colour (4, 10, 11 with `?`) or a colour set for this pane (the same with a value).
+    /// An operating system command: a title or the icon's name (0, 1, 2), the clipboard (52), or a question
+    /// about a colour (4, 10, 11 with `?`) or a colour set for this pane (the same with a value).
     fn command(&mut self, text: &str, end: &str) {
         let (number, rest) = text.split_once(';').unwrap_or((text, ""));
         match number {
-            "0" | "2" => {
-                let mut title = rest.chars().filter(|c| !c.is_control());
-                self.title = title.by_ref().take(256).collect();
-                if title.next().is_some() {
+            "0" | "1" | "2" => {
+                let mut chars = rest.chars().filter(|c| !c.is_control());
+                let title: String = chars.by_ref().take(256).collect();
+                if chars.next().is_some() {
                     self.refuse("a title over 256 characters was cut");
+                }
+                if number != "1" {
+                    self.title.clone_from(&title);
+                }
+                if number != "2" {
+                    self.icon = title;
                 }
             }
             "4" | "10" | "11" => {

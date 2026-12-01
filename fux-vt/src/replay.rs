@@ -5,55 +5,79 @@ use crate::width::Joiner;
 use crate::{Cursor, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
+/// What brings a terminal in any state to the one a replay goes on from, leaving its scrollback and what fux-vt
+/// does not keep (modifyOtherKeys, DECSCNM, the cursor's colour…) as they are: a sequence or string cut off ends
+/// (CAN), and synchronized output; the alternate screen is cleared, its keyboard flags popped, and left (1049,
+/// which every terminal with that screen knows; Alacritty not 47); the main screen's flags popped; the modes,
+/// scroll region, cursor's shape, character sets and colours as a reset leaves them; no tab stops.
+const PRELUDE: &str = "\x18\x1b[?2026l\x1b[?1049h\x1b[m\x1b[2J\x1b[<99u\x1b[?1049l\x1b[<99u\x1b[?6l\x1b[r\x1b[4l\
+    \x1b[?7h\x1b[?25h\x1b[0 q\x1b(B\x1b)B\x0f\x1b[3g\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b[?1l\x1b>\x1b[?9l\
+    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
+
 impl Term {
-    /// The bytes that bring a terminal of this size, just reset (RIS), to this one's state, as far
-    /// as a terminal can be told it. In order: each screen, the one not shown first (entered and
-    /// left as mode 1049 does, so the main screen's saved cursor is the one 1049 brings back), with
-    /// its rows, its saved cursor (DECSC) and its keyboard flags with those pushed aside; the tab
-    /// stops; the colours the program set (OSC 4, 10, 11); the titles put aside and the title; the
-    /// scroll region; the cursor (origin mode, place, pen, character sets); the modes, synchronized
-    /// output last. A row the text wraps into is told by wrapping into it, a cursor that waits to
-    /// wrap by printing its row's last character again, as a program does.
+    /// The bytes that bring a terminal of this size, in whatever state, to this one's, as far as a terminal can
+    /// be told it (none is reset whole: RIS may take its scrollback). In order: `PRELUDE`; the main screen and,
+    /// if the alternate one is shown, it (entered by 1049, so the main screen's saved cursor is the one 1049
+    /// brings back), each with its rows and its saved cursor (DECSC); the keyboard flags of the screen shown
+    /// and those pushed aside; the tab stops; the colours the program set (OSC 4, 10, 11); the title and the
+    /// icon's name if set; the scroll region; the cursor (origin mode, place, pen, character sets); the modes,
+    /// synchronized output last. A row the text wraps into is told by wrapping into it, a cursor that waits to
+    /// wrap by printing its row's last character again, as a program does; after a cell that is not one ASCII
+    /// character the next is put by its column (CHA), in case a terminal measures it otherwise; but the next row
+    /// is wrapped into, so there one measured otherwise moves it.
     ///
     /// Not told, as no sequence tells a terminal so: history and the shell's marks; the character printed last,
-    /// which the next one may join or REP repeat; a sequence or a character half read; the main screen's first row
-    /// going on from history's last line; a gap at a row's end but where the next row goes on with a wide character
-    /// (how a terminal makes one) and no cursor waits to wrap (its character is printed again); the tab stops past
-    /// the right edge; a character whose parts are not one printed anew (one between them was dropped, having no
-    /// room): they are told as printed anew. A cursor in origin mode above the scroll region (only DECRC puts one
-    /// there, and the saved cursor it would come from is wanted for its own) is told at the region's top; a saved
-    /// one past the screen (a resize leaves the alternate screen's so) as DECRC brings it back. What the holder
-    /// tells the terminal (`Told`, `set_history_max`, `set_keep_rows`) it tells again.
+    /// which the next one may join or REP repeat; a sequence or a character half read; a screen's first row
+    /// going on from the row before; a gap at a row's end but where the next row goes on with a wide character
+    /// (how a terminal makes one) and no cursor waits to wrap (its character is printed again); the tab stops
+    /// set past the right edge (HTS needs the cursor there): none is; a character whose parts are not one printed
+    /// anew (one between them was dropped, having no room): it is told as printed anew; a title or icon name
+    /// set empty, and the titles put aside: a terminal's stack cannot be emptied, so a program's `CSI 23 t` may
+    /// bring back one the terminal had. With the main screen shown, the alternate one (xterm clears it as it
+    /// leaves it and tmux drops it) with its saved cursor; the keyboard flags of the screen not shown (a
+    /// terminal may keep one stack). Told otherwise: a cursor in origin mode above the scroll region (only DECRC
+    /// puts one there, and the saved cursor it would come from is wanted for its own) at the region's top; one
+    /// below it (VPR stops at the region) is brought back by DECRC if the saved cursor is on its row, else at
+    /// the region's bottom; a saved one past the screen (a resize leaves the alternate screen's so) as DECRC
+    /// brings it back. What the holder tells the terminal (`Told`, `set_history_max`, `set_keep_rows`) it
+    /// tells again.
     pub fn replay(&self) -> Vec<u8> {
-        let (mut out, shown, margins) = (String::new(), self.screen.which, self.margins());
-        let order = if shown == Which::Alt { [Which::Main, Which::Alt] } else { [Which::Alt, Which::Main] };
-        for (i, which) in order.into_iter().enumerate() {
+        let (mut out, shown, margins) = (String::from(PRELUDE), self.screen.which, self.margins());
+        let (cursor, buffer) = (self.screen.cursor, self.screen.buffer());
+        let (grid, full) = (&buffer.grid, (0, buffer.grid.len().saturating_sub(1)));
+        let restore = cursor.origin && buffer.saved.origin && cursor.row > margins.1;
+        let restore = restore && at(grid, buffer.saved, full).0 == cursor.row;
+        let live = (cursor, if restore { (margins.0, full.1) } else { margins });
+        for which in [Some(Which::Main), (shown == Which::Alt).then_some(Which::Alt)].into_iter().flatten() {
             let buffer = if which == Which::Alt { &self.screen.alt } else { &self.screen.main };
-            let switch = if which == Which::Alt { "\x1b[?1049h" } else { "\x1b[?1049l" };
-            out.push_str(if which == Which::Alt || i > 0 { switch } else { "" });
+            out.push_str(if which == Which::Alt { "\x1b[?1049h" } else { "" });
             let (grid, full) = (&buffer.grid, (0, buffer.grid.len().saturating_sub(1)));
-            let live = (which == shown).then_some((self.screen.cursor, margins));
-            let waits = [Some((buffer.saved, full)), live].map(|c| c.map(|(c, m)| at(grid, c, m)).filter(|at| at.2));
-            paint(grid, waits, &mut out);
-            place(grid, buffer.saved, full, &mut out);
+            let waits = [Some((buffer.saved, full)), (which == shown).then_some(live)];
+            paint(grid, waits.map(|c| c.map(|(c, m)| at(grid, c, m)).filter(|at| at.2)), &mut out);
+            place(grid, buffer.saved, full, false, &mut out);
             out.push_str("\x1b7");
-            // (No keyboard flags if none were asked for: a terminal that knows none may take `CSI u` for DECRC.)
-            let (flags, kept) = &buffer.keys;
-            for (i, flags) in kept.iter().chain([flags]).filter(|_| *flags != 0 || !kept.is_empty()).enumerate() {
-                let _ = write!(out, "\x1b[{}{flags}u", if i == 0 { '=' } else { '>' });
+        }
+        // (Assigned, then pushed, on the stack `PRELUDE` emptied; none if none were asked for, as a terminal that
+        // knows none may take `CSI u` for DECRC: here that brings back the cursor just saved.)
+        let (flags, kept) = &buffer.keys;
+        if *flags != 0 || !kept.is_empty() {
+            for (i, flags) in kept.iter().chain([flags]).enumerate() {
+                let _ = write!(out, "\x1b[{}u", if i == 0 { format!("={flags};1") } else { format!(">{flags}") });
             }
         }
-        // (The tab stops that are not where a reset puts them.)
-        let tabs = self.tabs.iter().enumerate().take(self.screen.cols());
-        for (col, stop) in tabs.filter(|(col, stop)| **stop != col.is_multiple_of(8)) {
-            let _ = write!(out, "\x1b[{}G{}", col + 1, if *stop { "\x1bH" } else { "\x1b[g" });
+        for col in (0..self.screen.cols()).filter(|col| self.tabs.get(*col) == Some(&true)) {
+            let _ = write!(out, "\x1b[{}G\x1bH", col + 1);
         }
         for (slot, [r, g, b]) in &self.palette.0 {
             let _ = write!(out, "\x1b]{};#{r:02x}{g:02x}{b:02x}\x1b\\", slot.osc());
         }
-        self.titles.iter().for_each(|title| _ = write!(out, "\x1b]2;{title}\x1b\\\x1b[22t"));
-        let _ = write!(out, "\x1b]2;{}\x1b\\\x1b[{};{}r", self.title, margins.0 + 1, margins.1 + 1);
-        place(&self.screen.buffer().grid, self.screen.cursor, margins, &mut out);
+        let same = self.icon == self.title;
+        let names = [("1", &self.icon), ("2", &self.title)].into_iter().filter(|(_, name)| !name.is_empty());
+        for (n, name) in names.take(if same { 1 } else { 2 }) {
+            let _ = write!(out, "\x1b]{};{name}\x1b\\", if same { "0" } else { n });
+        }
+        let _ = write!(out, "\x1b[{};{}r", margins.0 + 1, margins.1 + 1);
+        place(grid, cursor, live.1, restore, &mut out);
         // The modes that are not as a reset leaves them (the keypad's as most terminals know it).
         let (screen, mut modes) = (&self.screen, self.screen.modes);
         let switches = modes.switches().into_iter().filter(|switch| *switch.2);
@@ -72,12 +96,13 @@ impl Term {
     }
 }
 
-/// The rows of a screen, each from its first column: a row that the next goes on from is
-/// written to its end, and the next is wrapped into (a wide character that had no room in the
-/// last cell leaves its gap there, but on the row where a cursor `waits`, which writes it over);
-/// another ends where its blanks do. U+200B keeps apart two characters that would read as one.
+/// The rows of a screen, cleared first, each from its first column: a row that the next goes on from is
+/// written to its end, and the next is wrapped into (a wide character that had no room in the last cell
+/// leaves its gap there, but on the row where a cursor `waits`, which writes it over); another ends where its
+/// blanks do. After a cell that is not one ASCII character the next is put by its column, but where it is
+/// wrapped into. U+200B keeps apart two characters that would read as one where they are kept as one.
 fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut String) {
-    out.push_str("\x1b[m\x0f\x1b(B");
+    out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
     let (mut style, mut joiner) = (Style::default(), Joiner::default());
     let mut pen = |out: &mut String, to: Style| (std::mem::replace(&mut style, to) != to).then(|| to.sgr(out));
     for (y, (row, goes_on)) in with_next(grid).enumerate() {
@@ -92,8 +117,13 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             true => cells.len().saturating_sub(usize::from(gap)),
             false => cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1),
         };
-        // (Wrapped into, a row has a character at least.)
-        for cell in cells.iter().take(used.max(usize::from(wrapped))).filter(|cell| !cell.is_tail()) {
+        // (Wrapped into, a row has a character at least. `odd`: the cell before is not one ASCII character.)
+        let mut odd = false;
+        let cells = cells.iter().enumerate().take(used.max(usize::from(wrapped)));
+        for (x, cell) in cells.filter(|(_, cell)| !cell.is_tail()) {
+            if std::mem::take(&mut odd) {
+                let _ = write!(out, "\x1b[{}G", x + 1);
+            }
             pen(out, cell.style);
             let text = row.str(cell);
             let mut chars = text.chars();
@@ -103,30 +133,38 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             }
             chars.for_each(|c| _ = joiner.joins(c));
             out.push_str(text);
+            odd = !(text.len() == 1 && text.is_ascii());
         }
-        if let Some(last) = cells.last().filter(|_| gap) {
+        if let Some(last) = row.cells().last().filter(|_| gap) {
             pen(out, last.style);
-            out.push_str("\x1b[X");
+            let _ = write!(out, "\x1b[{}G\x1b[X", row.cells().len());
         }
     }
 }
 
-/// Puts the cursor as `cursor` is, the scroll region being `top` to `bottom`: origin mode first (it
-/// moves the cursor home), its place, its wait to wrap, its pen, its character sets and shift.
-fn place(grid: &[Row], cursor: Cursor, (top, bottom): (usize, usize), out: &mut String) {
+/// Puts the cursor as `cursor` is, the scroll region being `top` to `bottom`: origin mode first (it moves the
+/// cursor home) and its place, or, to `restore` it, the saved cursor brought back (DECRC) and its column; its
+/// wait to wrap; its pen, its character sets and shift.
+fn place(grid: &[Row], cursor: Cursor, (top, bottom): (usize, usize), restore: bool, out: &mut String) {
     let (row, col, waits) = at(grid, cursor, (top, bottom));
-    let (on, down) = (if cursor.origin { 'h' } else { 'l' }, row.saturating_sub(bottom));
-    let at = if cursor.origin { row.saturating_sub(top).min(bottom.saturating_sub(top)) } else { row };
-    let _ = write!(out, "\x1b[?6{on}\x1b[{};{}H", at + 1, col + 1);
-    if cursor.origin && down > 0 {
-        let _ = write!(out, "\x1b[{down}e");
+    if restore {
+        let _ = write!(out, "\x1b8\x1b[{}G", col + 1);
+    } else {
+        let (on, at) = if cursor.origin { ('h', row.saturating_sub(top)) } else { ('l', row) };
+        let _ = write!(out, "\x1b[?6{on}\x1b[{};{}H", at + 1, col + 1);
     }
     if let Some(cells) = grid.get(row).filter(|_| waits) {
         let tail = cells.cells().get(col).is_some_and(Cell::is_tail);
-        if let Some(cell) = cells.cells().get(col.saturating_sub(usize::from(tail))) {
+        let x = col.saturating_sub(usize::from(tail));
+        if let Some(cell) = cells.cells().get(x) {
+            // (U+200B if the character before would take it into its own, as in `paint`.)
+            let mut joiner = Joiner::default();
+            let before = cells.cells().iter().take(x).rev().find(|cell| !cell.is_tail());
+            before.map(|cell| cells.str(cell)).unwrap_or_default().chars().for_each(|c| _ = joiner.joins(c));
+            let joins = cells.str(cell).chars().next().is_some_and(|c| joiner.joins(c));
             out.push_str(if tail { "\x08" } else { "" });
             cell.style.sgr(out);
-            let _ = write!(out, "\x0f\x1b(B\u{200b}{}", cells.str(cell));
+            let _ = write!(out, "\x0f\x1b(B{}{}", if joins { "\u{200b}" } else { "" }, cells.str(cell));
         }
     }
     cursor.style.sgr(out);
@@ -134,10 +172,11 @@ fn place(grid: &[Row], cursor: Cursor, (top, bottom): (usize, usize), out: &mut 
     let _ = write!(out, "\x1b({g0}\x1b){g1}{}", if set { '\x0e' } else { '\x0f' });
 }
 
-/// Where `cursor` is put on `grid`, the scroll region starting at `top`, and whether it waits to wrap
-/// there: past the edge, at the edge, as DECRC brings it back; in origin mode above the region, at its top.
-fn at(grid: &[Row], cursor: Cursor, (top, _): (usize, usize)) -> (usize, usize, bool) {
+/// Where `cursor` is put on `grid`, the scroll region being `top` to `bottom`, and whether it waits to wrap
+/// there: past the edge, at the edge, as DECRC brings it back; in origin mode outside the region, at its edge.
+fn at(grid: &[Row], cursor: Cursor, (top, bottom): (usize, usize)) -> (usize, usize, bool) {
     let (rows, cols) = (grid.len(), grid.first().map_or(1, |row| row.cells().len()));
-    let row = cursor.row.max(top * usize::from(cursor.origin)).min(rows.saturating_sub(1));
+    let (low, high) = if cursor.origin { (top, bottom) } else { (0, rows) };
+    let row = cursor.row.max(low).min(high).min(rows.saturating_sub(1));
     (row, cursor.col.min(cols.saturating_sub(1)), cursor.wrap && cursor.col + 1 == cols)
 }
