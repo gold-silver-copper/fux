@@ -14,9 +14,12 @@ picker's contracts that CI does run.
     tools/picker/run -j 5 ...               # 5 containers at once (default 3)
     FUX_KEYS=~/.config/fux/keys tools/picker/run      # your own keys instead
 
-Pairs are `SH:AWK`, of bash, dash, busybox and gawk, mawk, nawk (the one true awk, as macOS has it),
-busybox. macOS's `/bin/sh` is bash 3.2, which none of them is: a test of the default scripts
-(`src/tests.rs`) holds them to what it reads differently. Logs: `~/.cache/fux-picker-test/`.
+Pairs are `SH:AWK`, of the shells bash, bash32 (bash 3.2, built in the image: macOS's `/bin/sh`),
+dash, busybox and the awks gawk, mawk, nawk (the one true awk, as macOS has it), busybox; all run in
+a UTF-8 locale. `bash32:nawk` is as near macOS as Linux gets. bash 3.2 reads some sh unlike the
+others: a name right before a byte that is not ASCII (`"$cap…"` is the unset `cap\342`: write
+`"${cap}…"`), and a `case` in `$( )` (its pattern's `)` ends the `$(`: write `(pattern)`). Logs:
+`~/.cache/fux-picker-test/`.
 The image (`Containerfile`) is built the first time; `podman rmi fux-picker-test` makes it be built again.
 
 ## What it holds the picker to

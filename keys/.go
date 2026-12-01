@@ -20,7 +20,7 @@ now= p=$(readlink pane 2>/dev/null) && [ "${p%/*}" = "$w" ] && now=${p##*/}
 # (The tabs in the viewer's order: the time each one's `run` was written. A tab's name has no blank.)
 list=$(ls -tr -- "$w"/*/run 2>/dev/null | while IFS= read -r f; do
   d=${f%/run}; n=${d##*/}
-  case $n in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
+  case $n in ('' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
   echo "$n"
 done)
 set -f; set -- $list; set +f
