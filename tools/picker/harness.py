@@ -12,7 +12,7 @@ read back and held to contracts:
 Then a fuzzer sends random keys (seeded: `--seed` repeats a run) and holds every screen to the same.
 It prints one line a check, and exits 1 if any failed. No screen is compared to a stored one.
 """
-import argparse, glob, os, random, re, shutil, subprocess, sys, threading, time
+import argparse, glob, os, random, re, shutil, subprocess, sys, threading, time, unicodedata
 
 S = os.path.join(os.environ["XDG_RUNTIME_DIR"], "fux")
 VIEWS = "/tmp/views"  # the viewer's own pane, outside the session it shows
@@ -329,7 +329,7 @@ def tab_of(sc):
 
 def t_landing():
     clean()
-    names = ["3", "4", "zeta", "1", "2", "next", "last", "a.b-c_d"]
+    names = ["3", "4", "zeta", "1", "2", "next", "last", "a.b-c_d", "01"]
     for n in names:
         tab("main", n)
         time.sleep(0.02)  # (their order is their birth's)
@@ -349,6 +349,13 @@ def t_landing():
         v.keys("cb", str(i))
         got = until(lambda: v.shown() == f"main/{n}" and v.shown(), 2)
         check(got == f"main/{n}", f"C-b {i} goes to the tab in place {i} ({n})", f"went to {v.shown()}")
+    # (Names are text: the tab shown, 1, is the one chosen, not 01, which an awk takes for the same number.)
+    v.keys("cb", "4")
+    until(lambda: v.shown() == "main/1")
+    v.open()
+    v.keys("enter")
+    landed(v, "1", "with tabs 1 and 01, 1 shown: enter stays on 1")
+    v.picker_gone()  # (a viewer closed while its picker ends leaves the picker's folder)
     frames(v, t0, "going to tabs")
     v.close()
 
@@ -428,6 +435,11 @@ def t_workspaces():
     # (An ended workspace with a notice not seen is shown, and is ended all the same: C-d removes it.)
     with open(f"{S}/dead2/x/notice", "w") as f:
         f.write("7 done\n")
+    # (A pane lost with no state, whose holder's pid is another process's now: its lock is free, it has ended.)
+    os.makedirs(f"{S}/lost0/x")
+    for f, t in [("run", "lost0\n"), ("holder", "1\n")]:
+        with open(f"{S}/lost0/x/{f}", "w") as fh:
+            fh.write(t)
     v = Viewer("main", 120, 30)
     t0 = time.time()
     v.open("s")
@@ -452,9 +464,10 @@ def t_workspaces():
     check(until(lambda: v.shown() == "main/m2", 3), "n on a tab of another workspace goes to the next one there", str(v.shown()))
     v.open("s")
     v.keys("cd")
-    check(until(lambda: any("remove the 3 ended" in l for l in v.screen()), 2), "C-d asks to remove the 3 ended")
+    check(until(lambda: any("the 4 ended" in l for l in v.screen()), 3), "C-d asks to remove the 4 ended (by their locks)",
+          str(v.screen()[-3:]))
     v.keys("y")
-    gone = until(lambda: not any(os.path.exists(f"{S}/dead{i}") for i in range(3)), 3)
+    gone = until(lambda: not any(os.path.exists(f"{S}/{d}") for d in ["dead0", "dead1", "dead2", "lost0"]), 3)
     left = sorted(os.listdir(S))
     check(gone and os.path.exists(f"{S}/alpha") and os.path.exists(f"{S}/main"), "y removes them, and only them",
           f"left: {left}; their holders: " + str({f"dead{i}": [(h, alive(h)) for h in holders(f'{S}/dead{i}')] for i in range(3)}))
@@ -486,13 +499,23 @@ def t_sizes():
         v.picker_gone()
         frames(v, t0, f"{w}×{h}")
         v.close()
-    # Smaller than the frame: drawn at the real size, a line of the chosen tab, nothing wider.
+    # Smaller than the frame: the viewer shows the fallback; drawn alone (a terminal would wrap what is
+    # too wide), it is no more lines than the screen's, none wider.
     v = Viewer("main", 20, 6)
     v.keys("cb")
-    ok = until(lambda: any("bigger window" in l for l in v.screen()), 3)
-    sc = v.screen()
-    check(ok and len(sc) <= 6 and all(len(l) <= 20 for l in sc), "20×6: a frame that fits", str(sc))
+    check(until(lambda: any("bigger window" in l for l in v.screen()), 3), "20×6: the fallback is shown", str(v.screen()))
     v.keys("esc")
+    rows = "/tmp/rows"
+    with open(rows, "w") as f:
+        f.write("\t".join(["a", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "-", "-", "-"]) + "\n")
+    env = dict(os.environ, ROWS=rows, IN=f"{S}/main", MODE="t", COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C",
+               PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main", NT="1")
+    out = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env,
+                         capture_output=True).stdout.decode("utf-8", "replace")
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out).split("\r\n")
+    cols = [sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in l) for l in out]
+    check(len(out) <= 6 and max(cols) <= 20, "20×6: the fallback is 6 lines or fewer, none over 20 columns",
+          f"{len(out)} lines, widths {cols}")
     v.picker_gone()
     v.close()
     # The terminal resized while the picker is open: the next frames are of the new size.

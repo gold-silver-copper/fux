@@ -28,15 +28,18 @@ The image (`Containerfile`) is built the first time; `podman rmi fux-picker-test
 given size, sends keys to it, and reads every screen the viewer publishes (each `generation`):
 
 - **frames**: every screen is a tab's or a whole picker frame. Not blank, not torn (a frame without
-  its head or foot), not drawn at another size than the terminal's; below 24×8, a frame that fits.
+  its head or foot), not drawn at another size than the terminal's; below 24×8, the fallback, and
+  `.picker.awk` run alone at 20×6 draws no more than 6 lines, none over 20 columns.
 - **errors**: nothing in the picker's error log (`~/.cache/fux-keys/picker.log`, where `.picker`
   sends what goes wrong instead of over its frame), and no error text in what the picker draws itself
   (its head, its list, its foot; not the screens it shows, which are the tabs' programs').
-- **landing**: enter goes to the tab chosen (by filter, by arrows), C-b 1-9 by place, n from the
+- **landing**: enter goes to the tab chosen (by filter, by arrows; with tabs `1` and `01`, the one
+  shown), C-b 1-9 by place, n from the
   row chosen and C-b l back to the tab shown before, x y closes the row chosen, `,` renames and the
   viewer stays on it, space goes to the tab with a notice, a new name starts a tab, a key on a tab of
-  another workspace acts there, the workspace view goes to and removes what it says (C-d the ended,
-  one with a notice too; x y one that runs, its holders gone).
+  another workspace acts there, the workspace view goes to and removes what it says (C-d the ended by
+  their locks, one with a notice too, one lost whose holder's pid another process has; x y one that
+  runs, its holders gone).
 - **leftovers**: once left, no `.ui.*` or `.pick.*` folder and no picker process remain.
 - **speed**: C-b opens in under 600 ms (p95), and with 60 tabs and 40 ended workspaces in under 1.5 s.
 - **fuzz**: random bursts of keys, then esc; the same contracts after each. `--seed` repeats a run.
