@@ -479,7 +479,11 @@ A key there is a command: a file of `keys/C-b.d/` runs, once the picker has gone
 script whose `pane` is the tab chosen. It runs in a folder of its own, `.pick.XXXXXX` in the
 viewer's folder, with the links a key's script has, `pane` the tab chosen and `workspace` its
 workspace (if that is another, the viewer is told `workspace NAME` first, so the script's lines
-are about it), and one more, `shown`, the tab the viewer showed: `C-b l` goes back to that one.
+are about it), and one more, `shown`, the tab the viewer showed: `C-b l` goes back to that one
+when the script's tab is of the same workspace (the tab before is kept a workspace each, so `C-b l`
+never goes to another workspace's tab). If `,` renamed the tab shown, the viewer is told its new
+name before the script runs. A key folder's question is about the tab chosen when it opened: if
+that tab has gone when you answer, the corner says so and nothing runs.
 So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
 another. A folder is a question of its own keys, its entries' captions in the bottom line, and
 any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
@@ -491,10 +495,11 @@ notice, else an idle one); Tab and S-Tab go round three views, which `w`, `g` an
 directly: the tabs, a grid of every tab's screen, and the session's workspaces. The workspaces
 are those with a notice not seen first, then those where a pane runs, then those where none does
 (left out until you filter), each group by when one of its screens was last drawn, the latest
-first: Enter goes to one, → shows its tabs and ← comes back, `,` renames one, and a name none
-has starts one. `x` closes one, but the one shown: each of its panes as `C-b x y` closes one,
-then its folder; the corner says whether that worked. C-d removes every one in which no pane's
-lock is held (`"$(fux lib)"/held`), but the one shown, with a notice not seen or not. Escape
+first: Enter goes to one, → shows its tabs and ← comes back, `,` renames one except the one
+shown, and a name none has starts one. `x` closes one except the one shown: each of its panes as
+`C-b x y` closes one, then its folder; the corner says whether that worked. C-d asks to remove every
+one in which no pane's lock is held (`"$(fux lib)"/held`), except the one shown, with a notice not
+seen or not; `y` removes those it named whose locks are still free, and no other. Escape
 leaves. The bottom lines are the keys of `C-b.d/` by their captions (a script's second line
 after `# `, a folder's `.about`), then the picker's own.
 

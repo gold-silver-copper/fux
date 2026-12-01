@@ -3440,6 +3440,17 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   sweep of stale `.ui.X` iterates the glob, not words of `find`, and the picker's answer is in its
   `.ui.X`, so no other viewer's sweep takes it.
 
+- **D136. A question is about what it named; names are text** (the second review of D134). Every
+  question keeps what it asked of: `x`'s on a tab the tab's folder (gone: nothing runs), C-d the
+  names it counted, each removed on `y` only if its locks are still free. C-d counts by the lock
+  alone (`lib/held`): a lost pane's `holder` pid may be another process's by now. A `.ui.X` names in
+  `.by` the picker that reads its `.ans`, and the sweep leaves it while that pid lives (a reused pid
+  keeps a folder too long, never takes an answer). `.picker.awk` compares names as strings: awk
+  compares two fields that look like numbers as numbers, and `1` was `01`. `.go --tabs` gives `stat`
+  only the checked names and reads its fields by what they are, not how many: some busybox builds
+  print `%y` without a zone or a fraction; macOS's `%.9Fm` is `tv_sec.tv_nsec` printed as integers
+  (file_cmds `stat.c`), so it loses no nanosecond.
+
 ## The old fux3's bugs: which classes are gone
 
 From the seventy-odd reproductions in the notes of 2026-11-18.
