@@ -491,6 +491,7 @@ impl View {
         self.leave(has.as_deref());
         let since = self.held.take();
         let mut at = 0;
+        let mut expired = false;
         while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if let Some(marked) = self.pasting {
                 // Pasted text is never keys: it goes to the pane as it is, up to the end mark.
@@ -511,7 +512,9 @@ impl View {
             }
             // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
             // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
-            let late = at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT);
+            // (What follows bytes dropped at their deadline has waited as long: an ESC held after them is let go.)
+            let late = expired || (at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT));
+            expired = false;
             let whole = if self.kitty { late } else { whole };
             // The terminal's answer about a colour, whenever it comes, is no key.
             match reply(rest, whole, late) {
@@ -521,6 +524,7 @@ impl View {
                     break;
                 }
                 Reply::Taken(length, answer) => {
+                    expired = late && answer.is_none();
                     if let Some(answer) = answer {
                         self.heard(answer);
                     }

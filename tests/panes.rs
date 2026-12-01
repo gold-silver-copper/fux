@@ -2397,7 +2397,14 @@ fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_
     until("the turn is asked", || fake.written().matches("\x1b]10;?").count() == 2);
     fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
     until("the pane is told light", || fake.screen().contains("^[[?997;2n"));
-    assert_eq!(fake.quit(), "readykqjunk^[e^[[?997;2n");
+    // A whole colour with no end yet, then a lone ESC: at the deadline the colour is dropped and the ESC goes on
+    // at once, not held again for another deadline.
+    let since = Instant::now();
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("^[[?997;2n^["));
+    let took = since.elapsed();
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(12), "the Escape took {took:?}");
+    assert_eq!(fake.quit(), "readykqjunk^[e^[[?997;2n^[");
 }
 
 #[test]
