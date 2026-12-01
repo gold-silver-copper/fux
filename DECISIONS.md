@@ -3415,10 +3415,13 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   ends (else the tab shown before flashed between the two, on 21 of 24 goings); the pane's folder
   goes 0.1 s after its holder (removed at once, the viewer drew it blank once in about 20
   closings); a character two columns wide counts two (else a wide title scrolled the frame). The
-  picker is plain sh and awk, tested under bash, dash and busybox sh with gawk, mawk and busybox
-  awk. Left in the viewer: going back to a tab that is writing at that moment draws it blank for
-  one frame about once in 80 (`Pane::read` keeps nothing of a first read taken mid-round): a fix
-  of its own.
+  picker is plain sh and awk, tested under bash, bash 3.2 (macOS's sh, built in the bench's
+  image), dash and busybox sh with gawk, mawk, the one true awk (macOS's) and busybox awk. bash 3.2
+  failed it twice where the others did not, both found by macOS's CI: it reads a byte that is not
+  ASCII into a name before it (`"$cap…"`), and ends a `$(` at a `case` pattern's `)`; a unit test
+  holds the default scripts to the first, and `(pattern)` avoids the second. Left in the viewer:
+  going back to a tab that is writing at that moment draws it blank for one frame about once in
+  80 (`Pane::read` keeps nothing of a first read taken mid-round): a fix of its own.
 
 ## The old fux3's bugs: which classes are gone
 
