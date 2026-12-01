@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use crate::replay::told;
 use crate::{
     BOLD, Blink, Cell, CellRef, Cursor, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE,
     ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
@@ -2038,7 +2039,11 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
                 let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
                 // (Not told: the first row going on from the one before; a gap but before a wide character
                 // wrapped, and under a cursor that waits to wrap there, whose character is printed again.)
-                let cells: Vec<_> = row.iter().map(|cell| (cell.text.to_string(), cell.width, cell.style)).collect();
+                // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first.)
+                let cols = row.cells().len();
+                let cells = row.iter().enumerate();
+                let cells: Vec<_> =
+                    cells.map(|(x, c)| (told(c.text, cols - x).to_string(), c.width, c.style)).collect();
                 (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
             });
             // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
@@ -2144,13 +2149,34 @@ fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases(
     let (a, b, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}X");
     assert!(replay.contains("\x1b[3GX") && texts(&a) == texts(&b), "{replay:?}");
     // A cursor in origin mode below the region: brought back by DECRC, as VPR stops at the margin (sol, opus);
-    // moved off the saved cursor's row, it is at the region's bottom.
+    // moved off the saved cursor's row, it is at the region's bottom. From the saved column it is moved by CUF
+    // or CUB, never CHA, which Alacritty takes to put it into the region (e2e).
     let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8");
-    assert!(replay.contains("\x1b8\x1b[2G") && !replay.contains('e') && at(&a) == at(&b) && b.screen.cursor.origin);
+    let after = replay.rsplit("\x1b8").next().unwrap_or_default();
+    assert!(!after.contains('G') && !replay.contains('e') && at(&a) == at(&b) && b.screen.cursor.origin, "{replay:?}");
+    for (moved, by, col) in [("\x1b[3C", "\x1b8\x1b[3C", 4), ("\x1b[D", "\x1b8\x1b[1D", 0)] {
+        let (a, b, replay) = replayed(9, 5, &format!("\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8{moved}"));
+        assert!(replay.contains(by) && at(&a) == at(&b) && at(&b) == (4, col, false), "{replay:?}");
+    }
+    // A saved cursor that waits to wrap: the wait ended by a step back, for the character printed again.
+    let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
+    assert!(replay.contains("\x1b8\x1b[D\x1b[C") && at(&a) == at(&b) && texts(&a) == texts(&b), "{replay:?}");
     let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8\x1b[A");
     assert_eq!(at(&b), (2, 8, false));
-    let (a, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert!(at(&a) == at(&b) && at(&b) == (4, 8, true) && texts(&a) == texts(&b));
+    let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
+    assert_eq!(at(&b), (4, 8, true));
+    // With the alternate screen shown, the tab stops are set on the main one too, as kitty keeps each screen's
+    // own (e2e); the main screen's cursor is as it saved it.
+    let (_, mut b, replay) = replayed(9, 3, "\x1b[3g\x1b[1;5H\x1bH\x1b[2;3H\x1b7\x1b[?1049h");
+    let main = &replay[..replay.rfind("\x1b[?1049h").unwrap_or_default()];
+    assert!(main.contains("\x1b[4G\x1b[g\x1b[5G\x1bH") && main.ends_with("\x1b[9G\x1b[g\x1b8"), "{replay:?}");
+    b.feed(b"\x1b[?1049l\x1b8");
+    assert!(b.screen.main.saved.row == 1 && at(&b) == (1, 2, false), "{replay:?}");
+    // The hidden alternate screen's flags on top are none: the next program there finds none of the flags one
+    // before it left, and none is popped (kitty, foot; e2e).
+    let (_, mut b, _) = replayed(9, 2, "x");
+    b.feed(b"\x1b[?1049h");
+    assert_eq!(b.screen.alt.keys, (0, vec![0]));
     // Kitty's flags on a terminal with one stack, from its own: those of the screen shown (grok).
     let kitty = |replay: &str| {
         let (mut word, mut stack) = (31u8, vec![1u8, 3]);
@@ -2217,6 +2243,20 @@ fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases(
     // a row's end leaves nothing past where it ends here: one that does not join U+200D draws two (sol).
     let (_, _, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}");
     assert!(replay.starts_with("\x18\x1b\\"));
+    // Such a cluster that the terminal would draw past the row's end is told by its first character, as the
+    // rest would wrap there, at the bottom scrolling the screen (sol, e2e on xterm and Alacritty).
+    for (cols, rows, fed, want) in [
+        (3, 1, "\u{1f468}\u{200d}\u{1f469}", ["\u{1f468}", "", " "]),
+        (4, 2, "\x1b[2;2H\u{1f468}\u{200d}\u{1f469}\x1b[1;1Htop", ["t", "o", "p"]),
+        (4, 2, "abcdef\u{1f468}\u{200d}\u{1f469}", ["a", "b", "c"]),
+        (4, 2, "ab\u{1f468}\u{200d}\u{1f469}c", ["a", "b", "\u{1f468}"]),
+    ] {
+        let (a, _, replay) = replayed(cols, rows, fed);
+        let mut b = Term::new(cols, rows);
+        b.feed(replay.replace('\u{200d}', "").as_bytes());
+        let texts = texts(&b);
+        assert!(texts[0][..3] == want && at(&a) == at(&b), "{fed:?}: {texts:?} {replay:?}");
+    }
     let mut b = Term::new(8, 1);
     b.feed(replay.replace('\u{200d}', "").as_bytes());
     assert_eq!(texts(&b)[0][2..], [" "; 6], "{replay:?}");
