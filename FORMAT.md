@@ -1,6 +1,6 @@
-# fux FORMAT 2 (minimal)
+# fux FORMAT 3 (minimal)
 
-Signed by the owner on 2026-11-29. Once it is signed, `fux::FORMAT` becomes 2. This file supersedes FORMAT.md. **(chosen)** marks a detail that decisions-v2 left open, settled here in the simplest way. There is no backwards compatibility: FORMAT 1 sessions, panes and keys are deleted on upgrade.
+Signed by the owner on 2026-11-29. Once it is signed, `fux::FORMAT` becomes 2. This file supersedes FORMAT.md. Raised to 3 on 2026-11-30, on the owner's go-ahead for links: `screen.styled` carries them (§2), which a FORMAT 2 reader would show as text (§5). **(chosen)** marks a detail that decisions-v2 left open, settled here in the simplest way. There is no backwards compatibility: FORMAT 1 sessions, panes and keys are deleted on upgrade.
 
 **koh:** koh does not read or write this format, and it needs no fux on the server. It uses the `fux-vt` crate as a library only.
 
@@ -38,7 +38,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `keys/.shell .new-shell .empty .edit .go .picker .picker.awk` | f | `fux view` | With `keys/` | The user's | sh; `.picker.awk` awk | The user's policy. `.empty` is what the viewer runs for an empty workspace. `.go` shows a tab by place, name, next, prev or last, in the viewer's order (`run`'s mtime, then the name, by `stat`), and prints that order (`.go --tabs WORKSPACE`). `.picker` is the default prefix; `.picker.awk` draws its frames. `.editor` is the user's own and is never written |
 | `keys/C-b` and `keys/…/.about`, `keys/…/.repeat` | f | `fux view` | With `keys/` | The user's | `keys/C-b` runs `keys/.picker`, which reads `keys/C-b.d/`. `.about`: a caption line, then optionally `# group: NAME`; `.repeat`: may be empty | Read by `.picker` and `lib/menu`, not by the viewer: a folder's caption (and, for `lib/menu`, heading); `.repeat` present: `lib/menu` stays open for the next key. A key script's caption is its line 2 after `# `, its heading line 3 `# group: NAME` |
 | `lib/V/` | d | `fux lib` only **(chosen)** | When absent, by §3.8 | For ever; never rewritten or swept | V = crate version, `-`, 8 hex digits of a hash of the scripts | Complete scripts for build V. No: never written, or the write failed |
-| `lib/V/here text close held menu` | f 0755 | the same | With `lib/V` | With `lib/V` | `here [SESSION]` prints the pane it runs in · `text PANE FILE [MARKS]` writes the pane's text and prints the line offset; exits 0 whole, 2 torn but written, 1 failed **(chosen)** · `close PANE` (§3.4) · `held DIR` exits 0 held, 1 free, 2 cannot tell · `menu FOLDER` (§3.7) | fux's sh and perl readers of FORMAT 2. To override one, copy it into `keys/` and bind the copy |
+| `lib/V/here text close held menu` | f 0755 | the same | With `lib/V` | With `lib/V` | `here [SESSION]` prints the pane it runs in · `text PANE FILE [MARKS]` writes the pane's text and prints the line offset; exits 0 whole, 2 torn but written, 1 failed **(chosen)** · `close PANE` (§3.4) · `held DIR` exits 0 held, 1 free, 2 cannot tell · `menu FOLDER` (§3.7) | fux's sh and perl readers of the format. To override one, copy it into `keys/` and bind the copy |
 | `lib/.V.XXXXXX/` | d | the same | While `lib/V` is written | Renamed or removed; a crash leaves it | – | Nobody's |
 | `SESSION/`, `WORKSPACE/` | d 0700 | `fux start`, `fux view` | `mkdir -p` on first use | The user's | Name: `[A-Za-z0-9._-]{1,64}`, not starting with `.` or `-` **(chosen)**; a workspace may also be a path | Every entry without a dot is a workspace (in a session) or a pane (in a workspace) |
 | `.view.XXXXXX/` | d 0700 | `fux view` (mkdtemp) | At the viewer's start | Removed by its viewer; a killed viewer leaves it | – | One viewer's folder |
@@ -63,7 +63,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `marks`, `marks.dropped` | f | holder, in a round | When changed | Folder | `LINE BYTE prompt\|command\|output\|end[ CODE]`, where LINE counts from the pane's first line ever · decimal | Line n of `marks` is mark number `marks.dropped` + n |
 | `history` | f, stream | holder, while odd | Rows that scroll off are appended; a resize never takes rows back | Folder | Text lines; a line longer than 8 MiB is ended there, and `log` says so | The text above `history.1`'s lines and above the screen |
 | `history.1` | f | holder: `history` is renamed to it, while odd | When `history` passes 4 MiB | Until the next rotation | The same | The older text |
-| `main/{lines,screen,screen.styled,cursor}` | f | holder, in a round | When changed | Folder | `TOP\n` then the rows that continue the row above · rows as text, trailing blanks cut · rows with SGR codes only · `ROW COL shown\|hidden SHAPE` | TOP is how many text lines are before row 0. Each screen has its own cursor |
+| `main/{lines,screen,screen.styled,cursor}` | f | holder, in a round | When changed | Folder | `TOP\n` then the rows that continue the row above · rows as text, trailing blanks cut · rows with SGR codes and links only: `ESC ] 8 ; ; URI ESC \` before a linked run, `ESC ] 8 ; ; ESC \` after it, no row ending in a link (URI: 1 to 2083 bytes of 0x21–0x7e, `http`, `https` or `file`); at most 8 KiB of links a row, a link past that written as none · `ROW COL shown\|hidden SHAPE` | TOP is how many text lines are before row 0. Each screen has its own cursor. A row of `screen.styled` whose link does not end in it, or whose links are over 8 KiB, is read with none |
 | `alt/` and its four files | d | holder | Filled before `shown` turns to it; removed after `shown` turns back | While a program has the alternate screen | As in `main/`; TOP is 0 | No `alt/`: no alternate screen |
 | `shown` | l | holder, in a round | When the screen changes | Folder | `main` or `alt` | The screen that is drawn. No: no round yet |
 | `.F.new` (any depth) | f, l | holder | During a write | Renamed at once; a crash may leave one | – | Nobody's |
@@ -147,7 +147,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - **`--out` jobs:** `out`, the job kind and the kind test. Every pane is a terminal.
 - **Telling programs about the outer terminal:** the `colours` and `keyboard` files, their staging, `told()` and the `../..` trust check. The colours came back as a `ctl` line instead (§2): the viewer asks its terminal (OSC 10, 11, 4 for 0 to 15, DA1 last) at its start and again when it reports a theme turn (2031), one set out at a time (the next only after this one's DA1), and sends `colours …` to the pane it shows once a set is over (its DA1, or 10 s; then it asks no more, and answers that come with no set out are not used) and when a set gives others: that set's answers, `-` for each it did not get (all `-` when none came), the last viewer winning (§4); the holder keeps them in memory, for questions about colours the program did not set and for 996/997.
 - **Cell size in pixels** on `resize` (it existed for pictures only), and the **cursor colour** a program sets.
-- **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1), **links** (`main|alt/links`, the OSC 8 closer) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument).
+- **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument). **Links** (`main|alt/links`, the OSC 8 closer) went too, and came back in FORMAT 3 inside `screen.styled` (§2), with no file of their own.
 - **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; the prefix is `keys/.picker` and menus `lib/menu`, scripts that show a pane (§3.7).
 - **Scripts:**
   - restore: `.restore`, `command`, `.before`, `.restore.X/`, the session lock;
@@ -168,6 +168,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - `history` is append-only.
 - `lib/` holds only `here text close held menu`, in `lib/V`.
 - The dot-name rule is worded with no exception. That is possible because the holder's `.F.new` files are not facts.
+- **FORMAT 3:** `screen.styled` carries the links (OSC 8) a program printed, row by row (§2); `screen`, `lines` and `history` stay plain. A FORMAT 2 reader would show their markup as text, so the number was raised.
 
 **Chosen** (where decisions-v2 left a detail open):
 - **Layout:**

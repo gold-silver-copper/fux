@@ -2,18 +2,18 @@
 
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
-use crate::{Cursor, Style, Term, Which, with_next};
+use crate::{Cursor, Links, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
 /// what fux-vt does not keep (scrollback, colours, keyboard flags, the tab stops past the edge, titles,
 /// modifyOtherKeys, DECSCNM, the cursor's colour…) as they are: a sequence or string cut off ends (CAN, then ST
-/// for a terminal that keeps CAN in a string); what follows is shown at once, at the end (synchronized output);
-/// the alternate screen is cleared, its keyboard flags on top set to none (kitty and foot keep them for the next
-/// program there) and left (1049, which every terminal with that screen knows; Alacritty not 47); the modes,
-/// scroll region, cursor's shape and character sets as a reset leaves them.
-const PRELUDE: &str = "\x18\x1b\\\x1b[?2026h\x1b[?1049h\x1b[m\x1b[2J\x1b[=0;1u\x1b[?1049l\x1b[?6l\x1b[r\x1b[4l\x1b[?7h\x1b[?25h\
-    \x1b[0 q\x1b(B\x1b)B\x0f\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
+/// for a terminal that keeps CAN in a string), as does a link (OSC 8); what follows is shown at once, at the end
+/// (synchronized output); the alternate screen is cleared, its keyboard flags on top set to none (kitty and foot
+/// keep them for the next program there) and left (1049, which every terminal with that screen knows; Alacritty
+/// not 47); the modes, scroll region, cursor's shape and character sets as a reset leaves them.
+const PRELUDE: &str = "\x18\x1b\\\x1b]8;;\x1b\\\x1b[?2026h\x1b[?1049h\x1b[m\x1b[2J\x1b[=0;1u\x1b[?1049l\x1b[?6l\x1b[r\x1b[4l\
+    \x1b[?7h\x1b[?25h\x1b[0 q\x1b(B\x1b)B\x0f\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
 
 impl Term {
     /// The bytes that bring a terminal of this size, in whatever state, to this one's, as far as a terminal can be
@@ -23,7 +23,9 @@ impl Term {
     /// saved cursor (DECSC) and its keyboard flags (assigned to the entry on top of its stack, then those pushed
     /// aside pushed); each tab stop left of the right edge, set or cleared; the colours the program set (OSC 4, 10,
     /// 11); the title and the icon's name the program set, empty too; the scroll region; the cursor (origin mode,
-    /// place, pen, character sets); the modes; synchronized output ended, but if the program has it on. A row the
+    /// place, pen, character sets); the modes; synchronized output ended, but if the program has it on; the
+    /// link (OSC 8) open, if one is, so that what is printed next is part of it. A cell's link is told around
+    /// it, each ended at its row's end. A row the
     /// text wraps into is told by wrapping into it, a cursor that waits to wrap by printing its row's last character
     /// again, as a program does; after a cell that is not one ASCII character the next is put by its column (CHA),
     /// in case a terminal measures it otherwise, and a row the next does not go on from is erased past its last cell
@@ -77,8 +79,9 @@ impl Term {
             }
             let (grid, full) = (&buffer.grid, (0, buffer.grid.len().saturating_sub(1)));
             let waits = [Some((buffer.saved, full)), (which == shown).then_some(live)];
-            paint(grid, waits.map(|c| c.map(|(c, m)| at(grid, c, m)).filter(|at| at.2)), &mut out);
-            place(grid, buffer.saved, full, None, &mut out);
+            let links = &self.screen.links;
+            paint(grid, waits.map(|c| c.map(|(c, m)| at(grid, c, m)).filter(|at| at.2)), links, &mut out);
+            place(grid, buffer.saved, full, None, links, &mut out);
             out.push_str("\x1b7");
             // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
             let (flags, kept) = &buffer.keys;
@@ -97,7 +100,7 @@ impl Term {
             let _ = write!(out, "\x1b]{};{name}\x1b\\", if same { "0" } else { n });
         }
         let _ = write!(out, "\x1b[{};{}r", margins.0 + 1, margins.1 + 1);
-        place(grid, cursor, live.1, restore.then_some((saved.1, saved.2)), &mut out);
+        place(grid, cursor, live.1, restore.then_some((saved.1, saved.2)), &self.screen.links, &mut out);
         // The modes that are not as a reset leaves them (the keypad's as most terminals know it).
         let (screen, mut modes) = (&self.screen, self.screen.modes);
         let switches = modes.switches().into_iter().filter(|switch| *switch.2);
@@ -112,6 +115,9 @@ impl Term {
             (!screen.sync).then(|| "\x1b[?2026l".into()),
         ];
         switches.chain(more.into_iter().flatten()).for_each(|mode| out.push_str(&mode));
+        if self.screen.links.active != 0 {
+            self.screen.links.tell(self.screen.links.active, &mut out);
+        }
         out.into_bytes()
     }
 
@@ -130,9 +136,9 @@ impl Term {
 /// blanks do. After a cell that is not one ASCII character the next is put by its column, but where it is
 /// wrapped into, and after the last of a row that ends so the rest is erased. U+200B keeps apart two characters
 /// that would read as one where they are kept as one.
-fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut String) {
+fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, out: &mut String) {
     out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
-    let (mut style, mut joiner) = (Style::default(), Joiner::default());
+    let (mut style, mut link, mut joiner) = (Style::default(), 0, Joiner::default());
     let mut pen = |out: &mut String, to: Style| (std::mem::replace(&mut style, to) != to).then(|| to.sgr(out));
     for (y, (row, goes_on)) in with_next(grid).enumerate() {
         let wrapped = y > 0 && row.continues();
@@ -153,6 +159,9 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             if std::mem::take(&mut odd) {
                 let _ = write!(out, "\x1b[{}G", x + 1);
             }
+            if std::mem::replace(&mut link, cell.style.link) != cell.style.link {
+                links.tell(link, out);
+            }
             pen(out, cell.style);
             let text = told(row.str(cell), row.cells().len().saturating_sub(x));
             let mut chars = text.chars();
@@ -163,6 +172,9 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             chars.for_each(|c| _ = joiner.joins(c));
             out.push_str(text);
             odd = !(text.len() == 1 && text.is_ascii());
+        }
+        if std::mem::take(&mut link) != 0 {
+            links.tell(0, out);
         }
         if odd && !goes_on && end < row.cells().len() {
             pen(out, Style::default());
@@ -184,6 +196,7 @@ fn place(
     cursor: Cursor,
     (top, bottom): (usize, usize),
     restore: Option<(usize, bool)>,
+    links: &Links,
     out: &mut String,
 ) {
     let (row, col, waits) = at(grid, cursor, (top, bottom));
@@ -210,8 +223,10 @@ fn place(
             let joins = cells.str(cell).chars().next().is_some_and(|c| joiner.joins(c));
             out.push_str(if tail { "\x08" } else { "" });
             cell.style.sgr(out);
+            links.tell(cell.style.link, out);
             let text = told(cells.str(cell), cells.cells().len().saturating_sub(x));
             let _ = write!(out, "\x0f\x1b(B{}{text}", if joins { "\u{200b}" } else { "" });
+            links.tell(0, out);
         }
     }
     cursor.style.sgr(out);

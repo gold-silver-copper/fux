@@ -16,6 +16,7 @@ pub use crate::grid::{CellRef, Row, Width};
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 
 /// The most bytes one control string may have; a longer one is dropped and noted.
 pub const STRING_MAX: usize = 4 << 20;
@@ -32,6 +33,11 @@ const DROPPED: &str = "an answer to the program was dropped: 16 KiB of answers w
 const ROWS_MAX: usize = 4096;
 const ROWS_FULL: &str = "rows were not kept: 4096 were waiting to be taken";
 const ROW_FULL: &str = "a character lost its end: its row had 4 KiB of characters of more than one part";
+/// The most links (OSC 8) a terminal keeps at once, and the most bytes a link's target may have (VTE's bound).
+const LINKS_MAX: usize = 4096;
+pub(crate) const URI_MAX: usize = 2083;
+const LINK_REFUSED: &str = "a link (OSC 8) was printed as none: not http(s) or file, or not 2083 bytes of ASCII";
+const LINKS_FULL: &str = "a link (OSC 8) was printed as none: 4096 links were on the screens";
 /// The keyboard flags fux passes on (all of the kitty protocol's: escape codes told apart,
 /// presses and releases, alternate keys, every key as an escape code, the text a key gives),
 /// and how many sets of flags a program can push aside on a screen.
@@ -102,6 +108,9 @@ pub struct Style {
     pub underline: Option<Underline>,
     pub blink: Option<Blink>,
     pub flags: u8,
+    /// The link (OSC 8) it is part of: its place in its terminal's `Links` and one (0: none). A reader
+    /// never has it (`CellRef::link` has its target).
+    pub(crate) link: u16,
 }
 
 impl Style {
@@ -245,6 +254,47 @@ impl Palette {
     /// Gives back every palette number's colour (OSC 104 naming none).
     fn reset_indexed(&mut self) {
         self.0.retain(|slot, _| !matches!(slot, Slot::Indexed(_)));
+    }
+}
+
+/// The targets of the links (OSC 8) on both screens, each kept once (empty: a free place), and the link
+/// of what is printed next (`active`, 0: none). Those no cell has are taken back when room is wanted
+/// (`Term::link`); if none were, not before as many bytes came as the screens have cells (`wait`).
+#[derive(Default)]
+pub(crate) struct Links {
+    uris: Vec<(u64, Box<str>)>,
+    active: u16,
+    wait: usize,
+}
+
+impl Links {
+    /// The target of link `id`, if it is one.
+    pub(crate) fn get(&self, id: u16) -> Option<&str> {
+        let (_, uri) = self.uris.get(usize::from(id).checked_sub(1)?)?;
+        Some(&**uri).filter(|uri| !uri.is_empty())
+    }
+
+    /// The link of `uri`: the one kept, else a new one in a free place, if one is left.
+    fn find(&mut self, uri: &str) -> Option<u16> {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(uri);
+        let at = match self.uris.iter().position(|(h, kept)| *h == hash && **kept == *uri) {
+            Some(at) => at,
+            None => {
+                let at = self.uris.iter().position(|(_, kept)| kept.is_empty()).unwrap_or(self.uris.len());
+                match self.uris.get_mut(at) {
+                    Some(free) => *free = (hash, uri.into()),
+                    None if at < LINKS_MAX => self.uris.push((hash, uri.into())),
+                    None => return None,
+                }
+                at
+            }
+        };
+        u16::try_from(at + 1).ok()
+    }
+
+    /// Writes the OSC 8 that opens link `id`, or (none) ends one.
+    pub(crate) fn tell(&self, id: u16, out: &mut String) {
+        let _ = write!(out, "\x1b]8;;{}\x1b\\", self.get(id).unwrap_or_default());
     }
 }
 
@@ -522,6 +572,7 @@ pub struct Screen {
     /// How input is to be sent, but for the keyboard flags (each buffer has its own).
     modes: Modes,
     autowrap: bool,
+    links: Links,
 }
 
 /// What each screen has of its own: its rows, the cursor saved on it (DECSC, or mode 1049 set
@@ -663,7 +714,8 @@ impl Screen {
     }
 
     pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
-        self.buffer().grid.get(row).map(Row::iter)
+        let row = self.buffer().grid.get(row)?;
+        Some((0..row.cells().len()).filter_map(move |col| row.linked(col, Some(&self.links))))
     }
 
     /// Whether `row` continues from the row above it (soft-wrapped).
@@ -672,7 +724,7 @@ impl Screen {
     }
 
     pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
-        self.buffer().grid.get(row)?.cell(col)
+        self.buffer().grid.get(row)?.linked(col, Some(&self.links))
     }
 
     fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
@@ -727,6 +779,7 @@ impl Term {
                 report_theme: false,
                 modes: Modes::default(),
                 autowrap: wrap,
+                links: Links::default(),
             },
             told: Told::default(),
             margins: Margins::full(rows),
@@ -1219,7 +1272,7 @@ impl Term {
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
             (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
-            self.place(text, self.screen.cursor.style, columns == 2, 0);
+            self.place(text, self.pen(), columns == 2, 0);
         }
         // What the next character must find to go on from this one.
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
@@ -1361,6 +1414,48 @@ impl Term {
             self.screen.cursor.col = self.screen.cols() - 1;
             // The wrap waits even while wrapping is off, as in xterm: turned on again, it is done.
             self.screen.cursor.wrap = true;
+        }
+    }
+
+    /// The looks of what is printed next: the pen, and the link (which no SGR, DECRC or soft reset ends).
+    fn pen(&self) -> Style {
+        Style { link: self.screen.links.active, ..self.screen.cursor.style }
+    }
+
+    /// A link (OSC 8; an empty `uri` ends one): what is printed next is part of it, if its target is
+    /// `http`, `https` or `file` and printable ASCII of at most `URI_MAX` bytes, sent whole (no control
+    /// byte was dropped from it), and a link is left for it (`Links`). Else it is printed as no link.
+    fn link(&mut self, uri: &str) {
+        self.screen.links.active = 0;
+        if uri.is_empty() {
+            return;
+        }
+        let scheme = uri.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+        let known = scheme.is_some_and(|scheme| ["http", "https", "file"].contains(&scheme.as_str()));
+        if self.string_holed || !known || uri.len() > URI_MAX || !uri.bytes().all(|b| matches!(b, 0x21..=0x7e)) {
+            return self.refuse(LINK_REFUSED);
+        }
+        let mut id = self.screen.links.find(uri);
+        if id.is_none() && self.screen.links.wait == 0 {
+            self.sweep();
+            id = self.screen.links.find(uri);
+            self.screen.links.wait = if id.is_none() { 2 * self.screen.cols() * self.screen.rows() } else { 0 };
+        }
+        let Some(id) = id else { return self.refuse(LINKS_FULL) };
+        self.screen.links.active = id;
+    }
+
+    /// Takes back the links that no cell has (nor the one the character printed last would give back).
+    #[cold]
+    fn sweep(&mut self) {
+        let mut used = vec![false; LINKS_MAX + 1];
+        let under = self.cluster.and_then(|last| last.at).map(|(.., cell)| cell);
+        let grids = [&self.screen.main.grid, &self.screen.alt.grid].into_iter().flat_map(|grid| grid.iter());
+        for cell in grids.flat_map(Row::cells).chain(under.as_ref()) {
+            used.get_mut(usize::from(cell.style.link)).into_iter().for_each(|used| *used = true);
+        }
+        for (link, _) in self.screen.links.uris.iter_mut().zip(used.iter().skip(1)).filter(|(_, used)| !**used) {
+            *link = (0, "".into());
         }
     }
 
@@ -1547,6 +1642,7 @@ impl Term {
     // ---- the parser ------------------------------------------------------
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.screen.links.wait = self.screen.links.wait.saturating_sub(bytes.len());
         let mut rest = bytes;
         while let Some((&byte, tail)) = rest.split_first() {
             let printed = self.state == State::Ground && matches!(byte, b' '..=b'~');
@@ -1595,7 +1691,8 @@ impl Term {
             if half(&self.screen, end) {
                 self.grid().fill(row, end..end + 1, blank);
             }
-            self.grid().put_ascii(row, col, now, cursor.style);
+            let pen = self.pen();
+            self.grid().put_ascii(row, col, now, pen);
             let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
             joiner.joins(char::from(last));
             (self.screen.cursor.col, self.screen.cursor.wrap) = (end.min(cols - 1), end >= cols);
@@ -1896,6 +1993,8 @@ impl Term {
             "104" => {
                 rest.split(';').filter_map(|n| n.parse().ok()).for_each(|n| self.palette.set(Slot::Indexed(n), None))
             }
+            // A link (OSC 8): `8;PARAMS;URI`, the parameters (an `id=` too) passed over; with no URI it ends.
+            "8" => self.link(rest.split_once(';').map_or("", |(_, uri)| uri)),
             "110" => self.palette.set(Slot::Foreground, None),
             "111" => self.palette.set(Slot::Background, None),
             // The directory the program is in: `file://HOST/PATH`, the path's odd bytes as `%XX`.

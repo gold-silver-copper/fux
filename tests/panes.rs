@@ -3622,3 +3622,33 @@ fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
         assert!(said.ends_with("\nstate lost\n") || refused, "{}: {said}", pane.display());
     }
 }
+
+#[test]
+fn a_link_a_pane_prints_is_one_run_in_its_row_and_its_viewer_ends_it_and_a_file_of_someones_own_draws_none() {
+    let link = "\x1b]8;;https://fux.example/x\x1b\\";
+    let fake =
+        Fake::new("links", "printf 'a\\033]8;x=1;https://fux.example/x\\033\\\\linked\\033]8;;\\007b'; exec cat");
+    until("the viewer draws the link", || fake.written().contains(link));
+    let styled = read(&fake.inner.0.join("main/one/shown/screen.styled"));
+    assert_eq!(styled.lines().next(), Some(&*format!("a{link}linked\x1b]8;;\x1b\\b")));
+    assert_eq!(read(&fake.inner.0.join("main/one/shown/screen")).lines().next(), Some("alinkedb"));
+    // Its own row's link, written over by a file of someone's own making: one whose link does not end in its row,
+    // and one over the bound, draw text and no link.
+    let screen = fake.inner.0.join("main/one/main");
+    let rows = format!("\x1b]8;;https://evil.example\x1b\\open\nz{}\n", "\x1b]8;;http://e\x1b\\x".repeat(700));
+    fs::write(screen.join("screen.styled"), rows).unwrap();
+    fs::write(fake.inner.0.join("main/one/generation"), "1000000\n").unwrap();
+    until("the viewer draws the file", || fake.written().contains("open"));
+    let written = fake.written();
+    assert!(!written.contains("evil") && !written.contains("http://e"), "{written:?}");
+    // Every link the viewer opens it ends before its frame ends, and it ends one as it leaves.
+    let all = fake.written.clone();
+    fake.quit();
+    let (written, open) = (String::from_utf8_lossy(&all.lock().unwrap()).into_owned(), std::cell::Cell::new(false));
+    for part in written.split("\x1b]8;;").skip(1) {
+        assert!(!open.replace(!part.starts_with('\x1b')) || part.starts_with('\x1b'), "{written:?}");
+        let between = part.split_once("\x1b\\").map_or("", |(_, rest)| rest);
+        assert!(!open.get() || !between.contains("\x1b[?2026l"), "{written:?}");
+    }
+    assert!(!open.get() && written.rsplit("\x1b]8;;").next().is_some_and(|last| last.starts_with("\x1b\\\x1b[?2031l")));
+}

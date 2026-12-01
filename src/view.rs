@@ -164,7 +164,7 @@ struct View {
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
 /// its mode is put back after it. (The cursor's shape is put to the terminal's own, not to what
 /// another program may have made it before.)
-const LEAVING: &[u8] = b"\x1b[?2031l\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
+const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2031l\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
 
 /// What a viewer with no terminal says: here, and before a folder is made for a path it was given.
 pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input";
@@ -908,10 +908,10 @@ impl View {
         if out.is_empty() && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
-        let colour = |fg: u8, bg: Option<u8>| Style {
-            fg: Color::Indexed(fg),
-            bg: bg.map_or(Color::Default, Color::Indexed),
-            ..Style::default()
+        let colour = |fg: u8, bg: Option<u8>| {
+            let mut style = Style::default();
+            (style.fg, style.bg) = (Color::Indexed(fg), bg.map_or(Color::Default, Color::Indexed));
+            style
         };
         let mut back = std::mem::take(&mut self.back);
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
@@ -953,7 +953,7 @@ impl View {
                         pane.screen.cell_at(y, first).filter(|c| spill(c.text) > 0 && self.joins.is_none())
                         && first + 1 + usize::from(whole.width == Width::Two) + spill(whole.text) > w
                     {
-                        cell = CellRef { text: "?", width: Width::One, style: cell.style };
+                        cell = CellRef { text: "?", width: Width::One, ..cell };
                     }
                     if let Some(slot) = back.get_mut(y * w + x) {
                         slot.set(cell);
@@ -1030,6 +1030,9 @@ impl View {
         // other half, anything to U+0600) is kept apart from it by U+200B, as in `screen.styled`:
         // a move of the cursor to where it is parts nothing. So every cell is its own character.
         let mut joiner = Joiner::default();
+        // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
+        // ends before a cell of another link or none, at its row's end and at the frame's.
+        let mut link: Option<(&str, usize)> = None;
         for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
@@ -1050,6 +1053,15 @@ impl View {
             }
             if new.width == Width::Tail {
                 continue;
+            }
+            let want = Some(new.link.as_str()).filter(|link| !link.is_empty());
+            if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
+                out.push_str("\x1b]8;;\x1b\\");
+                link = None;
+            }
+            if let Some(uri) = want.filter(|_| link.is_none()) {
+                out.push_str(&format!("\x1b]8;;{uri}\x1b\\"));
+                link = Some((uri, y));
             }
             let place = format!("\x1b[{};{}H", y + 1, x + 1);
             // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
@@ -1077,6 +1089,9 @@ impl View {
             out.push_str(&new.text);
             again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
             at = ascii.then_some(i + 1);
+        }
+        if link.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
         }
         self.back = back;
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
@@ -1118,30 +1133,36 @@ fn cells(text: &str, style: Style) -> Vec<Drawn> {
 
 /// A blank cell of `style`'s background.
 fn blank(style: Style) -> CellRef<'static> {
-    CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() } }
+    let mut blank = Style::default();
+    blank.bg = style.bg;
+    CellRef { text: " ", width: Width::One, style: blank, link: None }
 }
 
-/// A cell as drawn: its own copy of its text, the columns it takes and its looks.
+/// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (empty: none).
 #[derive(Clone, PartialEq)]
 struct Drawn {
     text: String,
     width: Width,
     style: Style,
+    link: String,
 }
 
 impl Drawn {
     fn of(cell: CellRef<'_>) -> Drawn {
-        Drawn { text: cell.text.into(), width: cell.width, style: cell.style }
+        Drawn { text: cell.text.into(), width: cell.width, style: cell.style, link: cell.link.unwrap_or("").into() }
     }
 
     fn cell(&self) -> CellRef<'_> {
-        CellRef { text: &self.text, width: self.width, style: self.style }
+        let link = Some(self.link.as_str()).filter(|link| !link.is_empty());
+        CellRef { text: &self.text, width: self.width, style: self.style, link }
     }
 
-    /// It is `cell` (its text written over its own).
+    /// It is `cell` (its text and link written over its own).
     fn set(&mut self, cell: CellRef<'_>) {
         self.text.clear();
         self.text.push_str(cell.text);
+        self.link.clear();
+        self.link.push_str(cell.link.unwrap_or(""));
         (self.width, self.style) = (cell.width, cell.style);
     }
 }

@@ -1514,7 +1514,8 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
     term.tell_colours(dark);
     assert_eq!(term.take(0).reply, b"");
     // A replay tells none of the outer terminal's colours: they are its own.
-    assert!(!String::from_utf8_lossy(&term.replay()).contains("\x1b]"));
+    let replay = String::from_utf8_lossy(&term.replay()).into_owned();
+    assert!(!replay.contains("\x1b]1") && !replay.contains("\x1b]4"));
 }
 
 #[test]
@@ -2100,7 +2101,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
-        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[";
+        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
     let bits: Vec<&[u8]> = bits.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = |n: usize| {
@@ -2140,9 +2141,11 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
                 // wrapped, and under a cursor that waits to wrap there, whose character is printed again.)
                 // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first.)
                 let cols = row.cells().len();
-                let cells = row.iter().enumerate();
-                let cells: Vec<_> =
-                    cells.map(|(x, c)| (told(c.text, cols - x).to_string(), c.width, c.style)).collect();
+                let cells = (0..cols).filter_map(|x| row.linked(x, Some(&screen.links))).enumerate();
+                let cell = |(x, c): (usize, CellRef)| {
+                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from))
+                };
+                let cells: Vec<(String, _, _, _)> = cells.map(cell).collect();
                 (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
             });
             // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
@@ -2162,7 +2165,8 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
             (*flags, kept[kept.len().saturating_sub(of.keys.1.len())..].to_vec())
         });
         let keys = &keys[..1 + usize::from(alt)];
-        let more = (screen.sync, term.insert, (top, bottom), titles, keys.to_vec());
+        let link = screen.links.get(screen.links.active).map(String::from);
+        let more = (screen.sync, term.insert, (top, bottom), titles, keys.to_vec(), link);
         (grids, cursor(live), modes, more, tabs, colours)
     };
     let mut a = Term::new(9, 4);
@@ -2359,4 +2363,141 @@ fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases(
     let mut b = Term::new(8, 1);
     b.feed(replay.replace('\u{200d}', "").as_bytes());
     assert_eq!(texts(&b)[0][2..], [" "; 6], "{replay:?}");
+}
+
+/// Each non-blank cell of the screen shown, in reading order, with its link's target.
+fn linked(term: &Term) -> Vec<(String, Option<String>)> {
+    let rows = (0..term.screen.rows()).flat_map(|y| term.screen.row(y).into_iter().flatten());
+    rows.filter(|c| c.text.trim() != "" || c.link.is_some())
+        .map(|c| (c.text.into(), c.link.map(String::from)))
+        .collect()
+}
+
+#[test]
+fn a_link_goes_with_its_cells_through_every_edit_and_only_its_end_or_a_reset_ends_it() {
+    let (a, b) = (Some("http://a".to_string()), Some("https://b".to_string()));
+    // SGR 0, DECSC/DECRC and a soft reset end no link; the empty URI does. A wide character's both cells have it.
+    let mut t = term(12, 3, "x\x1b]8;id=1;http://a\x1b\\a\x1b7\x1b8\x1b[1m日\x1b[m\x1b[!pe\u{301}\x1b]8;;\x1b\\y");
+    let row = |t: &Term, y: usize| -> Vec<_> { t.screen.row(y).unwrap().map(|c| c.link.map(String::from)).collect() };
+    assert_eq!(row(&t, 0)[..6], [None, a.clone(), a.clone(), a.clone(), a.clone(), None]);
+    assert!(t.screen.cell_at(0, 3).unwrap().width == Width::Tail && t.screen.cell_at(0, 1).unwrap().style.link == 0);
+    // Shifted by ICH and DCH, erased (ECH, EL), wrapped anew at another width and back, scrolled.
+    t.feed(b"\x1b[1;1H\x1b[2@");
+    assert_eq!(row(&t, 0)[..8], [None, None, None, a.clone(), a.clone(), a.clone(), a.clone(), None]);
+    t.feed(b"\x1b[1;1H\x1b[3P\x1b[1;2H\x1b[X");
+    assert_eq!(row(&t, 0)[..5], [a.clone(), None, None, a.clone(), None]);
+    t.feed(b"\x1b[2;1H\x1b]8;;https://b\x1b\\0123456789AB\x1b]8;;\x1b\\");
+    let before = linked(&t);
+    for (cols, rows) in [(5, 6), (3, 9), (12, 3)] {
+        t.resize(cols, rows);
+        assert_eq!(linked(&t), before, "{cols}x{rows}");
+    }
+    t.feed(b"\x1b[3;1H\n");
+    assert_eq!(linked(&t).iter().filter(|cell| cell.1 == b).count(), 12);
+    // A mark joins its letter's cell and its link; text printed after the link ended has none.
+    t.feed("\x1b[3;1H\x1b]8;;http://a\x1b\\e\x1b]8;;\x1b\\\u{301}z".as_bytes());
+    assert_eq!(
+        linked(&t).iter().rev().take(2).cloned().collect::<Vec<_>>(),
+        [("z".into(), None), ("e\u{301}".into(), a)]
+    );
+    // An erase of the screen takes every link; a full reset ends the one open and empties the table.
+    t.feed(b"\x1b]8;;http://c\x1b\\\x1b[2J\x1b[Hq");
+    assert_eq!(linked(&t), [("q".to_string(), Some("http://c".to_string()))]);
+    t.feed(b"\x1bcq");
+    assert!(linked(&t) == [("q".to_string(), None)] && t.screen.links.uris.is_empty());
+}
+
+#[test]
+fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
+    let long = |n: usize| format!("http://{}", "a".repeat(n - 7));
+    for (uri, kept) in [
+        ("http://ok\x01", false),
+        ("https://\u{e9}", false),
+        ("javascript:alert(1)", false),
+        ("ftp://x", false),
+        ("http://a b", false),
+        (&long(2084), false),
+        (&long(2083), true),
+        ("HTTPS://x", true),
+        ("file:///etc/hosts", true),
+    ] {
+        let mut t = term(4, 1, &format!("\x1b]8;;http://was\x1b\\\x1b]8;;{uri}\x1b\\z"));
+        assert_eq!(t.screen.cell_at(0, 0).unwrap().link.is_some(), kept, "{uri:?}");
+        assert_eq!(t.take(0).refused == [crate::LINK_REFUSED], !kept, "{uri:?}");
+    }
+    // 4096 targets at most; one more is refused, the same again is the one kept. The screens are looked
+    // through for those no cell has once, and again only after as many bytes as they have cells.
+    let mut t = Term::new(100, 50);
+    (0..4096).for_each(|n| t.feed(format!("\x1b]8;;http://{n}\x1b\\x").as_bytes()));
+    t.feed(b"\x1b]8;;http://new\x1b\\y\x1b]8;;http://7\x1b\\z");
+    let cell = |t: &Term, y, x| t.screen.cell_at(y, x).unwrap().link.map(String::from);
+    assert_eq!((cell(&t, 40, 96), cell(&t, 40, 97)), (None, Some("http://7".into())));
+    assert!(t.take(0).refused == [crate::LINKS_FULL] && t.screen.links.uris.len() == 4096);
+    t.feed(b"\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
+    assert_eq!(cell(&t, 0, 0), None);
+    t.feed(" ".repeat(10_000).as_bytes());
+    t.feed(b"\x1b[41;1H\x1b]8;;http://new\x1b\\y");
+    assert_eq!((cell(&t, 40, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
+    // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none.
+    let mut t = Term::new(8, 1);
+    (0..6).for_each(|n| t.feed(format!("\x1b]8;;{}{n}\x1b\\x", long(2000)).as_bytes()));
+    let styled = t.styled();
+    let read = Term { screen: files::read_screen(&styled, 8), ..Term::new(8, 1) };
+    let kept: Vec<bool> = (0..6).map(|x| read.screen.cell_at(0, x).unwrap().link.is_some()).collect();
+    assert!(kept == [true, true, true, true, false, false] && styled.len() < 8300, "{kept:?}");
+}
+
+#[test]
+fn every_cells_link_reads_back_from_the_styled_screen_and_each_row_ends_its_links() {
+    let bits = [
+        "a",
+        "日",
+        "e\u{301}",
+        "\u{1f468}\u{200d}\u{1f469}",
+        " ",
+        "\r\n",
+        "\x1b[3D",
+        "\x1b[2@",
+        "\x1b[P",
+        "\x1b[X",
+        "\x1b[K",
+        "\x1b[1;31m",
+        "\x1b[m",
+        "\x1b[44m",
+        "\x1b]8;;http://a\x1b\\",
+        "\x1b]8;x=y;https://b/c?d=1\x1b\\",
+        "\x1b]8;;file:///tmp/x\x1b\\",
+        "\x1b]8;;\x1b\\",
+        "\x1b]8;;bad:x\x1b\\",
+        "\x1b[H",
+        "\x1b[2;5H",
+        "\x1b[J",
+    ];
+    let mut next = numbers(12);
+    for round in 0..300 {
+        let (cols, rows) = (1 + next(14), 1 + next(5));
+        let mut t = Term::new(cols, rows);
+        let fed: String = (0..next(60)).map(|_| bits[next(bits.len())]).collect();
+        t.feed(fed.as_bytes());
+        let styled = t.styled();
+        let read = Term { screen: files::read_screen(&styled, cols), ..Term::new(cols, rows) };
+        for y in 0..rows {
+            let cells = |t: &Term| -> Vec<_> {
+                t.screen.row(y).unwrap().map(|c| (c.text.to_string(), c.link.map(String::from))).collect()
+            };
+            assert!(cells(&t) == cells(&read), "{round}: {fed:?} {styled:?}");
+        }
+        for line in styled.lines() {
+            assert!(line.split("\x1b]8;;").skip(1).last().is_none_or(|last| last.starts_with('\x1b')), "{line:?}");
+        }
+    }
+    // A pane file of someone's own making: a row whose link does not end in it, or whose links are over the
+    // bound, has none; one that is not a link's form is `?` as any other control.
+    let rows = format!(
+        "\x1b]8;;http://a\x1b\\open\nz\x1b]8;;http://a\x1b\\{}\x1b]8;;\x1b\\\n\x1b]8;;http://a b\x1b\\c\n",
+        "\x1b]8;;http://a\x1b\\x".repeat(700)
+    );
+    let read = Term { screen: files::read_screen(&rows, 8), ..Term::new(8, 3) };
+    assert!((0..3).all(|y| read.screen.row(y).unwrap().all(|c| c.link.is_none())));
+    assert_eq!(read.plain(), "open\nzxxxxxxx\n?]8;;htt\n");
 }

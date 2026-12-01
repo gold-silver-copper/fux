@@ -6,11 +6,13 @@
 use crate::grid::{Cell, Row};
 use crate::width::Joiner;
 use crate::{
-    CellRef, Color, CursorShape, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term,
-    with_next,
+    CellRef, Color, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term,
+    URI_MAX, with_next,
 };
 use std::fmt::Write as _;
 
+/// The most bytes of links (OSC 8) a row of `screen.styled` has: past them, its links are none.
+const LINKS_ROW_MAX: usize = 8 << 10;
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
 /// 0 on the alternate one, which is in no text), then the rows that go on; and its cursor, `ROW COL
@@ -34,7 +36,7 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     let at = if term.screen.is_alt() && !alt { term.screen.main.saved } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
     let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
-    Some(Files { screen, styled: looks(grid, &term.palette), lines, cursor })
+    Some(Files { screen, styled: looks(grid, &term.palette, &term.screen.links), lines, cursor })
 }
 
 /// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its
@@ -42,8 +44,9 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
 /// `render` and `modes`.
 #[derive(Default)]
 pub struct Shown {
-    /// The rows of cells, with their looks.
+    /// The rows of cells, with their looks, and the targets of their links.
     rows: Vec<Row>,
+    links: Links,
     /// Where the cursor is, if it is shown: on one of the rows, and inside `cols`.
     pub cursor: Option<(usize, usize)>,
     pub shape: CursorShape,
@@ -52,7 +55,8 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let rows = read_screen(styled, cols).main.grid.into_rows();
+        let Screen { main, links, .. } = read_screen(styled, cols);
+        let rows = main.grid.into_rows();
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());
@@ -60,35 +64,25 @@ impl Shown {
         let cursor =
             row.filter(|row| shown && *row < rows.len()).map(|row| (row, col.unwrap_or(0).min(cols.saturating_sub(1))));
         let shape = words.next().and_then(|shape| CursorShape::of(shape.parse().ok()?)).unwrap_or_default();
-        Shown { rows, cursor, shape, modes: Modes::parse(modes) }
+        Shown { rows, links, cursor, shape, modes: Modes::parse(modes) }
     }
 
     pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
-        self.rows.get(row)?.cell(col)
+        self.rows.get(row)?.linked(col, Some(&self.links))
     }
 }
 
-/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells and looks.
+/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells, looks and links.
 pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
-        // The rows are text and colours, as the holder writes them: anything else in a
-        // file of someone's own making is shown as `?`.
-        let mut text = String::with_capacity(line.len());
-        let mut rest = line;
-        while let Some(at) = rest.find(|c: char| c.is_control()) {
-            let (before, after) = rest.split_at(at);
-            let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
-                let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
-                sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
-            });
-            text.push_str(before);
-            text.push_str(colour.and_then(|length| after.get(..length)).unwrap_or("?"));
-            let length = colour.or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
-            rest = after.get(length..).unwrap_or_default();
-        }
-        text.push_str(rest);
-        term.feed(format!("\x1b[{};1H\x1b[m{text}", row + 1).as_bytes());
+        // A row's links are kept if each ends in it and they are within its bound (the terminal reads
+        // their targets as it reads a program's), else dropped.
+        let text = match read_row(line, true) {
+            (text, false, markup) if markup <= LINKS_ROW_MAX => text,
+            _ => read_row(line, false).0,
+        };
+        term.feed(format!("\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1).as_bytes());
         term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols()).as_bytes());
     }
     if cols > 0 {
@@ -96,6 +90,33 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
         term.grid().resize(cols, rows, Cell::blank(Style::default()));
     }
     term.screen
+}
+
+/// A row of `screen.styled` as text for a terminal to read, and whether a link is open at its end and how
+/// many bytes of links it has. The rows are text, colours and (`links`, else dropped) links, as the
+/// holder writes them: anything else in a file of someone's own making is shown as `?`.
+fn read_row(line: &str, links: bool) -> (String, bool, usize) {
+    let (mut text, mut open, mut markup, mut rest) = (String::with_capacity(line.len()), false, 0, line);
+    while let Some(at) = rest.find(|c: char| c.is_control()) {
+        let (before, after) = rest.split_at(at);
+        let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
+            let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
+            sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
+        });
+        let link = after.strip_prefix("\x1b]8;;").and_then(|uri| uri.get(..uri.find("\x1b\\")?));
+        let link = link.filter(|uri| uri.len() <= URI_MAX && uri.bytes().all(|b| matches!(b, 0x21..=0x7e)));
+        if let Some(uri) = link {
+            (open, markup) = (!uri.is_empty(), markup + uri.len() + 7);
+        }
+        let link = link.map(|uri| uri.len() + 7);
+        let kept = colour.or(link.filter(|_| links));
+        text.push_str(before);
+        text.push_str(kept.and_then(|length| after.get(..length)).unwrap_or(if link.is_some() { "" } else { "?" }));
+        let length = colour.or(link).or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
+        rest = after.get(length..).unwrap_or_default();
+    }
+    text.push_str(rest);
+    (text, open, markup)
 }
 
 impl Modes {
@@ -153,15 +174,15 @@ fn text(grid: &[Row]) -> String {
     out
 }
 
-/// A screen with colours: text and SGR codes only, each row on a line
-/// that starts and ends in the default style. A colour the program set for a palette number
+/// A screen with colours: text, SGR codes and links (OSC 8) only, each row on a line
+/// that starts and ends in the default style and in no link. A colour the program set for a palette number
 /// or for the two it draws with by default is told as what it set (direct colour), wherever
 /// a cell has that number or that default: so with a background of its own every cell of
 /// the screen has it, the blank ones too, and every row is as long as the screen is wide.
-fn looks(grid: &[Row], palette: &Palette) -> String {
+fn looks(grid: &[Row], palette: &Palette, links: &Links) -> String {
     let mut out = String::new();
     for (row, goes_on) in with_next(grid) {
-        row_styled(row, goes_on, palette, &mut out);
+        row_styled(row, goes_on, palette, links, &mut out);
         out.push('\n');
     }
     out
@@ -170,8 +191,10 @@ fn looks(grid: &[Row], palette: &Palette) -> String {
 /// A row with its looks, from the default style to the default style, and no line's end.
 /// `palette` has the colours the program set: a cell that has such a palette number or default
 /// is told in that colour. The cell a wide character left empty at the row's end is told
-/// too, if it has a look (it is no text: U+200B before it says so).
-fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
+/// too, if it has a look (it is no text: U+200B before it says so). A link is told (`Links::tell`) where
+/// it starts, and ended where it does or the row ends, while its row has room (`LINKS_ROW_MAX`, an
+/// end kept room for): a link with none is told as none.
+fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &mut String) {
     let cells = row.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
@@ -198,10 +221,18 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
         false => cells.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
     let gap = gap.filter(|cell| look(cell) != blank);
-    let mut style = plain;
+    let (mut style, mut link, mut markup) = (plain, 0, 0);
     for cell in cells.iter().take(used).chain(gap).filter(|cell| !cell.is_tail()) {
-        if look(cell).style != style {
-            style = look(cell).style;
+        let mut now = look(cell).style;
+        let id = Some(std::mem::take(&mut now.link))
+            .filter(|id| links.get(*id).is_some_and(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX));
+        if id.unwrap_or(0) != link {
+            link = id.unwrap_or(0);
+            links.tell(link, out);
+            markup += 7 + links.get(link).map_or(0, str::len);
+        }
+        if now != style {
+            style = now;
             style.sgr(out);
         }
         if gap.is_some_and(|gap| std::ptr::eq(gap, cell)) {
@@ -222,6 +253,9 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, out: &mut String) {
     }
     if style != plain {
         out.push_str("\x1b[m");
+    }
+    if link != 0 {
+        links.tell(0, out);
     }
 }
 

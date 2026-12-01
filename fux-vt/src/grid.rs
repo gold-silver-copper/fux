@@ -1,8 +1,8 @@
 //! A screen's cells, row by row: each row as wide as the screen, and with what its line is
 //! beyond its cells; and the rows that scroll.
 
-use crate::Style;
 use crate::width::width;
+use crate::{Links, Style};
 use std::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
@@ -29,11 +29,17 @@ fn row_text_max() -> usize {
 }
 
 /// A cell's text: one character, as its UTF-8 (zeros after it), or more (a cluster), kept in its
-/// row's text: where it starts there, and how many bytes it has.
+/// row's text: where it starts there (a `u16`'s bytes, so that a cell has room for its link), and
+/// how many bytes it has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Text {
     Char([u8; 4]),
-    Cluster(u16, u8),
+    Cluster([u8; 2], u8),
+}
+
+/// Where a cluster starts in its row's text.
+fn start(at: [u8; 2]) -> usize {
+    usize::from(u16::from_ne_bytes(at))
 }
 
 impl Text {
@@ -114,7 +120,7 @@ impl Cell {
                 bytes.get(..bytes.iter().position(|byte| *byte == 0).unwrap_or(4))
             }
             Glyph::Narrow(Text::Cluster(at, len)) | Glyph::Wide(Text::Cluster(at, len)) => {
-                return text.get(usize::from(*at)..usize::from(*at) + usize::from(*len)).unwrap_or_default();
+                return text.get(start(*at)..start(*at) + usize::from(*len)).unwrap_or_default();
             }
             Glyph::WideTail => None,
         };
@@ -122,13 +128,15 @@ impl Cell {
     }
 }
 
-/// A cell as a reader has it: its text (none in the second column of a wide character), the
-/// columns its character takes, and its looks.
+/// A cell as a reader has it: its text (none in the second column of a wide character), the columns its
+/// character takes, its looks, and its link's target (OSC 8), but in a row on its own (`Row::cell`,
+/// `Out::rows`): the terminal's table tells links, and takes back those no cell has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CellRef<'a> {
     pub text: &'a str,
     pub width: Width,
     pub style: Style,
+    pub link: Option<&'a str>,
 }
 
 /// How many columns a cell's character takes: one, two (this cell and the next), or none of
@@ -182,18 +190,24 @@ impl Row {
         }
     }
 
-    /// The cell at `col`, if the row has that column.
+    /// The cell at `col`, if the row has that column (with no link: `CellRef`).
     pub fn cell(&self, col: usize) -> Option<CellRef<'_>> {
+        self.linked(col, None)
+    }
+
+    /// The cell at `col`, with its link's target as `links` has it.
+    pub(crate) fn linked<'a>(&'a self, col: usize, links: Option<&'a Links>) -> Option<CellRef<'a>> {
         let cell = self.cells.get(col)?;
         let width = match cell.glyph {
             Glyph::Narrow(_) => Width::One,
             Glyph::Wide(_) => Width::Two,
             Glyph::WideTail => Width::Tail,
         };
-        Some(CellRef { text: self.str(cell), width, style: cell.style })
+        let style = Style { link: 0, ..cell.style };
+        Some(CellRef { text: self.str(cell), width, style, link: links.and_then(|links| links.get(cell.style.link)) })
     }
 
-    /// The row's cells, from its first column.
+    /// The row's cells, from its first column (with no link: `CellRef`).
     pub fn iter(&self) -> impl Iterator<Item = CellRef<'_>> {
         (0..self.cells.len()).filter_map(|col| self.cell(col))
     }
@@ -205,7 +219,7 @@ impl Row {
         if let Some(Text::Cluster(at, _)) = cell.text_mut() {
             text.clear();
             text.push_str(self.str(was));
-            *at = 0;
+            *at = [0; 2];
         }
         Some(cell)
     }
@@ -245,9 +259,9 @@ impl Row {
     fn room(&self, col: usize, len: usize) -> Option<u16> {
         let at = match self.cells.get(col).map(|cell| cell.glyph) {
             Some(Glyph::Narrow(Text::Cluster(at, old)) | Glyph::Wide(Text::Cluster(at, old)))
-                if usize::from(at) + usize::from(old) == self.text.len() =>
+                if start(at) + usize::from(old) == self.text.len() =>
             {
-                usize::from(at)
+                start(at)
             }
             _ => self.text.len(),
         };
@@ -288,7 +302,7 @@ impl Row {
         })?;
         self.text.truncate(usize::from(at));
         self.text.push_str(text);
-        Some(Text::Cluster(at, len))
+        Some(Text::Cluster(at.to_ne_bytes(), len))
     }
 
     /// Keeps only the text that a cell has, that of cell `last` at its end.
@@ -299,7 +313,7 @@ impl Row {
             if let Some(Text::Cluster(at, len)) = self.cells.get_mut(col).and_then(Cell::text_mut)
                 && let Ok(to) = u16::try_from(text.len())
             {
-                let from = usize::from(std::mem::replace(at, to));
+                let from = start(std::mem::replace(at, to.to_ne_bytes()));
                 text.push_str(self.text.get(from..from + usize::from(*len)).unwrap_or_default());
             }
         }
@@ -325,12 +339,15 @@ impl Row {
 
     /// Puts `cell` of row `from` after its cells, with what it has room for of its text (`kept`),
     /// and says by how many bytes its text grew (less than none: the row's room cut it): the
-    /// second column of a wide character is a blank if the first came out narrow.
+    /// second column of a wide character is a blank, of no link, if the first came out narrow.
     pub(crate) fn push(&mut self, cell: &Cell, from: &Row) -> isize {
-        let (col, text, style) = (self.cells.len(), from.str(cell), cell.style);
+        let (col, text, mut style) = (self.cells.len(), from.str(cell), cell.style);
         let glyph = match cell.glyph {
             Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => Glyph::WideTail,
-            Glyph::WideTail => Cell::blank(style).glyph,
+            Glyph::WideTail => {
+                style.link = 0;
+                Cell::blank(style).glyph
+            }
             _ => {
                 let (kept, wide) = self.kept(text, cell.is_wide(), |_| false);
                 let kept = self.keep(col, kept).unwrap_or(Text::char(' '));
@@ -342,7 +359,7 @@ impl Row {
         now as isize - text.len() as isize
     }
 
-    /// Repairs it after cells moved: half of a wide character becomes a blank of its looks.
+    /// Repairs it after cells moved: half of a wide character becomes a blank of its looks (no link).
     fn tidy(&mut self) {
         let mut lead = false;
         for i in 0..self.cells.len() {
@@ -350,7 +367,7 @@ impl Row {
             let Some(cell) = self.cells.get_mut(i) else { return };
             let wide = cell.is_wide();
             if (cell.is_tail() && !lead) || (wide && !next_is_half) {
-                *cell = Cell::blank(cell.style).with_style(cell.style);
+                *cell = Cell::blank(cell.style).with_style(Style { link: 0, ..cell.style });
             }
             lead = wide && next_is_half;
         }
