@@ -1,0 +1,5 @@
+# The picker's test bench: Fedora, with the shells and awks it must work with besides bash and gawk.
+# fux and the keys are not in it: `run` lends them, read-only, at each run.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False dash mawk busybox python3 procps-ng util-linux perl-interpreter diffutils findutils \
+ && dnf clean all

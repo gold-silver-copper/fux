@@ -259,8 +259,9 @@ without it. Its tabs are the workspace's panes in the order they were born; it s
 the whole terminal, asks that one to be the terminal's size (a hidden one keeps its own) and
 types into it. No bar, no tab names, no splits. Which tab is shown is the viewer's own: two
 viewers choose apart. A key with a file of its name in the keys directory runs it, and every
-other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows the menu of
-keys/C-b.d/ in a pane of its own and reads the next key (Escape closes it).
+other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows the tabs, with
+the chosen one's screen, in a pane of its own; a key of keys/C-b.d/ then runs on the tab chosen
+(arrows choose, Enter goes, / filters, Escape closes it).
 A key script tells the viewer what to do by printing lines, and anyone can write them to the
 viewer's FIFO: pane NAME, next, prev, workspace NAME, show DIRECTORY (that pane, wherever it
 is, with every key, until it ends; then the one shown before it, if it lives), quit; any other
@@ -270,8 +271,8 @@ To see what a person would, run the viewer in a pane of ANOTHER workspace and re
     until C=$(ls -d "$D"/.view.*/ctl 2>/dev/null); do sleep 0.1; done   # the viewer's FIFO
     echo 'pane broad' > "$C"; seen '^/$' "$V/shown/screen"            # broad printed where it runs: /
     printf 'notify %s\n' 'look here' > "$W/ctl"; seen ' broad: look here$' "$V/notice"
-    printf '\002' > "$V/in"; seen 'next tab' "$V/shown/screen"       # the menu
-    printf '\033' > "$V/in"; unseen 'next tab' "$V/shown/screen"     # a key with no entry closes it
+    printf '\002' > "$V/in"; seen 'w tabs' "$V/shown/screen"         # the picker
+    printf '\033' > "$V/in"; unseen 'w tabs' "$V/shown/screen"       # Escape closes it
     cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"   # C-b d: the viewer leaves
 A notice (`notify`, a bell) of a tab of the workspace shown, made after it first looked, goes
 to the viewer's terminal as `PANE: WORDS`; a viewer in a pane has that in its own pane's

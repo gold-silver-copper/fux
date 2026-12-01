@@ -1,0 +1,4 @@
+#!/bin/sh
+# tab 4
+# group: Jump
+exec "$(readlink keys)/.go" 4

@@ -3394,6 +3394,32 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   `round_due`, with a unit test of its rates (40 rounds a second under output,
   up to 125 for a trickle, half a second at most while drawing).
 
+- **D134. The default prefix is a picker of the tabs, and its keys act on the tab chosen**
+  (the owner's, 2026-11-30, after using it for a day; replaces the default `C-b` of the menu,
+  which stays as `"$(fux lib)"/menu`). `C-b` shows the workspace's tabs in the viewer's order,
+  numbered as `C-b 1`…`9` reach them, the tab shown chosen, the chosen one's screen beside the
+  list. A letter is a command, not a filter: a file of `C-b.d/` runs on the tab chosen (its
+  `pane`), so `C-b n`, `C-b x y`, `C-b [` are what they were, and after ↑ ↓ they are about another
+  tab; `/` filters. Opening on the tab shown, not on the tab that most wants you, keeps `C-b x`
+  closing the tab you see (space goes to the one that wants you). The keys follow tmux's where it
+  has one, and none needs Shift: `c n p l 1-9 , d [`, `w` the tabs, `s` the workspaces (choose-tree,
+  choose-session), `g` a grid of the tabs' screens, `o` the last output (was `S-c`), `x y`/`x k` close
+  or hang up (`k` was its own key). Gone with their keys: `S-p` (now `[`, which opens at the last
+  command's prompt where the shell marks prompts), `w h` and `w l` (the workspaces are newest first,
+  so `C-b s` Enter is the last one), `w n` (a name typed in `C-b s` that no workspace has starts
+  one; the name is yours, not the next free `wN`), and `.pick` with its finders.
+  How it is drawn was measured, not guessed, by `tools/picker` (a real viewer in containers, every
+  screen it publishes read back): the pane is born at the terminal's size and shown once its first
+  frame is drawn (shown at once, it was blank for about three screens of each opening); each frame
+  is one write in mode 2026; where to go is told the viewer by its FIFO before the picker's pane
+  ends (else the tab shown before flashed between the two, on 21 of 24 goings); the pane's folder
+  goes 0.1 s after its holder (removed at once, the viewer drew it blank once in about 20
+  closings); a character two columns wide counts two (else a wide title scrolled the frame). The
+  picker is plain sh and awk, tested under bash, dash and busybox sh with gawk, mawk and busybox
+  awk. Left in the viewer: going back to a tab that is writing at that moment draws it blank for
+  one frame about once in 80 (`Pane::read` keeps nothing of a first read taken mid-round): a fix
+  of its own.
+
 ## The old fux3's bugs: which classes are gone
 
 From the seventy-odd reproductions in the notes of 2026-11-18.
