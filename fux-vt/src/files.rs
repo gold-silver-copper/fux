@@ -76,10 +76,10 @@ impl Shown {
 pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
-        // A row's links are kept if each ends in it and they are within its bound (the terminal reads
-        // their targets as it reads a program's), else dropped.
+        // A row's links are kept if each is ended before the next opens and in its row, and they are
+        // within its bound (the terminal reads their targets as it reads a program's), else dropped.
         let text = match read_row(line, true) {
-            (text, false, markup) if markup <= LINKS_ROW_MAX => text,
+            (text, true) => text,
             _ => read_row(line, false).0,
         };
         term.feed(format!("\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1).as_bytes());
@@ -92,21 +92,35 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     term.screen
 }
 
-/// A row of `screen.styled` as text for a terminal to read, and whether a link is open at its end and how
-/// many bytes of links it has. The rows are text, colours and (`links`, else dropped) links, as the
-/// holder writes them: anything else in a file of someone's own making is shown as `?`.
-fn read_row(line: &str, links: bool) -> (String, bool, usize) {
-    let (mut text, mut open, mut markup, mut rest) = (String::with_capacity(line.len()), false, 0, line);
+/// A row of `screen.styled` as text for a terminal to read, and whether its links are as the holder writes
+/// them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. The rows are text, colours
+/// and (`links`, else dropped) links: anything else in a file of someone's own making is shown as `?`.
+fn read_row(line: &str, links: bool) -> (String, bool) {
+    let (mut text, mut open, mut canonical, mut markup) = (String::with_capacity(line.len()), false, true, 0);
+    let (mut rest, mut previous, mut has_text) = (line, "", false);
     while let Some(at) = rest.find(|c: char| c.is_control()) {
         let (before, after) = rest.split_at(at);
         let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
             let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
             sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
         });
-        let link = after.strip_prefix("\x1b]8;;").and_then(|uri| uri.get(..uri.find("\x1b\\")?));
-        let link = link.filter(|uri| uri.len() <= URI_MAX && uri.bytes().all(|b| matches!(b, 0x21..=0x7e)));
+        // (Its end is looked for no further than the longest target's: a row is read in one pass.)
+        let link = after.strip_prefix("\x1b]8;;").and_then(|uri| {
+            let end = uri.bytes().take(URI_MAX + 1).position(|b| b == 0x1b)?;
+            uri.get(end..)?.starts_with("\x1b\\").then(|| uri.get(..end)).flatten()
+        });
+        let link = link.filter(|uri| uri.bytes().all(|b| matches!(b, 0x21..=0x7e)));
+        has_text |= !before.is_empty();
         if let Some(uri) = link {
+            canonical &= open == uri.is_empty()
+                && if open { has_text } else { Links::valid(uri) && (has_text || previous != uri) };
+            if !uri.is_empty() {
+                previous = uri;
+            }
+            has_text = false;
             (open, markup) = (!uri.is_empty(), markup + uri.len() + 7);
+        } else if after.starts_with("\x1b]8") {
+            canonical = false;
         }
         let link = link.map(|uri| uri.len() + 7);
         let kept = colour.or(link.filter(|_| links));
@@ -116,7 +130,7 @@ fn read_row(line: &str, links: bool) -> (String, bool, usize) {
         rest = after.get(length..).unwrap_or_default();
     }
     text.push_str(rest);
-    (text, open, markup)
+    (text, canonical && !open && markup <= LINKS_ROW_MAX)
 }
 
 impl Modes {
@@ -192,8 +206,8 @@ fn looks(grid: &[Row], palette: &Palette, links: &Links) -> String {
 /// `palette` has the colours the program set: a cell that has such a palette number or default
 /// is told in that colour. The cell a wide character left empty at the row's end is told
 /// too, if it has a look (it is no text: U+200B before it says so). A link is told (`Links::tell`) where
-/// it starts, and ended where it does or the row ends, while its row has room (`LINKS_ROW_MAX`, an
-/// end kept room for): a link with none is told as none.
+/// it starts, and ended where it does (before the next is told) or the row ends, if its row has room for
+/// both (`LINKS_ROW_MAX`): a link with none is told as none, on each of its cells.
 fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &mut String) {
     let cells = row.cells();
     let mut joiner = Joiner::default();
@@ -224,12 +238,15 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     let (mut style, mut link, mut markup) = (plain, 0, 0);
     for cell in cells.iter().take(used).chain(gap).filter(|cell| !cell.is_tail()) {
         let mut now = look(cell).style;
-        let id = Some(std::mem::take(&mut now.link))
-            .filter(|id| links.get(*id).is_some_and(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX));
-        if id.unwrap_or(0) != link {
-            link = id.unwrap_or(0);
-            links.tell(link, out);
-            markup += 7 + links.get(link).map_or(0, str::len);
+        let id = std::mem::take(&mut now.link);
+        if id != link {
+            if std::mem::take(&mut link) != 0 {
+                links.tell(0, out);
+            }
+            if let Some(uri) = links.get(id).filter(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX) {
+                (link, markup) = (id, markup + uri.len() + 14);
+                links.tell(link, out);
+            }
         }
         if now != style {
             style = now;

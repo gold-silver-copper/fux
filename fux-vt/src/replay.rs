@@ -139,7 +139,11 @@ impl Term {
 fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, out: &mut String) {
     out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
     let (mut style, mut link, mut joiner) = (Style::default(), 0, Joiner::default());
-    let mut pen = |out: &mut String, to: Style| (std::mem::replace(&mut style, to) != to).then(|| to.sgr(out));
+    // (A link is told apart from the looks.)
+    let mut pen = |out: &mut String, to: Style| {
+        let to = Style { link: 0, ..to };
+        (std::mem::replace(&mut style, to) != to).then(|| to.sgr(out))
+    };
     for (y, (row, goes_on)) in with_next(grid).enumerate() {
         let wrapped = y > 0 && row.continues();
         if !wrapped {
@@ -223,10 +227,11 @@ fn place(
             let joins = cells.str(cell).chars().next().is_some_and(|c| joiner.joins(c));
             out.push_str(if tail { "\x08" } else { "" });
             cell.style.sgr(out);
-            links.tell(cell.style.link, out);
+            let link = cell.style.link;
+            (link != 0).then(|| links.tell(link, out));
             let text = told(cells.str(cell), cells.cells().len().saturating_sub(x));
             let _ = write!(out, "\x0f\x1b(B{}{text}", if joins { "\u{200b}" } else { "" });
-            links.tell(0, out);
+            (link != 0).then(|| links.tell(0, out));
         }
     }
     cursor.style.sgr(out);

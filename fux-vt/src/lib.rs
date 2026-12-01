@@ -259,12 +259,15 @@ impl Palette {
 
 /// The targets of the links (OSC 8) on both screens, each kept once (empty: a free place), and the link
 /// of what is printed next (`active`, 0: none). Those no cell has are taken back when room is wanted
-/// (`Term::link`); if none were, not before as many bytes came as the screens have cells (`wait`).
+/// (`Term::link`), and the next time not before as many bytes came as that sweep looked at cells and
+/// places (`wait`; a screen erased whole ends it).
 #[derive(Default)]
 pub(crate) struct Links {
     uris: Vec<(u64, Box<str>)>,
     active: u16,
     wait: usize,
+    #[cfg(test)]
+    sweeps: usize,
 }
 
 impl Links {
@@ -272,6 +275,14 @@ impl Links {
     pub(crate) fn get(&self, id: u16) -> Option<&str> {
         let (_, uri) = self.uris.get(usize::from(id).checked_sub(1)?)?;
         Some(&**uri).filter(|uri| !uri.is_empty())
+    }
+
+    fn valid(uri: &str) -> bool {
+        uri.len() <= URI_MAX
+            && uri.bytes().all(|b| matches!(b, 0x21..=0x7e))
+            && uri
+                .split_once(':')
+                .is_some_and(|(scheme, _)| ["http", "https", "file"].iter().any(|s| scheme.eq_ignore_ascii_case(s)))
     }
 
     /// The link of `uri`: the one kept, else a new one in a free place, if one is left.
@@ -1430,16 +1441,14 @@ impl Term {
         if uri.is_empty() {
             return;
         }
-        let scheme = uri.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
-        let known = scheme.is_some_and(|scheme| ["http", "https", "file"].contains(&scheme.as_str()));
-        if self.string_holed || !known || uri.len() > URI_MAX || !uri.bytes().all(|b| matches!(b, 0x21..=0x7e)) {
+        if self.string_holed || !Links::valid(uri) {
             return self.refuse(LINK_REFUSED);
         }
         let mut id = self.screen.links.find(uri);
         if id.is_none() && self.screen.links.wait == 0 {
             self.sweep();
             id = self.screen.links.find(uri);
-            self.screen.links.wait = if id.is_none() { 2 * self.screen.cols() * self.screen.rows() } else { 0 };
+            self.screen.links.wait = 2 * self.screen.cols() * self.screen.rows() + LINKS_MAX;
         }
         let Some(id) = id else { return self.refuse(LINKS_FULL) };
         self.screen.links.active = id;
@@ -1456,6 +1465,10 @@ impl Term {
         }
         for (link, _) in self.screen.links.uris.iter_mut().zip(used.iter().skip(1)).filter(|(_, used)| !**used) {
             *link = (0, "".into());
+        }
+        #[cfg(test)]
+        {
+            self.screen.links.sweeps += 1;
         }
     }
 
@@ -1642,9 +1655,10 @@ impl Term {
     // ---- the parser ------------------------------------------------------
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.screen.links.wait = self.screen.links.wait.saturating_sub(bytes.len());
         let mut rest = bytes;
         while let Some((&byte, tail)) = rest.split_first() {
+            // (Each byte pays for sweeps as it comes, wherever a feed ends: `Links`.)
+            self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
             let printed = self.state == State::Ground && matches!(byte, b' '..=b'~');
             #[cfg(test)]
             let printed = printed && !self.bytewise;
@@ -1655,6 +1669,7 @@ impl Term {
             if printed {
                 let run = rest.iter().position(|byte| !matches!(byte, b' '..=b'~')).unwrap_or(rest.len());
                 let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
+                self.screen.links.wait = self.screen.links.wait.saturating_sub(run.len());
                 self.print_run(run);
                 rest = tail;
             }
@@ -1887,7 +1902,14 @@ impl Term {
     fn end_string(&mut self, end: Option<&str>) {
         self.state = State::Ground;
         let string = std::mem::take(&mut self.string);
-        let Some(end) = end.filter(|_| string.len() <= STRING_MAX + 1) else { return };
+        let Some(end) = end.filter(|_| string.len() <= STRING_MAX + 1) else {
+            // A link broken off or past its bound ends the one open, and is refused, its target unread.
+            if string.starts_with(b"]8;") {
+                self.screen.links.active = 0;
+                self.refuse(LINK_REFUSED);
+            }
+            return;
+        };
         match string.as_slice() {
             [b'P', b'$', b'q', data @ ..] if !self.string_holed => self.report_setting(data),
             [b'P', b'+', b'q', data @ ..] if !self.string_holed => self.report_caps(data),
@@ -2150,6 +2172,11 @@ impl Term {
                     _ => return,
                 };
                 self.erase(from, to);
+                // (A screen erased whole, as a replay begins, has its links back at the next sweep: the
+                // erase took as long as the sweep's scan of its cells.)
+                if last == b'J' && from == first && to == end {
+                    self.screen.links.wait = 0;
+                }
             }
             (0, 0, b'X') => self.erase((row, col), (row, col.saturating_add(n).min(self.screen.cols()))),
             (0, 0, b'@' | b'P') => {

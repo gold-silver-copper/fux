@@ -1,6 +1,6 @@
 # fux FORMAT 3 (minimal)
 
-Signed by the owner on 2026-11-29. Once it is signed, `fux::FORMAT` becomes 2. This file supersedes FORMAT.md. Raised to 3 on 2026-11-30, on the owner's go-ahead for links: `screen.styled` carries them (§2), which a FORMAT 2 reader would show as text (§5). **(chosen)** marks a detail that decisions-v2 left open, settled here in the simplest way. There is no backwards compatibility: FORMAT 1 sessions, panes and keys are deleted on upgrade.
+Signed by the owner on 2026-11-29. `fux::FORMAT` then became 2. This file supersedes FORMAT.md. Raised to 3 on 2026-11-30, on the owner's go-ahead for links: `screen.styled` carries them (§2), which a FORMAT 2 reader would show as text (§5). **(chosen)** marks a detail that decisions-v2 left open, settled here in the simplest way. There is no backwards compatibility: FORMAT 1 sessions, panes and keys are deleted on upgrade.
 
 **koh:** koh does not read or write this format, and it needs no fux on the server. It uses the `fux-vt` crate as a library only.
 

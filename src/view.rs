@@ -9,13 +9,14 @@ use crate::term::files::Shown;
 use crate::term::{CellRef, Color, Colours, Modes, MouseMode, SIZE_MAX, Style, Term, Width, base64_encode, colour};
 use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, keys, stamp, text};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,8 @@ struct View {
     /// that its cells' text is written over and not made again every frame).
     front: Vec<Drawn>,
     back: Vec<Drawn>,
+    /// The targets of the links (OSC 8) their cells have, each kept once however many cells have it.
+    links: HashSet<Rc<str>>,
     /// What the last frame was drawn from.
     from: Option<From>,
     /// The workspace's panes, in birth order, as last looked at; the stamp of its folder then and
@@ -243,6 +246,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
         front: Vec::new(),
         back: Vec::new(),
+        links: HashSet::new(),
         from: None,
         tabs: Vec::new(),
         listed: None,
@@ -957,6 +961,13 @@ impl View {
                     }
                     if let Some(slot) = back.get_mut(y * w + x) {
                         slot.set(cell);
+                        slot.link = cell.link.map(|uri| {
+                            self.links.get(uri).cloned().unwrap_or_else(|| {
+                                let target: Rc<str> = uri.into();
+                                self.links.insert(target.clone());
+                                target
+                            })
+                        });
                     }
                 }
             }
@@ -1046,7 +1057,7 @@ impl View {
             chars.for_each(|c| _ = joiner.joins(c));
             let same = new == old;
             if !same {
-                old.set(new.cell());
+                old.clone_from(new);
             }
             if same && i >= again {
                 continue;
@@ -1054,7 +1065,7 @@ impl View {
             if new.width == Width::Tail {
                 continue;
             }
-            let want = Some(new.link.as_str()).filter(|link| !link.is_empty());
+            let want = new.link.as_deref();
             if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
                 out.push_str("\x1b]8;;\x1b\\");
                 link = None;
@@ -1094,6 +1105,7 @@ impl View {
             out.push_str("\x1b]8;;\x1b\\");
         }
         self.back = back;
+        self.links.retain(|uri| Rc::strong_count(uri) > 1);
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
         if title != self.title {
             out.push_str(&title.as_ref().map_or("\x1b[23;2t\x1b[22;2t".into(), |title| format!("\x1b]2;{title}\x07")));
@@ -1138,32 +1150,27 @@ fn blank(style: Style) -> CellRef<'static> {
     CellRef { text: " ", width: Width::One, style: blank, link: None }
 }
 
-/// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (empty: none).
+/// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (one
+/// copy, `View::links`, for every cell that has it; equal by the text).
 #[derive(Clone, PartialEq)]
 struct Drawn {
     text: String,
     width: Width,
     style: Style,
-    link: String,
+    link: Option<Rc<str>>,
 }
 
 impl Drawn {
+    /// A cell of no link.
     fn of(cell: CellRef<'_>) -> Drawn {
-        Drawn { text: cell.text.into(), width: cell.width, style: cell.style, link: cell.link.unwrap_or("").into() }
+        Drawn { text: cell.text.into(), width: cell.width, style: cell.style, link: None }
     }
 
-    fn cell(&self) -> CellRef<'_> {
-        let link = Some(self.link.as_str()).filter(|link| !link.is_empty());
-        CellRef { text: &self.text, width: self.width, style: self.style, link }
-    }
-
-    /// It is `cell` (its text and link written over its own).
+    /// It is `cell` with no link (its text written over its own).
     fn set(&mut self, cell: CellRef<'_>) {
         self.text.clear();
         self.text.push_str(cell.text);
-        self.link.clear();
-        self.link.push_str(cell.link.unwrap_or(""));
-        (self.width, self.style) = (cell.width, cell.style);
+        (self.width, self.style, self.link) = (cell.width, cell.style, None);
     }
 }
 
@@ -1185,7 +1192,10 @@ fn put_cells(row: &mut [Drawn], x: usize, room: usize, cells: &[Drawn]) {
     }
     for (i, (slot, cell)) in row.iter_mut().skip(x).zip(cells).take(room).enumerate() {
         let cut = i + 1 == room && cells.get(i + 1).is_some_and(|next| next.width == Width::Tail);
-        slot.set(if cut { blank(cell.style) } else { cell.cell() });
+        match cut {
+            true => slot.set(blank(cell.style)),
+            false => slot.clone_from(cell),
+        }
     }
 }
 

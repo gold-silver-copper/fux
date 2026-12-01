@@ -129,8 +129,8 @@ impl Cell {
 }
 
 /// A cell as a reader has it: its text (none in the second column of a wide character), the columns its
-/// character takes, its looks, and its link's target (OSC 8), but in a row on its own (`Row::cell`,
-/// `Out::rows`): the terminal's table tells links, and takes back those no cell has.
+/// character takes, its looks, and its link's target (OSC 8). A standalone row (`Row::cell`,
+/// `Out::rows`) has no target table and reports no links.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CellRef<'a> {
     pub text: &'a str,

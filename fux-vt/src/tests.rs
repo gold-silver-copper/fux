@@ -2204,6 +2204,11 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         let (replay, size) = (a.replay(), (a.screen.cols(), a.screen.rows()));
         let [mut b, mut c] = [Term::new(size.0, size.1), Term::new(size.0, size.1)];
         b.feed(&junk);
+        // (At times a terminal whose table of links is full and that swept it just now.)
+        if step % 16 == 0 {
+            b.screen.links.uris = (0..4096).map(|n| (0, format!("http://{n}").into())).collect();
+            b.screen.links.wait = usize::MAX;
+        }
         let past = b.tabs[size.0..].to_vec();
         b.feed(&replay);
         assert!(b.tabs[size.0..] == past, "step {step}: the tab stops past the edge are the terminal's");
@@ -2437,25 +2442,57 @@ fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
         assert_eq!(t.take(0).refused == [crate::LINK_REFUSED], !kept, "{uri:?}");
     }
     // 4096 targets at most; one more is refused, the same again is the one kept. The screens are looked
-    // through for those no cell has once, and again only after as many bytes as they have cells.
+    // through for those no cell has once, and again only after as many bytes as that looked at.
     let mut t = Term::new(100, 50);
     (0..4096).for_each(|n| t.feed(format!("\x1b]8;;http://{n}\x1b\\x").as_bytes()));
     t.feed(b"\x1b]8;;http://new\x1b\\y\x1b]8;;http://7\x1b\\z");
     let cell = |t: &Term, y, x| t.screen.cell_at(y, x).unwrap().link.map(String::from);
     assert_eq!((cell(&t, 40, 96), cell(&t, 40, 97)), (None, Some("http://7".into())));
     assert!(t.take(0).refused == [crate::LINKS_FULL] && t.screen.links.uris.len() == 4096);
+    t.feed(b"\x1b[41;1H\x1b[2K\x1b]8;;http://new\x1b\\y");
+    assert_eq!(cell(&t, 40, 0), None);
+    // A screen erased whole has its links back at once (as a replay into a terminal wants).
     t.feed(b"\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
-    assert_eq!(cell(&t, 0, 0), None);
-    t.feed(" ".repeat(10_000).as_bytes());
-    t.feed(b"\x1b[41;1H\x1b]8;;http://new\x1b\\y");
-    assert_eq!((cell(&t, 40, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
-    // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none.
+    assert_eq!((cell(&t, 0, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
+    // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none,
+    // on each of its cells: a run is never cut.
     let mut t = Term::new(8, 1);
-    (0..6).for_each(|n| t.feed(format!("\x1b]8;;{}{n}\x1b\\x", long(2000)).as_bytes()));
+    (0..6)
+        .for_each(|n| t.feed(format!("\x1b]8;;{}{n}\x1b\\{}", long(2000), if n == 3 { "xy" } else { "x" }).as_bytes()));
     let styled = t.styled();
     let read = Term { screen: files::read_screen(&styled, 8), ..Term::new(8, 1) };
-    let kept: Vec<bool> = (0..6).map(|x| read.screen.cell_at(0, x).unwrap().link.is_some()).collect();
-    assert!(kept == [true, true, true, true, false, false] && styled.len() < 8300, "{kept:?}");
+    let kept: Vec<bool> = (0..7).map(|x| read.screen.cell_at(0, x).unwrap().link.is_some()).collect();
+    assert!(kept == [true, true, true, true, true, false, false] && styled.len() < 8300, "{kept:?}");
+    // A link broken off (CAN, SUB, an ESC) or past the bound of a string ends the one open and is refused.
+    for cut in ["\x18", "\x1a", "\x1b[m", &format!("{}\x1b\\", "a".repeat(crate::STRING_MAX))] {
+        let mut t = term(4, 1, &format!("\x1b]8;;http://a\x1b\\\x1b]8;;http://b{cut}x"));
+        assert_eq!(t.screen.cell_at(0, 0).unwrap().link, None, "{:?}", &cut[..cut.len().min(9)]);
+        assert!(t.take(0).refused.contains(&crate::LINK_REFUSED));
+    }
+}
+
+#[test]
+fn sweeping_the_links_costs_a_bounded_share_of_the_bytes_wherever_a_feed_ends() {
+    // 4096 links that cells hold, one let go, then new targets printed nowhere: each would want a sweep.
+    let mut t = Term::new(100, 50);
+    (0..4096).for_each(|n| t.feed(format!("\x1b]8;;http://{n}\x1b\\x").as_bytes()));
+    t.feed(b"\x1b]8;;\x1b\\\x1b[1;1H\x1b[X");
+    let fresh: String = (0..2000).map(|n| format!("\x1b]8;;http://f{n}\x1b\\")).collect();
+    t.feed(fresh.as_bytes());
+    let most = 1 + fresh.len() / (2 * 100 * 50);
+    assert!(t.screen.links.sweeps <= most, "{} sweeps, {most} at most", t.screen.links.sweeps);
+    // The same stream fed whole, and a byte at a time, links the same cells: bytes pay as they come.
+    let stream = format!(
+        "{}\x1b[H\x1b]8;;http://full\x1b\\{}\x1b[H\x1b]8;;http://after\x1b\\z",
+        (0..4096).map(|n| format!("\x1b]8;;http://{n}\x1b\\x")).collect::<String>(),
+        " ".repeat(15_000)
+    );
+    let mut whole = Term::new(100, 50);
+    whole.feed(stream.as_bytes());
+    let mut split = Term::new(100, 50);
+    stream.bytes().for_each(|byte| split.feed(&[byte]));
+    assert_eq!(whole.screen.cell_at(0, 0).unwrap().link, Some("http://after"));
+    assert_eq!(linked(&whole), linked(&split));
 }
 
 #[test]
@@ -2502,13 +2539,18 @@ fn every_cells_link_reads_back_from_the_styled_screen_and_each_row_ends_its_link
             assert!(line.split("\x1b]8;;").skip(1).last().is_none_or(|last| last.starts_with('\x1b')), "{line:?}");
         }
     }
-    // A pane file of someone's own making: a row whose link does not end in it, or whose links are over the
-    // bound, has none; one that is not a link's form is `?` as any other control.
+    // A run ends before the next opens.
+    let t = term(4, 1, "\x1b]8;;http://a\x1b\\x\x1b]8;;http://b\x1b\\y");
+    assert_eq!(t.styled(), "\x1b]8;;http://a\x1b\\x\x1b]8;;\x1b\\\x1b]8;;http://b\x1b\\y\x1b]8;;\x1b\\\n");
+    // A pane file of someone's own making: a row whose link does not end in it, whose links are over the
+    // bound, that opens one with one open or ends one with none, has none; one that is not a link's form is
+    // `?` as any other control.
+    let (a, end) = ("\x1b]8;;http://a\x1b\\", "\x1b]8;;\x1b\\");
     let rows = format!(
-        "\x1b]8;;http://a\x1b\\open\nz\x1b]8;;http://a\x1b\\{}\x1b]8;;\x1b\\\n\x1b]8;;http://a b\x1b\\c\n",
-        "\x1b]8;;http://a\x1b\\x".repeat(700)
+        "{a}open\nz{}{end}\n\x1b]8;;http://a b\x1b\\c\n{a}x\x1b]8;;http://b\x1b\\y{end}\n{end}{a}x{end}\n",
+        format!("{a}x{end}").repeat(450)
     );
-    let read = Term { screen: files::read_screen(&rows, 8), ..Term::new(8, 3) };
-    assert!((0..3).all(|y| read.screen.row(y).unwrap().all(|c| c.link.is_none())));
-    assert_eq!(read.plain(), "open\nzxxxxxxx\n?]8;;htt\n");
+    let read = Term { screen: files::read_screen(&rows, 8), ..Term::new(8, 5) };
+    assert!((0..5).all(|y| read.screen.row(y).unwrap().all(|c| c.link.is_none())));
+    assert_eq!(read.plain(), "open\nzxxxxxxx\n?]8;;htt\nxy\nx\n");
 }
