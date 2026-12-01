@@ -2000,7 +2000,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
-        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b[";
+        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[";
     let bits: Vec<&[u8]> = bits.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = |n: usize| {
@@ -2044,16 +2044,21 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
             // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
             (which == Which::Main || alt).then(|| (rows.collect::<Vec<_>>(), cursor(saved)))
         });
-        let colours: Vec<_> =
-            (0..=255).map(|n| term.palette(n)).chain([term.foreground(), term.background()]).collect();
-        // (Not told: the tab stops past the right edge; a replay sets none there.)
+        // (Not told: a colour the program did not set, nor the tab stops past the right edge.)
+        let colours: Vec<_> = of.palette.0.keys().map(|slot| term.palette.0.get(slot).copied()).collect();
         let tabs = term.tabs[..cols].to_vec();
         let modes = (screen.is_alt(), screen.modes(), screen.autowrap, screen.cursor_shown, screen.cursor_shape);
-        // (Not told: a title or icon name the program did not set, or set empty.)
-        let named = |name: &String, of: &String| (!of.is_empty()).then(|| name.clone());
+        // (Not told: a title or icon name the program never set.)
+        let named = |name: &Option<String>, of: &Option<String>| of.as_ref().and(name.clone());
         let titles = (named(&term.title, &of.title), named(&term.icon, &of.icon));
-        // (Not told: the keyboard flags of the screen not shown.)
-        let more = (screen.sync, term.insert, (top, bottom), titles, screen.buffer().keys.clone());
+        // (Not told: the keyboard flags pushed beneath the program's, nor the alternate screen's with the main
+        // one shown.)
+        let keys = [(&screen.main, &of.screen.main), (&screen.alt, &of.screen.alt)].map(|(buffer, of)| {
+            let (flags, kept) = &buffer.keys;
+            (*flags, kept[kept.len().saturating_sub(of.keys.1.len())..].to_vec())
+        });
+        let keys = &keys[..1 + usize::from(alt)];
+        let more = (screen.sync, term.insert, (top, bottom), titles, keys.to_vec());
         (grids, cursor(live), modes, more, tabs, colours)
     };
     let mut a = Term::new(9, 4);
@@ -2080,7 +2085,9 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         let (replay, size) = (a.replay(), (a.screen.cols(), a.screen.rows()));
         let [mut b, mut c] = [Term::new(size.0, size.1), Term::new(size.0, size.1)];
         b.feed(&junk);
+        let past = b.tabs[size.0..].to_vec();
         b.feed(&replay);
+        assert!(b.tabs[size.0..] == past, "step {step}: the tab stops past the edge are the terminal's");
         c.feed(&replay);
         let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
         let replayed = String::from_utf8_lossy(&replay);
@@ -2181,7 +2188,36 @@ fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases(
     assert_eq!(at(&a), at(&b));
     // The title and the icon's name apart (astra); none sent if none was set (opus).
     let (_, b, _) = replayed(9, 2, "\x1b]0;both\x07\x1b[22t\x1b]2;window\x07");
-    assert_eq!((b.icon.as_str(), b.title.as_str()), ("both", "window"));
+    assert_eq!((b.icon.as_deref(), b.title()), (Some("both"), "window"));
     let (_, b, replay) = replayed(9, 2, "x");
-    assert!(!replay.contains("\x1b]0;") && !replay.contains("\x1b]2;") && b.title == "mine");
+    assert!(!replay.contains("\x1b]0;") && !replay.contains("\x1b]2;") && b.title() == "mine");
+    // A title and an icon's name set empty are sent empty, which clears the terminal's (astra, sol).
+    let (_, b, replay) = replayed(9, 2, "\x1b]2;temp\x07\x1b]2;\x07\x1b]1;\x1b\\");
+    assert!(replay.contains("\x1b]0;\x1b\\") && b.title.as_deref() == Some("") && b.icon == b.title);
+    // Tab stops past the edge are the terminal's: a client widened later has its own there (opus).
+    let (mut a, mut b) = (Term::new(20, 2), Term::new(20, 2));
+    b.feed(&a.replay());
+    for term in [&mut a, &mut b] {
+        term.resize(40, 2);
+        term.feed(b"\x1b[1;30H\t");
+    }
+    assert!(at(&a) == at(&b) && at(&b).1 == 32);
+    // Under an entry of a holder's own (as koh pushes), the flags beneath are kept: the holder pops what was
+    // pushed above it (sol, astra); none is popped of the terminal's (the client's own `>2u`) nor its palette.
+    for (fed, pushed) in [("", 0), ("\x1b[=1u", 0), ("\x1b[=1u\x1b[>5u", 1), ("\x1b[?1049h\x1b[>3u", 0)] {
+        let (mut a, mut b) = (Term::new(9, 2), Term::new(9, 2));
+        a.feed(fed.as_bytes());
+        b.feed(b"\x1b]4;3;#010203\x07\x1b[>2u\x1b[>0u");
+        b.feed(&a.replay());
+        assert_eq!(b.screen.buffer().keys.0, a.screen.buffer().keys.0, "{fed:?}");
+        b.feed(format!("\x1b[?1049l\x1b[<{}u", pushed + 1).as_bytes());
+        assert!(b.screen.main.keys.0 == 2 && b.palette(3) == Some([1, 2, 3]), "{fed:?}");
+    }
+    // A cut string ends on a terminal that keeps CAN in it (grok, opus); a cluster a terminal draws wider at
+    // a row's end leaves nothing past where it ends here: one that does not join U+200D draws two (sol).
+    let (_, _, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}");
+    assert!(replay.starts_with("\x18\x1b\\"));
+    let mut b = Term::new(8, 1);
+    b.feed(replay.replace('\u{200d}', "").as_bytes());
+    assert_eq!(texts(&b)[0][2..], [" "; 6], "{replay:?}");
 }

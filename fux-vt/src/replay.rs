@@ -5,42 +5,48 @@ use crate::width::Joiner;
 use crate::{Cursor, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
-/// What brings a terminal in any state to the one a replay goes on from, leaving its scrollback and what fux-vt
-/// does not keep (modifyOtherKeys, DECSCNM, the cursor's colour…) as they are: a sequence or string cut off ends
-/// (CAN), and synchronized output; the alternate screen is cleared, its keyboard flags popped, and left (1049,
-/// which every terminal with that screen knows; Alacritty not 47); the main screen's flags popped; the modes,
-/// scroll region, cursor's shape, character sets and colours as a reset leaves them; no tab stops.
-const PRELUDE: &str = "\x18\x1b[?2026l\x1b[?1049h\x1b[m\x1b[2J\x1b[<99u\x1b[?1049l\x1b[<99u\x1b[?6l\x1b[r\x1b[4l\
-    \x1b[?7h\x1b[?25h\x1b[0 q\x1b(B\x1b)B\x0f\x1b[3g\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b[?1l\x1b>\x1b[?9l\
-    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
+/// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
+/// what fux-vt does not keep (scrollback, colours, keyboard flags, the tab stops past the edge, titles,
+/// modifyOtherKeys, DECSCNM, the cursor's colour…) as they are: a sequence or string cut off ends (CAN, then ST
+/// for a terminal that keeps CAN in a string); what follows is shown at once, at the end (synchronized output);
+/// the alternate screen is cleared and left (1049, which every terminal with that screen knows; Alacritty not
+/// 47); the modes, scroll region, cursor's shape and character sets as a reset leaves them.
+const PRELUDE: &str = "\x18\x1b\\\x1b[?2026h\x1b[?1049h\x1b[m\x1b[2J\x1b[?1049l\x1b[?6l\x1b[r\x1b[4l\x1b[?7h\x1b[?25h\
+    \x1b[0 q\x1b(B\x1b)B\x0f\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
 
 impl Term {
     /// The bytes that bring a terminal of this size, in whatever state, to this one's, as far as a terminal can
-    /// be told it (none is reset whole: RIS may take its scrollback). In order: `PRELUDE`; the main screen and,
-    /// if the alternate one is shown, it (entered by 1049, so the main screen's saved cursor is the one 1049
-    /// brings back), each with its rows and its saved cursor (DECSC); the keyboard flags of the screen shown
-    /// and those pushed aside; the tab stops; the colours the program set (OSC 4, 10, 11); the title and the
-    /// icon's name if set; the scroll region; the cursor (origin mode, place, pen, character sets); the modes,
-    /// synchronized output last. A row the text wraps into is told by wrapping into it, a cursor that waits to
-    /// wrap by printing its row's last character again, as a program does; after a cell that is not one ASCII
-    /// character the next is put by its column (CHA), in case a terminal measures it otherwise; but the next row
-    /// is wrapped into, so there one measured otherwise moves it.
+    /// be told it without taking what is its user's (none is reset whole: RIS takes its scrollback). In order:
+    /// `PRELUDE`; the main screen and, if the alternate one is shown, it (entered by 1049, so the main screen's
+    /// saved cursor is the one 1049 brings back), each with its rows, its saved cursor (DECSC) and its keyboard
+    /// flags (assigned to the entry on top of its stack, then those pushed aside pushed); each tab stop left of
+    /// the right edge, set or cleared; the colours the program set (OSC 4, 10, 11); the title and the icon's
+    /// name the program set, empty too; the scroll region; the cursor (origin mode, place, pen, character sets);
+    /// the modes; synchronized output ended, but if the program has it on. A row the text wraps into is told by
+    /// wrapping into it, a cursor that waits to wrap by printing its row's last character again, as a program
+    /// does; after a cell that is not one ASCII character the next is put by its column (CHA), in case a
+    /// terminal measures it otherwise, and a row the next does not go on from is erased past its last cell in
+    /// the default pen (EL), so one a terminal draws wider leaves nothing past it; but inside a row the next
+    /// cell's CHA cuts it, and where the next row is wrapped into, one measured otherwise moves it.
     ///
     /// Not told, as no sequence tells a terminal so: history and the shell's marks; the character printed last,
     /// which the next one may join or REP repeat; a sequence or a character half read; a screen's first row
     /// going on from the row before; a gap at a row's end but where the next row goes on with a wide character
-    /// (how a terminal makes one) and no cursor waits to wrap (its character is printed again); the tab stops
-    /// set past the right edge (HTS needs the cursor there): none is; a character whose parts are not one printed
-    /// anew (one between them was dropped, having no room): it is told as printed anew; a title or icon name
-    /// set empty, and the titles put aside: a terminal's stack cannot be emptied, so a program's `CSI 23 t` may
-    /// bring back one the terminal had. With the main screen shown, the alternate one (xterm clears it as it
-    /// leaves it and tmux drops it) with its saved cursor; the keyboard flags of the screen not shown (a
-    /// terminal may keep one stack). Told otherwise: a cursor in origin mode above the scroll region (only DECRC
-    /// puts one there, and the saved cursor it would come from is wanted for its own) at the region's top; one
-    /// below it (VPR stops at the region) is brought back by DECRC if the saved cursor is on its row, else at
-    /// the region's bottom; a saved one past the screen (a resize leaves the alternate screen's so) as DECRC
-    /// brings it back. What the holder tells the terminal (`Told`, `set_history_max`, `set_keep_rows`) it
-    /// tells again.
+    /// (how a terminal makes one) and no cursor waits to wrap (its character is printed again); a character
+    /// whose parts are not one printed anew (one between them was dropped, having no room): it is told as
+    /// printed anew. Not told, as they are the terminal's user's: the tab stops past the right edge (a resize
+    /// may bring them in); colours the program did not set or set back (OSC 104, 110, 111 would take the
+    /// user's); the keyboard flags pushed beneath those told (a program that pops more than it pushed reaches
+    /// them: a holder that pushes an entry of its own first and counts those above it, as koh does, keeps
+    /// them); a title or icon name the program never set; the titles put aside, as a terminal's stack cannot be
+    /// emptied (a program's `CSI 23 t` may bring back one the terminal had). With the main screen shown, the
+    /// alternate one (xterm clears it as it leaves it and tmux drops it) with its saved cursor and keyboard
+    /// flags. Told otherwise: a cursor in origin mode above the scroll region (only DECRC puts one there, and
+    /// the saved cursor it would come from is wanted for its own) at the region's top; one below it (VPR stops
+    /// at the region) as the terminal's DECRC brings it back if the saved cursor is on its row (xterm: at the
+    /// region's bottom), else at the region's bottom; a saved one past the screen (a resize leaves the
+    /// alternate screen's so) as DECRC brings it back. What the holder tells the terminal (`Told`,
+    /// `set_history_max`, `set_keep_rows`) it tells again.
     pub fn replay(&self) -> Vec<u8> {
         let (mut out, shown, margins) = (String::from(PRELUDE), self.screen.which, self.margins());
         let (cursor, buffer) = (self.screen.cursor, self.screen.buffer());
@@ -56,23 +62,22 @@ impl Term {
             paint(grid, waits.map(|c| c.map(|(c, m)| at(grid, c, m)).filter(|at| at.2)), &mut out);
             place(grid, buffer.saved, full, false, &mut out);
             out.push_str("\x1b7");
-        }
-        // (Assigned, then pushed, on the stack `PRELUDE` emptied; none if none were asked for, as a terminal that
-        // knows none may take `CSI u` for DECRC: here that brings back the cursor just saved.)
-        let (flags, kept) = &buffer.keys;
-        if *flags != 0 || !kept.is_empty() {
+            // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
+            let (flags, kept) = &buffer.keys;
             for (i, flags) in kept.iter().chain([flags]).enumerate() {
                 let _ = write!(out, "\x1b[{}u", if i == 0 { format!("={flags};1") } else { format!(">{flags}") });
             }
         }
-        for col in (0..self.screen.cols()).filter(|col| self.tabs.get(*col) == Some(&true)) {
-            let _ = write!(out, "\x1b[{}G\x1bH", col + 1);
+        for col in 0..self.screen.cols() {
+            let set = self.tabs.get(col) == Some(&true);
+            let _ = write!(out, "\x1b[{}G{}", col + 1, if set { "\x1bH" } else { "\x1b[g" });
         }
         for (slot, [r, g, b]) in &self.palette.0 {
             let _ = write!(out, "\x1b]{};#{r:02x}{g:02x}{b:02x}\x1b\\", slot.osc());
         }
         let same = self.icon == self.title;
-        let names = [("1", &self.icon), ("2", &self.title)].into_iter().filter(|(_, name)| !name.is_empty());
+        let names =
+            [("1", &self.icon), ("2", &self.title)].into_iter().filter_map(|(n, name)| Some((n, name.as_ref()?)));
         for (n, name) in names.take(if same { 1 } else { 2 }) {
             let _ = write!(out, "\x1b]{};{name}\x1b\\", if same { "0" } else { n });
         }
@@ -89,7 +94,7 @@ impl Term {
             (!screen.autowrap).then(|| "\x1b[?7l".into()),
             (!screen.cursor_shown).then(|| "\x1b[?25l".into()),
             (shape != 0).then(|| format!("\x1b[{shape} q")),
-            screen.sync.then(|| "\x1b[?2026h".into()),
+            (!screen.sync).then(|| "\x1b[?2026l".into()),
         ];
         switches.chain(more.into_iter().flatten()).for_each(|mode| out.push_str(&mode));
         out.into_bytes()
@@ -100,7 +105,8 @@ impl Term {
 /// written to its end, and the next is wrapped into (a wide character that had no room in the last cell
 /// leaves its gap there, but on the row where a cursor `waits`, which writes it over); another ends where its
 /// blanks do. After a cell that is not one ASCII character the next is put by its column, but where it is
-/// wrapped into. U+200B keeps apart two characters that would read as one where they are kept as one.
+/// wrapped into, and after the last of a row that ends so the rest is erased. U+200B keeps apart two characters
+/// that would read as one where they are kept as one.
 fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut String) {
     out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
     let (mut style, mut joiner) = (Style::default(), Joiner::default());
@@ -118,8 +124,8 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             false => cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1),
         };
         // (Wrapped into, a row has a character at least. `odd`: the cell before is not one ASCII character.)
-        let mut odd = false;
-        let cells = cells.iter().enumerate().take(used.max(usize::from(wrapped)));
+        let (mut odd, end) = (false, used.max(usize::from(wrapped)));
+        let cells = cells.iter().enumerate().take(end);
         for (x, cell) in cells.filter(|(_, cell)| !cell.is_tail()) {
             if std::mem::take(&mut odd) {
                 let _ = write!(out, "\x1b[{}G", x + 1);
@@ -134,6 +140,10 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], out: &mut Strin
             chars.for_each(|c| _ = joiner.joins(c));
             out.push_str(text);
             odd = !(text.len() == 1 && text.is_ascii());
+        }
+        if odd && !goes_on && end < row.cells().len() {
+            pen(out, Style::default());
+            let _ = write!(out, "\x1b[{}G\x1b[K", end + 1);
         }
         if let Some(last) = row.cells().last().filter(|_| gap) {
             pen(out, last.style);

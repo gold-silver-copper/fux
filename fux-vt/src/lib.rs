@@ -580,10 +580,10 @@ pub struct Term {
     string_holed: bool,
     out: Out,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8;
-    /// the icon's name (OSC 0 sets both, OSC 1 the icon's alone, and is not put aside).
-    title: String,
-    titles: Vec<String>,
-    icon: String,
+    /// the icon's name (OSC 0 sets both, OSC 1 the icon's alone, and is not put aside). None: never set.
+    title: Option<String>,
+    titles: Vec<Option<String>>,
+    icon: Option<String>,
     palette: Palette,
     /// (Tests: every byte is printed alone, as runs of ASCII are to come out.)
     #[cfg(test)]
@@ -708,9 +708,9 @@ impl Term {
             string: Vec::new(),
             string_holed: false,
             out: Out::default(),
-            title: String::new(),
+            title: None,
             titles: Vec::new(),
-            icon: String::new(),
+            icon: None,
             palette: Palette::default(),
             #[cfg(test)]
             bytewise: false,
@@ -771,7 +771,7 @@ impl Term {
 
     /// The window title the program set last, without control characters (empty: none).
     pub fn title(&self) -> &str {
-        &self.title
+        self.title.as_deref().unwrap_or_default()
     }
 
     /// How much history waits to be taken, in bytes.
@@ -1765,10 +1765,10 @@ impl Term {
                     self.refuse("a title over 256 characters was cut");
                 }
                 if number != "1" {
-                    self.title.clone_from(&title);
+                    self.title = Some(title.clone());
                 }
                 if number != "2" {
-                    self.icon = title;
+                    self.icon = Some(title);
                 }
             }
             "4" | "10" | "11" => {
