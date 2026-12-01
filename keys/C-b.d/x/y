@@ -1,4 +1,4 @@
 #!/bin/sh
-# yes, close this pane
+# close it
 # Its folder leaves the workspace at once, so its tab goes, and its holder hangs up the program.
 [ -L pane ] && exec "$(fux lib)/close" "$(readlink pane)"

@@ -82,9 +82,9 @@ renamed in one step; it is never compared, rewritten or swept) and prints the fo
 script calls one as `"$(fux lib)"/NAME`. They are `here [SESSION]` (below), `text PANE FILE
 [MARKS]` (the pane's text, below; exits 0 when its read is whole, 2 when it is torn but written,
 1 when it failed), `close PANE` (below), `held DIR` (exits 0 when a holder holds the folder's
-lock, 1 when it is free, 2 when that cannot be told) and `menu FOLDER` (the default menu, under
-"The viewer"). To change one, copy it into `keys/` and bind the copy. All but `menu`, which is
-plain sh, need perl.
+lock, 1 when it is free, 2 when that cannot be told) and `menu FOLDER` (a menu of a keys
+folder, under "The viewer"; the default prefix is the picker instead). To change one, copy it
+into `keys/` and bind the copy. All but `menu`, which is plain sh, need perl.
 
 **Which pane am I in** is a script's to say, from the files: `"$(fux lib)"/here` prints the
 folder of the pane it is run in, and fails, saying why, in none. It asks `ps` for its
@@ -464,26 +464,79 @@ viewer was started): the script's folder is removed when the script has ended. U
 scripts run at once: one more is refused, and the corner says so. When the viewer leaves, its
 folder goes, with the folders of scripts that still run. A viewer that is killed leaves it.
 
-**The menu is a script.** The default `keys/C-b` runs `"$(fux lib)"/menu` on the folder
-`keys/C-b.d/`. The menu makes a dot-named workspace of its own in the session, `.ui.XXXXXX`,
-starts there a pane that lists the folder's entries and reads one key, and prints `show` with
-that pane's path. When the pane has ended, the chosen entry is run: a file is a key's script,
-run in the menu's own folder, so its lines reach the viewer; a folder is a submenu, shown the
-same way; a key with no entry (Escape, say) ends the menu. An entry is named by its key, as
-the keys directory names keys (`c`, `S-c`, `C-b`). A script's caption is its second line after
-`# `, and a third line `# group: NAME` puts it under that heading; a folder's caption and
-heading are the lines of its `.about`, and a file `.repeat` in a folder brings the menu back
-after each script it ran. Keys typed ahead go through: `C-b x y` in one go closes the pane.
+**The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, plain sh,
+awk, stty, stat and sort. It makes a dot-named workspace of its own in the session,
+`.ui.XXXXXX`, starts there a pane of the terminal's size, and prints `show` with that pane's
+path once its first frame is drawn; when the pane has ended, it does what was chosen there. The
+pane lists the workspace's tabs in the viewer's order, numbered as `C-b 1`…`9` reach them, with
+the tab shown chosen and marked `*`; a tab with a notice not seen yet is marked `●`, one whose
+title says idle, waiting, ready or done is green, one that ended is dim. Beside the list is the
+chosen tab's screen, drawn again five times a second. In a terminal smaller than 24 columns by 8
+lines it shows the tab chosen alone, and its keys work the same.
+
+A key there is a command: a file of `keys/C-b.d/` runs, once the picker has gone, as a key's
+script whose `pane` is the tab chosen. It runs in a folder of its own, `.pick.XXXXXX` in the
+viewer's folder, with the links a key's script has, `pane` the tab chosen and `workspace` its
+workspace (if that is another, the viewer is told `workspace NAME` first, so the script's lines
+are about it), and one more, `shown`, the tab the viewer showed: `C-b l` goes back to that one
+when the script's tab is of the same workspace (the tab before is kept a workspace each, so `C-b l`
+never goes to another workspace's tab). If `,` renamed the tab shown, the viewer is told its new
+name before the script runs. A key folder's question is about the tab chosen when it opened. A
+script runs only if its tab is still the run it was when chosen (its `run`): closed since, or
+another tab started under its name, nothing runs, and the picker's bottom line says so, or the
+corner if that is found once the picker has gone, just before the script would run.
+So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
+another. A folder is a question of its own keys, its entries' captions in the bottom line, and
+any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
+picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn, Home End choose; Enter goes to the tab
+chosen; `/` filters (the letters typed, in their order: `wb` finds `web-build`; a name that no
+tab has is a row of its own, which starts a tab of that name with your shell in it; Escape ends
+the filter); `,` renames the tab chosen; space goes to the next tab that wants you (one with a
+notice, else an idle one); Tab and S-Tab go round three views, which `w`, `g` and `s` choose
+directly: the tabs, a grid of every tab's screen, and the session's workspaces. The workspaces
+are those with a notice not seen first, then those where a pane runs, then those where none does
+(left out until you filter), each group by when one of its screens was last drawn, the latest
+first: Enter goes to one, → shows its tabs and ← comes back, `,` renames one except the one
+shown, and a name none has starts one. `x` closes one except the one shown: each of its panes as
+`C-b x y` closes one, then its folder; the corner says whether that worked. C-d asks to remove every
+one in which no pane's lock is held (`"$(fux lib)"/held`), except the one shown, with a notice not
+seen or not; `y` removes those it named whose locks are still free, and no other. Escape
+leaves. The bottom lines are the keys of `C-b.d/` by their captions (a script's second line
+after `# `, a folder's `.about`), then the picker's own.
+
+The picker writes what goes wrong to `picker.log` in `$XDG_CACHE_HOME/fux-keys` (else
+`~/.cache/fux-keys`), not over its frame; that folder also keeps which notices you have seen and
+which tab each workspace showed before (for `C-b l`). It is tested in containers under bash,
+bash 3.2 (macOS's sh), dash and busybox sh with gawk, mawk, nawk (macOS's awk) and busybox awk:
+`tools/picker/run`.
+
+Keys that moved, from the menu before the picker (a keys folder an older fux wrote keeps them
+until you remove it, below): `C-b S-c` is `C-b o`, `C-b k` is `C-b x k`, `C-b S-p` is `C-b [`
+(which now opens at the last command's prompt), and the `C-b w` workspaces menu is gone: `C-b s`
+lists them (was `w g`), the latest first (for `w h` and `w l`), and a name typed there that
+none has starts one (was `w n`).
+
+**The menu is a script too.** `"$(fux lib)"/menu FOLDER` is a plainer prefix, for a keys
+folder of your own: put `exec "$(fux lib)/menu" "$(readlink keys)/C-b.d"` in `keys/C-b`. The
+menu makes a `.ui.XXXXXX` workspace in the same way, starts there a pane that lists the folder's
+entries and reads one key, and prints `show` with that pane's path. When the pane has ended, the
+chosen entry is run: a file is a key's script, run in the menu's own folder, so its lines reach
+the viewer; a folder is a submenu, shown the same way; a key with no entry (Escape, say) ends
+the menu. An entry is named by its key, as the keys directory names keys (`c`, `S-c`, `C-b`). A
+script's caption is its second line after `# `, and a third line `# group: NAME` puts it under
+that heading; a folder's caption and heading are the lines of its `.about`, and a file `.repeat`
+in a folder brings the menu back after each script it ran.
 
 The defaults under `keys/C-b.d/`: `c` a new tab (your shell, started where the focused pane's
 program says it is, its `cwd`, else where the viewer was started), `n` `p` the next and
-previous tab, `x` then `y` close the pane (`"$(fux lib)"/close`), `k` hang up the pane's
-program (`kill` on its `ctl`), `w` workspaces (`g` choose one, `h` `l` the previous and next,
-`n` a new one), `d` detach, `C-b` send C-b itself, `[` the pane's text in the editor, `S-c` the
-last command's output in the editor and `S-p` the editor at the last marked prompt but one
-(these two for a shell that marks its prompts: for bash from 4.4 on, `PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'; PS0='\e]133;C\a';
-PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'`). The workspace list is chosen with fzf, sk or
-fzy if one is installed and by number or name if none is. Whether a pane closes when its
+previous tab and `l` the tab shown before this one (each says in the corner which:
+`4/9 build · make`), `1`…`9` the tab in that place, `x` then `y` close the tab
+(`"$(fux lib)"/close`) or `k` hang up its program (`kill` on its `ctl`), `d` detach, `C-b`
+send C-b itself, `[` the tab's text in the editor, at the last command's prompt where the shell
+marks its prompts (else at its end; while a program has the alternate screen, that screen
+alone), and `o` the last command's output in the editor (for a shell that marks its prompts:
+for bash from 4.4 on, `PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'; PS0='\e]133;C\a';
+PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'`). Whether a pane closes when its
 shell exits is the script's choice too: the defaults start not your shell but `keys/.shell`,
 a few lines that run it and then close the pane with `"$(fux lib)"/close` (it asks
 `"$(fux lib)"/here` which folder that is, so a pane renamed meanwhile closes too).
@@ -589,7 +642,8 @@ Differences are left as they are:
 attaches to one and `C-b d` detaches; a workspace with no pane gets a shell
 when a viewer comes to show it, and when its last pane ends (`keys/.empty` does that, and is
 yours to change). Tabs are tmux's windows, and there are no splits: a pane is shown whole.
-`C-b w g` chooses a workspace; there is no "last tab" key: it would be a script.
+`C-b` shows the tabs (tmux's choose-tree) and `C-b s` the workspaces (choose-session);
+`C-b l` is the tab shown before, `C-b 1`…`9` a tab by its place, `C-b ,` renames one.
 
 ## Whose rules it follows
 
@@ -694,7 +748,7 @@ A shell that does not mark its prompt, after its pane is made narrower: bash
 draws a long command you have not entered yet a second time below the first
 (it clears and redraws as if nothing had been wrapped anew; tmux shows the
 same). Ctrl-L or Enter tidies it. With prompt marks (OSC 133: the bash lines
-are with the `C-b S-c` key, above) it does not happen: while a command is
+are with the `C-b o` key, above) it does not happen: while a command is
 being typed, its line is not wrapped anew when the width changes (its rows
 are cut or padded where they are, as kitty and Ghostty do), and the shell's
 own redraw lands on it clean. That is done only where the line is surely the
@@ -714,7 +768,7 @@ more than 128
 bytes in one character (a letter with seventy two-byte marks loses those past the 63rd),
 or more than 4 KiB of characters of more than one part in one row (past that a new one
 keeps its first part; the pane's `log` says so of both); prompts of the viewer's own (renaming a pane
-would be a script); a copy mode (`C-b [` is the
+is a script's, the picker's `,`); a copy mode (`C-b [` is the
 editor on the pane's text); Windows. `clear` clears the screen, not the
 `history` file (`CSI 3 J` is ignored).
 

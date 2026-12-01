@@ -1,9 +1,19 @@
 #!/bin/sh
-# copy: the pane's text in the editor
+# editor
 # group: Panes
-# fux's `text` makes the file (the pane's text), `.edit` opens it, at its last line
-# (in an editor whose way to a line it knows, or as `.editor` in the keys directory runs it).
+# fux's `text` makes the file (the pane's text), `.edit` opens it (in an editor whose way to a line it
+# knows, or as `.editor` in the keys directory runs it): at the last command's prompt where the shell
+# marks its prompts (OSC 133), else at the last line. While a program has the alternate screen, that
+# screen alone is the text, at its last line.
 [ -L pane ] || exit 0
-k=$(readlink keys); f=$(mktemp "$(readlink session)/.text.XXXXXX") || exit
-"$(fux lib)/text" pane "$f" > /dev/null
-exec "$k/.edit" "$(readlink workspace)" "$f" "$(($(wc -l < "$f")))"
+k=$(readlink keys) s=$(readlink session)
+f=$(mktemp "$s/.text.XXXXXX") || exit
+m=
+if [ -s pane/marks ] && [ "$(readlink pane/shown)" != alt ]; then
+  m=$(mktemp "$s/.text.XXXXXX") || { rm -f "$f"; exit; }
+fi
+add=$("$(fux lib)/text" pane "$f" ${m:+"$m"}); [ $? != 1 ] || { rm -f "$f" ${m:+"$m"}; exit; }
+# (The marks of the same read as the text: the last prompt but one is where the last command was typed.)
+line=; [ -z "$m" ] || { line=$(awk '$3 == "prompt" { before = last; last = $1 } END { print (before != "" ? before : last) }' "$m"); rm -f "$m"; }
+if [ -n "$line" ]; then n=$((line + add)); [ "$n" -ge 1 ] || n=1; else n=$(($(wc -l < "$f"))); fi
+exec "$k/.edit" "$(readlink workspace)" "$f" "$n"

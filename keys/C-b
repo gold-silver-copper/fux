@@ -1,3 +1,3 @@
 #!/bin/sh
-# the menu of the keys in C-b.d/: a pane of its own that reads the next key
-exec "$(fux lib)/menu" "$(readlink keys)/C-b.d"
+# C-b: the tabs, with their screens, and every key of C-b.d/ on the one chosen (.picker)
+exec "$(readlink keys)/.picker"

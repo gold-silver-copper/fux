@@ -1544,22 +1544,23 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
         let _ = fs::remove_file(&out);
         let _ = fs::remove_file(session.0.join(".out.at"));
     };
-    let key = |name: &str| {
+    let key_on = |name: &str, pane: &Path| {
         clear();
-        let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(&pane));
+        let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(pane));
         assert!(script.env("EDITOR", session.root().join("vim")).env("OUT", &out).ended().success());
         until("the editor was given the file", || out.exists() && session.0.join(".out.at").exists());
         (read(&out), read(&session.0.join(".out.at")).trim().trim_start_matches('+').parse::<usize>().unwrap())
     };
+    let key = |name: &str| key_on(name, &pane);
     // The last command's output, and nothing else.
-    assert_eq!(key("S-c"), ("alpha\nbeta\n".to_string(), 1));
+    assert_eq!(key("o"), ("alpha\nbeta\n".to_string(), 1));
     // What the keys make in the session meanwhile is scratch, each a `.text.XXXXXX` of its own: an
     // `awk` of the test's notes the session's names each time a key runs it.
     let (shim, notes) = (session.root().join("shim"), session.root().join("notes"));
     let awk = String::from_utf8(Command::new("sh").args(["-c", "command -v awk"]).run().stdout).unwrap();
     let noting = format!("#!/bin/sh\nls -a \"$NOTED\" >> \"$NOTES\"\nexec {} \"$@\"\n", awk.trim());
     key_script(&shim, "awk", &noting);
-    for name in ["S-c", "S-p"] {
+    for name in ["o", "["] {
         clear();
         let mut script = session.key(&keys, &format!("C-b.d/{name}"), "main", Some(&pane));
         let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
@@ -1571,20 +1572,23 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     let noted = read(&notes);
     let scratch: Vec<_> = noted.lines().filter(|name| name.starts_with(".text.")).collect();
     assert!(!scratch.is_empty() && scratch.iter().all(|name| name.len() == ".text.XXXXXX".len()), "{scratch:?}");
-    // The whole text at the prompt before this one; its first command's output is whole, the
-    // wrapped line one line, though most of it is in history.
-    let (text, line) = key("S-p");
+    // The whole text, at the prompt before this one (where the last command was typed); its first
+    // command's output is whole, the wrapped line one line, though most of it is in history.
+    let (text, line) = key("[");
     assert_eq!(text.lines().nth(line - 1), Some("$ second"), "{text}");
     assert!(
         text.starts_with("$ first\n101\n")
             && text.contains("\n112\na-long-line-that-wraps-in-twelve\n$ second\nalpha\n"),
         "{text}"
     );
-    // History in the editor opens at the text's end. The editor's pane was started from where the
-    // viewer was started, not from the folder of the key's script, which is gone by now.
-    let (text, line) = key("[");
-    assert_eq!((text.lines().count(), text.lines().last()), (line, Some("$")));
+    // The editor's pane was started from where the viewer was started, not from the folder of the
+    // key's script, which is gone by now.
     assert_eq!(read(&session.0.join(".out.in")), format!("{}\n", session.root().join("home").display()));
+    // A shell that marks no prompt: its text in the editor opens at the text's end.
+    let plain = session.start("plain", &["sh", "-c", "echo one; echo two; exec sleep 600"]);
+    until("the plain shell has written", || read(&plain.join("shown/screen")).contains("two"));
+    let (text, line) = key_on("[", &plain);
+    assert_eq!((text.lines().count(), text.lines().last()), (line, Some("two")));
     assert_eq!(fs::read_dir(session.0.join(".view.tests0")).unwrap().count(), 1, "a key's folder was left");
     // A command that prints nothing has no output to open, and the key says so; one whose
     // output does not end its line has that output, every character of it whole, without the
@@ -1602,15 +1606,12 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     let run = |name: &str| run_in(name, &pane, format!("{} \"line-$2\" \"$1\"", session.root().join("vim").display()));
     clear();
     // (The editor's tab is shown: `.edit` says so to the viewer.)
-    assert!(run("S-c").starts_with("pane "));
+    assert!(run("o").starts_with("pane "));
     until("the editor was given the output", || read(&out) == "e\u{301}界\n");
     assert_eq!(read(&session.0.join(".out.at")), "line-1\n");
     fs::write(pane.join(".go"), "").unwrap();
     until("the second command is done", || read(&pane.join("marks")).lines().count() == 10);
-    assert_eq!(
-        run("S-c"),
-        "nothing of the last command's output is here (it printed none, or the screen was cleared)\n"
-    );
+    assert_eq!(run("o"), "nothing of the last command's output is here (it printed none, or the screen was cleared)\n");
     // An editor still open when its pane is hung up: the file it was given is a
     // dot-named one of the session, not in its pane's folder, and is removed when the pane's end
     // hangs the editor up.
@@ -1666,47 +1667,6 @@ fn a_shell_that_ends_with_127_closes_its_pane_and_a_command_that_cannot_be_run_s
     fs::rename(&moved, &renamed).unwrap();
     send(&renamed.join("in"), "\r");
     until("the pane that was renamed is gone", || !renamed.exists());
-}
-
-#[test]
-fn the_workspace_chosen_is_told_to_the_viewer_that_is_there_and_no_file_is_made_for_one_that_has_gone() {
-    // `C-b w g`'s picker writes its choice to the FIFO of the viewer that started it. A viewer
-    // that has gone by then (detached, and attached again under another number) has none: the
-    // choice is lost, and no plain file of the FIFO's name is left in the session.
-    let session = Session::new("chosen");
-    let keys = session.0.join(".keys");
-    fs::create_dir_all(session.0.join("main")).unwrap();
-    assert!(
-        Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys")).arg(&keys).ended().success()
-    );
-    // (The key's script is told the viewer's FIFO by a link in its folder, which is gone when the
-    // choice is made: the picker's pane was given the FIFO's own path.)
-    let view = session.0.join(".view.tests0/ctl");
-    fs::create_dir_all(view.parent().unwrap()).unwrap();
-    let path = finderless(&session.0);
-    let choose = || {
-        assert!(session.key(&keys, "C-b.d/w/g", "main", None).env("PATH", &path).ended().success());
-        let _ = fs::remove_dir_all(session.0.join(".view.tests0/1"));
-        let pane = session.0.join("main/1");
-        until("the list is shown", || read(&pane.join("shown/screen")).contains("which (its number or its name)?"));
-        send(&pane.join("in"), "main\r");
-        until("the picker's pane is gone", || !pane.exists());
-    };
-    // A viewer that is there is told (here the test holds its FIFO, and reads it).
-    assert!(Command::new("mkfifo").arg(&view).ended().success());
-    let (mut fifo, mut told) = (fuxix::open(&view, false).unwrap(), String::new());
-    choose();
-    until("the viewer is told", || {
-        let mut bytes = [0; 64];
-        while let Ok(n @ 1..) = fifo.read(&mut bytes) {
-            told.push_str(&String::from_utf8_lossy(&bytes[..n]));
-        }
-        told.ends_with('\n')
-    });
-    assert_eq!(told, "workspace main\n");
-    fs::remove_file(&view).unwrap();
-    choose();
-    assert!(!view.exists(), "a file was made in place of the FIFO of a viewer that has gone");
 }
 
 #[test]
@@ -2056,38 +2016,11 @@ fn viewer(session: &Session, keys: &Path) -> Vec<String> {
     vec![env!("CARGO_BIN_EXE_fux").into(), "view".into(), main.display().to_string(), keys.display().to_string()]
 }
 
-/// A `PATH` of this `fux` and of links, in `dir/.bin`, to the tools the keys' scripts use: no finder
-/// (fzf, sk, fzy) is in it, wherever the tests run, so `.pick` numbers its list.
-fn finderless(dir: &Path) -> String {
-    let bin = dir.join(".bin");
-    fs::create_dir_all(&bin).unwrap();
-    let tools = "sh cat rm awk sed grep head tail tr wc ls ps perl sleep mktemp dirname basename readlink env mv";
-    let links = format!("for tool in {tools}; do ln -sf \"$(command -v $tool)\" \"$0/$tool\" || exit; done");
-    assert!(Command::new("sh").arg("-c").arg(links).arg(&bin).ended().success());
-    format!("{}:{}", Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display(), bin.display())
-}
-
 /// The FIFO of the one viewer of a session (`.view.XXXXXX/ctl`).
 fn view_fifo(session: &Path) -> PathBuf {
     let files = fs::read_dir(session).unwrap().flatten().map(|entry| entry.path());
     let own = files.into_iter().find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".view."));
     own.unwrap().join("ctl")
-}
-
-#[test]
-fn a_name_that_is_a_number_of_no_line_is_chosen_without_a_word_of_complaint() {
-    // With no finder, the list is numbered and a number or a name is asked for. `0` is no line's
-    // number: it is the name of the second line here, and that is all that is said.
-    let folder = Session::new("pickzero");
-    let (path, list) = (finderless(&folder.0), folder.0.join("list"));
-    fs::write(&list, "one\tthe first\n0\tnought\n").unwrap();
-    fs::write(folder.0.join(".typed"), "0\n").unwrap();
-    let mut pick = folder.command("/bin/sh");
-    pick.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys/.pick")).arg(&list).args(["echo", "chose"]);
-    pick.env("PATH", path);
-    let out = pick.run_from(Some(fs::File::open(folder.0.join(".typed")).unwrap()));
-    let (said, wrong) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(said.ends_with("chose 0\n") && wrong.is_empty(), "{said:?} {wrong:?}");
 }
 
 #[test]
@@ -2250,9 +2183,9 @@ fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_wher
 }
 
 #[test]
-fn what_is_typed_right_after_the_new_workspace_key_goes_to_its_shell() {
-    // The new workspace's shell runs by the time the key's script tells the viewer of the workspace:
-    // the viewer keeps what is typed after a key until its script ends, and it is then that shell's.
+fn what_is_typed_right_after_the_new_tab_key_goes_to_its_shell() {
+    // The new tab's shell runs by the time the key's script tells the viewer of the tab: the viewer
+    // keeps what is typed after a key until its script ends, and it is then that shell's.
     let (outer, inner) = (Session::new("nwouter"), Session::new("nwinner"));
     let keys = inner.0.join(".keys");
     let mut start = outer.fux();
@@ -2260,14 +2193,14 @@ fn what_is_typed_right_after_the_new_workspace_key_goes_to_its_shell() {
     let view = outer.started(&mut start);
     until("the first workspace has its shell", || runs(&inner.0.join("main/1")));
     // (The script by itself, as the viewer runs it: `fux` is the one beside the viewer.)
-    let mut script = inner.key(&keys, "C-b.d/w/n", "main", Some(&inner.0.join("main/1")));
+    let mut script = inner.key(&keys, "C-b.d/c", "main", Some(&inner.0.join("main/1")));
     let said = script.env("SHELL", "/bin/sh").run();
-    let state = fact(&inner.0.join("w1/1"), "state");
-    assert_eq!((String::from_utf8_lossy(&said.stdout).as_ref(), state.as_str()), ("workspace w1\n", ""));
+    let state = fact(&inner.0.join("main/2"), "state");
+    assert_eq!((String::from_utf8_lossy(&said.stdout).as_ref(), state.as_str()), ("pane 2\n", ""));
     // And the key with a letter after it in one write (here bound to C-w): the letter is typed to the new shell.
-    fs::copy(keys.join("C-b.d/w/n"), keys.join("C-w")).unwrap();
+    fs::copy(keys.join("C-b.d/c"), keys.join("C-w")).unwrap();
     send(&view.join("in"), "\x17Z");
-    let shell = inner.0.join("w2/1");
+    let shell = inner.0.join("main/3");
     let seen = || {
         format!(
             ": the new shell shows {:?}, the viewer {:?}",
@@ -2450,29 +2383,6 @@ fn what_is_typed_after_a_key_whose_script_makes_the_pane_waits_for_it_though_emp
 }
 
 #[test]
-fn a_new_workspace_key_that_another_got_ahead_of_takes_the_next_name() {
-    // Two viewers' `C-b w n` at once: the name one found free is the other's by the time it makes
-    // the folder. The folder made is the claim, so it takes the next. (The other key is a `mkdir`
-    // put first on PATH here, which makes the folder asked for just before, once.)
-    let session = Session::new("nwrace");
-    let keys = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/keys"));
-    let shim = session.0.join(".bin");
-    fs::create_dir_all(&shim).unwrap();
-    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v mkdir"]).run().stdout).unwrap();
-    let ahead =
-        format!("#!/bin/sh\n[ -e \"$0.done\" ] || {{ : > \"$0.done\"; {0} \"$1\"; }}\nexec {0} \"$@\"\n", real.trim());
-    fs::write(shim.join("mkdir"), ahead).unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(shim.join("mkdir")).ended().success());
-    let bin = Path::new(env!("CARGO_BIN_EXE_fux")).parent().unwrap().display().to_string();
-    let mut script = session.key(&keys, "C-b.d/w/n", "main", None);
-    script.env("PATH", format!("{}:{bin}:{}", shim.display(), std::env::var("PATH").unwrap()));
-    let said = script.env("SHELL", "/bin/sh").run();
-    let (out, wrong) = (String::from_utf8_lossy(&said.stdout), String::from_utf8_lossy(&said.stderr));
-    assert_eq!((out.as_ref(), fact(&session.0.join("w2/1"), "state").as_str()), ("workspace w2\n", ""), "{wrong}");
-    assert!(!session.0.join("w1/1").exists(), "the other key's workspace is the other's");
-}
-
-#[test]
 fn the_blank_lines_a_command_ended_with_are_in_its_output() {
     // `A` and two blank lines, and then the end mark: the screen's text is taken without the blank
     // rows at its end, and the lines up to the end mark are the output's all the same.
@@ -2489,7 +2399,7 @@ fn the_blank_lines_a_command_ended_with_are_in_its_output() {
     let ed = session.root().join("ed");
     fs::write(&ed, "#!/bin/sh\ncat \"$1\" > \"$OUT.new\" && mv \"$OUT.new\" \"$OUT\"\n").unwrap();
     assert!(Command::new("chmod").arg("+x").arg(&ed).ended().success());
-    let mut script = session.key(Path::new(keys), "C-b.d/S-c", "main", Some(&pane));
+    let mut script = session.key(Path::new(keys), "C-b.d/o", "main", Some(&pane));
     let said = script.env("OUT", &out).env("EDITOR", &ed).run();
     let said = String::from_utf8_lossy(&said.stdout).into_owned();
     assert!(said.is_empty() || said.starts_with("pane "), "{said:?}, marks: {:?}", read(&pane.join("marks")));
@@ -2498,10 +2408,9 @@ fn the_blank_lines_a_command_ended_with_are_in_its_output() {
 }
 
 #[test]
-fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hung_up() {
-    // The editor's text and the picker's list are dot-named files of the session, where their key
-    // made them: no script writes a name into a pane's folder. Each is removed by the script that
-    // has it when that ends.
+fn a_text_stays_in_the_session_and_goes_when_its_script_ends_or_is_hung_up() {
+    // The editor's text is a dot-named file of the session, where its key made it: no script writes
+    // a name into a pane's folder. It is removed by the script that has it when that ends.
     let session = Session::new("scratch");
     fs::create_dir_all(session.0.join("pane")).unwrap();
     let script = |name: &str| format!("{}/keys/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -2509,46 +2418,26 @@ fn a_text_and_a_list_stay_in_the_session_and_go_when_their_script_ends_or_is_hun
         fs::write(session.0.join(name), text).unwrap();
         session.0.join(name)
     };
-    let (text, list, typed) =
-        (file(".text.case", "a transcript\n"), file(".pick.case", "a\tpane a\n"), file(".typed", "a\n"));
-    for (name, args) in [
-        (".edit", vec!["--in", text.to_str().unwrap(), "1", "cat"]),
-        (".pick", vec![list.to_str().unwrap(), "echo", "chose"]),
-    ] {
-        let mut helper = session.command("sh");
-        helper.arg(script(name)).args(args);
-        let out = helper.run_from(Some(fs::File::open(&typed).unwrap()));
-        let said = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(said.ends_with(if name == ".edit" { "a transcript\n" } else { "chose a\n" }), "{name}: {out:?}");
-    }
-    assert!(!text.exists() && !list.exists(), "left behind: text {} list {}", text.exists(), list.exists());
+    let text = file(".text.case", "a transcript\n");
+    let mut helper = session.command("sh");
+    helper.arg(script(".edit")).args(["--in", text.to_str().unwrap(), "1", "cat"]);
+    let out = helper.run();
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("a transcript\n"), "{out:?}");
+    assert!(!text.exists(), "the text was left behind");
     assert!(fs::read_dir(session.0.join("pane")).unwrap().next().is_none(), "something was put into the pane's folder");
     // Also when its pane is hung up under it, started as the keys start it (by `.shell`, which the
     // hangup ends first: that is what hangs up the rest): here the holder is killed outright, under
-    // an editor that never ends by itself and under the list's question.
-    let (text, list) = (file(".text.hup", "a transcript\n"), file(".pick.hup", "a\tpane a\n"));
+    // an editor that never ends by itself.
+    let text = file(".text.hup", "a transcript\n");
     let (here, edit) = (session.0.to_str().unwrap(), ["sh", "-c", "echo ed''iting; exec sleep 600", "sh"]);
     let mut edits = session.fux();
     edits.args(["start", "w/edits", "--", "sh", &script(".shell"), here]);
     let edits = session.started(edits.args(["sh", &script(".edit"), "--in", text.to_str().unwrap(), "1"]).args(edit));
-    // (No finder on the list's PATH: it asks, and waits for a line.)
-    let bin = session.0.join(".bin");
-    fs::create_dir_all(&bin).unwrap();
-    let links = "for tool in sh ls rm awk; do ln -s \"$(command -v $tool)\" \"$0/$tool\"; done";
-    assert!(Command::new("sh").arg("-c").arg(links).arg(&bin).ended().success());
-    let mut picks = session.fux();
-    picks.args(["start", "w/picks", "--", "env"]).arg(format!("PATH={}", bin.display()));
-    let picks =
-        session.started(picks.args(["sh", &script(".shell"), here, "sh", &script(".pick")]).arg(&list).arg("echo"));
-    until("the editor and the list are open", || {
-        read(&edits.join("shown/screen")).contains("editing") && read(&picks.join("shown/screen")).contains("which (")
-    });
-    assert!(text.exists() && list.exists());
-    for pane in [&edits, &picks] {
-        let holder = fact(pane, "holder");
-        assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
-    }
-    until("the text and the list are gone", || !text.exists() && !list.exists());
+    until("the editor is open", || read(&edits.join("shown/screen")).contains("editing"));
+    assert!(text.exists());
+    let holder = fact(&edits, "holder");
+    assert!(Command::new("kill").args(["-KILL", &holder]).ended().success());
+    until("the text is gone", || !text.exists());
 }
 
 #[test]
@@ -2832,30 +2721,6 @@ fn hold_refuses_running_without_its_pane_directory_on_stdin() {
 }
 
 #[test]
-fn workspace_prev_next_wrap_skip_invalid_names_and_new_workspace_is_0700() {
-    use std::os::unix::fs::PermissionsExt;
-    let session = Session::new("wswrap");
-    let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys");
-    for name in ["Alpha", "beta", "bad space", "-x"] {
-        fs::create_dir_all(session.0.join(name)).unwrap();
-    }
-    let run = |script: &str, ws: &str| {
-        let out = session.key(&keys, script, ws, None).env("LC_ALL", "en_US.UTF-8").run();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    // Wrapping and skipping invalid directory names (`bad space`, `-x`), in byte order (`Alpha` < `beta`).
-    assert_eq!(run("C-b.d/w/l", "Alpha"), "workspace beta\n");
-    assert_eq!(run("C-b.d/w/l", "beta"), "workspace Alpha\n");
-    assert_eq!(run("C-b.d/w/h", "Alpha"), "workspace beta\n");
-    assert_eq!(run("C-b.d/w/h", "beta"), "workspace Alpha\n");
-    // New workspace folder has mode 0700 like `fux start` creates.
-    let out = session.key(&keys, "C-b.d/w/n", "Alpha", None).env("SHELL", "/bin/sh").run();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let mode = fs::metadata(session.0.join("w1")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o700, "w1 mode was {mode:o}");
-}
-
-#[test]
 fn single_unified_help_serves_humans_and_agents() {
     let bin = env!("CARGO_BIN_EXE_fux");
     let long = Command::new(bin).arg("--help").run();
@@ -3060,8 +2925,8 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
 fn the_prefix_shows_the_menu_in_a_pane_of_its_own_and_runs_the_entry_as_the_keys_script() {
     let (outer, inner) = (Session::new("menuouter"), Session::new("menuinner"));
     let keys = inner.0.join(".keys");
-    // The default prefix key: the menu as `fux lib` installs it.
-    key_script(&keys, "C-b", include_str!("../keys/C-b"));
+    // The menu as `fux lib` installs it, on a prefix of the test's own (the default prefix is the picker).
+    key_script(&keys, "C-b", "#!/bin/sh\nexec \"$(fux lib)/menu\" \"$(readlink keys)/C-b.d\"\n");
     key_script(&keys, "C-b.d/n", "#!/bin/sh\n# next tab\n# group: Tabs\necho next\n");
     key_script(&keys, "C-b.d/x/y", "#!/bin/sh\n# yes\nprintf 'echo by-y\\r' 1<>pane/in\n");
     fs::write(keys.join("C-b.d/x/.about"), "deeper\n# group: More\n").unwrap();
@@ -3098,6 +2963,55 @@ fn the_prefix_shows_the_menu_in_a_pane_of_its_own_and_runs_the_entry_as_the_keys
     send(&view.join("in"), "echo v''v\r");
     until_or("the keys went to the pane", screen, || screen().contains("\nvv\n"));
     assert!(!screen().contains("q"), "{}", screen());
+}
+
+#[test]
+fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
+    // The default keys: C-b shows the picker in a pane of its own, on the tab shown. Enter goes to the
+    // tab chosen, by its name though the name is a number (here `1` is the second tab, not the
+    // first); a key of C-b.d/ runs on the row chosen, typed ahead in one write; esc leaves; and the
+    // picker leaves nothing behind.
+    let (outer, inner) = (Session::new("pickouter"), Session::new("pickinner"));
+    let keys = inner.0.join(".keys");
+    fs::create_dir_all(&inner.0).unwrap();
+    assert!(
+        Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys")).arg(&keys).ended().success()
+    );
+    // (Born in this order: the viewer's order, the picker's numbers.)
+    for name in ["3", "1", "two"] {
+        inner.start(name, &["sh", "-c", &format!("echo i-am-{name}; exec cat")]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let view = outer.start("view", &viewer(&inner, &keys));
+    let screen = || read(&view.join("shown/screen"));
+    // (What the picker says went wrong, in the viewer's home, with the screen.)
+    let log = outer.root().join("home/.cache/fux-keys/picker.log");
+    let seen = || format!("{}\npicker.log: {:?}", screen(), read(&log));
+    let scratch = || {
+        let names = fs::read_dir(&inner.0).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with(".ui.") || name.starts_with(".pick.")).collect::<Vec<_>>()
+    };
+    until("the first tab is shown", || screen().starts_with("i-am-3"));
+    send(&view.join("in"), "\x02");
+    until_or("the picker is drawn", screen, || screen().contains("w tabs 3") && screen().contains("│i-am-3"));
+    assert!(scratch().iter().any(|name| name.starts_with(".ui.")), "{:?}", scratch());
+    send(&view.join("in"), "/1\r");
+    until_or("the tab named 1 is shown", seen, || screen().starts_with("i-am-1"));
+    // One write: the prefix, down (to `two`), x and y. `two` is closed, the tab shown stays.
+    send(&view.join("in"), "\x02\x1b[Bxy");
+    until_or("the row chosen is closed", seen, || !inner.0.join("main/two").exists());
+    until_or("the tab shown is shown again", screen, || screen().starts_with("i-am-1") && !screen().contains("w tabs"));
+    assert!(inner.0.join("main/1").exists() && inner.0.join("main/3").exists());
+    // Esc leaves; no key of the picker's reached the tab.
+    send(&view.join("in"), "\x02");
+    until_or("the picker is drawn again", screen, || screen().contains("w tabs 2"));
+    send(&view.join("in"), "\x1b");
+    until_or(
+        "the picker is gone, and its scratch",
+        || format!("{:?} {}", scratch(), screen()),
+        || scratch().is_empty() && screen().starts_with("i-am-1"),
+    );
+    assert_eq!(read(&inner.0.join("main/1/shown/screen")).trim_end(), "i-am-1");
 }
 
 /// A key's script of a test's own keys: a file `keys/NAME`, run as it is.
@@ -3267,8 +3181,15 @@ fn a_text_whose_marks_cannot_be_written_or_whose_history_cannot_be_read_fails() 
 fn every_key_goes_to_a_pane_a_script_shows_and_the_panes_shown_are_a_stack() {
     let (outer, inner) = (Session::new("shownouter"), Session::new("showninner"));
     let keys = inner.0.join(".keys");
-    key_script(&keys, "C-b", include_str!("../keys/C-b"));
-    key_script(&keys, "C-b.d/C-b", include_str!("../keys/C-b.d/C-b"));
+    for (name, text) in [
+        ("C-b", include_str!("../keys/C-b")),
+        (".picker", include_str!("../keys/.picker")),
+        (".picker.awk", include_str!("../keys/.picker.awk")),
+        (".go", include_str!("../keys/.go")),
+        ("C-b.d/C-b", include_str!("../keys/C-b.d/C-b")),
+    ] {
+        key_script(&keys, name, text);
+    }
     // A script that shows a pane of its own and then another, and waits for the first to end. Each
     // ends at a line typed into it.
     let twice = r#"#!/bin/sh
@@ -3286,12 +3207,12 @@ fux wait "$one" > "$s/.one"; fux wait "$two" > "$s/.two"; rm -rf "$ui"
         names.filter(|name| name.starts_with(".ui.") || name.starts_with(".pick.")).collect::<Vec<_>>()
     };
     until("the tab is shown", || screen().starts_with("i-am-one"));
-    // The prefix twice: the second is the menu's key, and its entry sends one prefix to the tab.
+    // The prefix twice: the second is the picker's key, and its script sends one prefix to the tab.
     send(&view.join("in"), "\x02");
-    until_or("the menu is drawn", screen, || screen().contains("send C-b to the pane"));
+    until_or("the picker is drawn", screen, || screen().contains("C-b send C-b"));
     send(&view.join("in"), "\x02");
     until_or(
-        "the menu is gone",
+        "the picker is gone",
         || format!("{:?}", scratch()),
         || scratch().is_empty() && screen().starts_with("i-am-one"),
     );
