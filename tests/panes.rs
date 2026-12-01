@@ -2987,6 +2987,9 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     }
     let view = outer.start("view", &viewer(&inner, &keys));
     let screen = || read(&view.join("shown/screen"));
+    // (What the picker says went wrong, in the viewer's home, with the screen.)
+    let log = outer.root().join("home/.cache/fux-keys/picker.log");
+    let seen = || format!("{}\npicker.log: {:?}", screen(), read(&log));
     let scratch = || {
         let names = fs::read_dir(&inner.0).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap());
         names.filter(|name| name.starts_with(".ui.") || name.starts_with(".pick.")).collect::<Vec<_>>()
@@ -2996,10 +2999,10 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     until_or("the picker is drawn", screen, || screen().contains("w tabs 3") && screen().contains("│i-am-3"));
     assert!(scratch().iter().any(|name| name.starts_with(".ui.")), "{:?}", scratch());
     send(&view.join("in"), "/1\r");
-    until_or("the tab named 1 is shown", screen, || screen().starts_with("i-am-1"));
+    until_or("the tab named 1 is shown", seen, || screen().starts_with("i-am-1"));
     // One write: the prefix, down (to `two`), x and y. `two` is closed, the tab shown stays.
     send(&view.join("in"), "\x02\x1b[Bxy");
-    until_or("the row chosen is closed", screen, || !inner.0.join("main/two").exists());
+    until_or("the row chosen is closed", seen, || !inner.0.join("main/two").exists());
     until_or("the tab shown is shown again", screen, || screen().starts_with("i-am-1") && !screen().contains("w tabs"));
     assert!(inner.0.join("main/1").exists() && inner.0.join("main/3").exists());
     // Esc leaves; no key of the picker's reached the tab.
