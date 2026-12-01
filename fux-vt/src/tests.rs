@@ -1907,7 +1907,7 @@ fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
 
 #[test]
 fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
-    for codes in ["1;4:3;5;7;8;2;3;9;58:2::1:2:3", "21;6", "4:5;25", "4;4:0;5", "4:2;24;1", "4:9;58:5:7"] {
+    for codes in ["1;4:3;5;7;8;2;3;9;58:2::1:2:3", "21;6", "6;5", "4:5;25", "4;4:0;5", "4:2;24;1", "4:9;58:5:7"] {
         let mut asked = term(4, 1, &format!("\x1b[{codes}m\x1bP$qm\x1b\\"));
         let style = asked.screen.cursor.style;
         let reply = String::from_utf8(asked.take(0).reply).unwrap();
@@ -1920,7 +1920,18 @@ fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
         }
     }
     let style = term(4, 1, "\x1b[4:3;6m").screen.cursor.style;
-    assert_eq!((style.underline, style.blink), (Some(Underline::Curly), Some(Blink::Slow)));
+    assert_eq!((style.underline, style.blink), (Some(Underline::Curly), Some(Blink::Rapid)));
+    // 5 and 6 replace each other; a cell keeps which through `screen.styled` and a replay.
+    for (codes, blink) in [("6;5", Some(Blink::Slow)), ("5;6", Some(Blink::Rapid)), ("6;25", None)] {
+        assert_eq!(term(4, 1, &format!("\x1b[{codes}m")).screen.cursor.style.blink, blink, "{codes}");
+    }
+    let first = term(4, 1, "\x1b[5ma\x1b[6mb\x1b[25mc");
+    let read = Term { screen: files::read_screen(&first.styled(), 4), ..Term::new(4, 1) };
+    let replayed = term(4, 1, &String::from_utf8(first.replay()).unwrap());
+    for t in [&first, &read, &replayed] {
+        let blinks: Vec<_> = (0..3).map(|x| t.screen.cell_at(0, x).unwrap().style.blink).collect();
+        assert_eq!(blinks, [Some(Blink::Slow), Some(Blink::Rapid), None]);
+    }
     let style = term(4, 1, "\x1b[21;5;4:0;25m").screen.cursor.style;
     assert_eq!((style.underline, style.blink), (None, None));
 }

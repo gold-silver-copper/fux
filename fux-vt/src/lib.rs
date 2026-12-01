@@ -2432,8 +2432,8 @@ impl Term {
                     };
                 }
                 24 => style.underline = None,
-                // (6 blinks as 5 does.)
-                5 | 6 => style.blink = Some(Blink::Slow),
+                5 => style.blink = Some(Blink::Slow),
+                6 => style.blink = Some(Blink::Rapid),
                 25 => style.blink = None,
                 1..=9 | 22..=29 => {
                     for (set, bit, reset) in LOOKS {
