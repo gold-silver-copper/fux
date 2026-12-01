@@ -3451,6 +3451,13 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   print `%y` without a zone or a fraction; macOS's `%.9Fm` is `tv_sec.tv_nsec` printed as integers
   (file_cmds `stat.c`), so it loses no nanosecond.
 
+- **D137. A tab is its run, not its name** (the third review of D134). A key script of the picker
+  carries its tab's folder and `run` (FORMAT: which run a folder is) in `.ans`; a question saves
+  them when it opens. The answer is refused if the folder is gone, a link, or another run under
+  the same name, and the wrapper asks again just before it runs the script, after the picker's
+  pane has ended: a name can be closed and started again in between. An empty tab (the workspaces
+  view with no tab shown) still runs on the workspace alone.
+
 ## The old fux3's bugs: which classes are gone
 
 From the seventy-odd reproductions in the notes of 2026-11-18.

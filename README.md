@@ -482,8 +482,10 @@ workspace (if that is another, the viewer is told `workspace NAME` first, so the
 are about it), and one more, `shown`, the tab the viewer showed: `C-b l` goes back to that one
 when the script's tab is of the same workspace (the tab before is kept a workspace each, so `C-b l`
 never goes to another workspace's tab). If `,` renamed the tab shown, the viewer is told its new
-name before the script runs. A key folder's question is about the tab chosen when it opened: if
-that tab has gone when you answer, the corner says so and nothing runs.
+name before the script runs. A key folder's question is about the tab chosen when it opened. A
+script runs only if its tab is still the run it was when chosen (its `run`): closed since, or
+another tab started under its name, nothing runs, and the picker's bottom line says so, or the
+corner if that is found once the picker has gone, just before the script would run.
 So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
 another. A folder is a question of its own keys, its entries' captions in the bottom line, and
 any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The

@@ -30,6 +30,10 @@ went() {
     tab) [ "$2" = "$w" ] || printf 'workspace %s\n' "${2##*/}"; "$k/.go" "=$3" "$2" ;;
   esac
 }
+# runof DIR: its `run` in r (empty: none). still DIR RUN: DIR is that run still, not gone, not a
+# link, not another pane under its name.
+runof() { r=; [ ! -f "$1/run" ] || IFS= read -r r < "$1/run"; }
+still() { [ -n "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] && runof "$1" && [ "$r" = "$2" ]; }
 if [ "$1" = --draw ]; then
   mode=$2 s=$3 w=$4 focus=$5 ans=$6 ui=$7 vctl=$8
   c=${XDG_CACHE_HOME:-$HOME/.cache}/fux-keys
@@ -231,18 +235,22 @@ if [ "$1" = --draw ]; then
   }
   # leave: the viewer is told the shown tab's new name, if it was given one.
   leave() { [ -z "$refocus" ] || go tab "$w" "$refocus"; exit 0; }
-  # script FILE-OR-FOLDER [DIR KEY]: a key script runs (once this has ended) on the chosen tab (or
-  # DIR, KEY: the one chosen when its question opened), or on the one shown where the rows are
-  # workspaces; a folder is a question: its entries, by their keys, of the tab chosen now.
+  # script FILE-OR-FOLDER [DIR KEY RUN]: a key script runs (once this has ended) on the chosen tab, or
+  # on the one shown where the rows are workspaces (or DIR, KEY, RUN: the one when its question
+  # opened); a folder is a question: its entries, by their keys, of the tab chosen now. The tab's
+  # `run` goes with it: the script runs only if that tab is still that run.
   # (The script is told the shown tab's new name, if , gave it one.)
   script() {
-    tgt=${2-$seldir} tkey=${3-$selkey}
+    if [ $# -gt 1 ]; then tgt=$2 tkey=$3 trun=$4
+    else
+      if [ "$mode" = w ]; then tgt=${focus:+$w/$focus} tkey=$focus; else tgt=$seldir tkey=$selkey; fi
+      runof "$tgt"; trun=$r
+    fi
     if [ -d "$1" ]; then
-      sub=$1 sdir=$tgt skey=$tkey prompt=
+      sub=$1 sdir=$tgt skey=$tkey srun=$trun prompt=
       for f in "$1"/*; do [ -e "$f" ] && caption "$f" && prompt="$prompt${prompt:+ · }${f##*/} $cap"; done
       caption "$1"; prompt="$cap $prompt · any other key: nothing"
-    elif [ -f "$1" ]; then
-      if [ "$mode" = w ]; then go run "$1" "${focus:+$w/$focus}" "$refocus"; else go run "$1" "$tgt" "$refocus"; fi
+    elif [ -f "$1" ]; then go run "$1" "$tgt" "$refocus" "$trun"
     else msg="C-b $NS: no key script (${1%/*}/$NS)"; fi
   }
   # act close|clean|rename: what a question was asked of, once answered. Close and rename are of the
@@ -291,7 +299,7 @@ if [ "$1" = --draw ]; then
   trap 'exit 1' HUP INT TERM
   stty raw -echo min 0 time 2
   printf '%s[?25l' "$e"
-  op= filter= filtering= selkey= prompt= pact= ptext= pdir= pkey= pnames= msg= tick=0 seldir= count=0 refocus= renamed= sub= sdir= skey= pend= lib=
+  op= filter= filtering= selkey= prompt= pact= ptext= pdir= pkey= pnames= msg= tick=0 seldir= count=0 refocus= renamed= sub= sdir= skey= srun= pend= lib=
   # (The tabs first, at once; the workspaces when they are asked for, or once you pause.)
   tabs; [ "$mode" = w ] && workspaces
   while :; do
@@ -310,8 +318,8 @@ if [ "$1" = --draw ]; then
       # A folder's question: a key of its entries runs it, any other key closes it.
       f=$sub/$N sub= prompt=
       if [ -n "$N" ] && [ -e "$f" ]; then
-        if [ "$mode" != w ] && { [ ! -d "$sdir" ] || [ -L "$sdir" ]; }; then msg="tab $skey is gone"
-        else script "$f" "$sdir" "$skey"; fi
+        if [ -n "$sdir" ] && ! still "$sdir" "$srun"; then msg="tab $skey is gone"
+        else script "$f" "$sdir" "$skey" "$srun"; fi
       fi
       continue
     fi
@@ -417,7 +425,7 @@ i=0
 while [ $i -lt 100 ] && ! grep -q '[^ ]' "$p/shown/screen" 2> /dev/null; do sleep 0.01; i=$((i + 1)); done
 printf 'show %s\n' "$p"
 fux wait "$p" > /dev/null
-what= a= b= rf=; { read -r what; IFS= read -r a; IFS= read -r b; IFS= read -r rf; } < "$ans"
+what= a= b= rf= rn=; { read -r what; IFS= read -r a; IFS= read -r b; IFS= read -r rf; read -r rn; } < "$ans"
 # (The pane's folder goes a tenth of a second after its holder: removed at once, it may go in the
 # middle of the one frame the viewer began while the holder lived, which then draws it as nothing,
 # a blank frame. Any frame begun after sees that the pane has ended, and draws no more of it.)
@@ -429,13 +437,16 @@ case $what in
     # A key script, run as the viewer runs one, but on the chosen tab: in a folder of its own beside
     # this one (in the viewer's), whose `pane` is that tab, `workspace` the tab's, and `shown` the
     # tab the viewer showed. The viewer is told that workspace first, if it is another: what the
-    # script tells it (`pane N`) is of that workspace.
+    # script tells it (`pane N`) is of that workspace. (With no tab, `workspace` is the shown one.)
+    # The tab must still be the run it was when chosen (closed since, or another under its name:
+    # nothing runs, and the corner says so), asked here, just before the script runs.
     run=$(mktemp -d "${PWD%/*}/.pick.XXXXXX") || exit 1
     # (The shown tab renamed with , : the viewer is told its new name, and it is the one shown.)
     case $rf in '' | -* | .* | *[!A-Za-z0-9._-]*) ;; *) [ -d "$w/$rf" ] && focus=$rf && printf 'pane %s\n' "$rf" ;; esac
     for l in session keys ctl; do ln -s "$(readlink "$l")" "$run/$l"; done
     [ -z "$focus" ] || ln -s "$w/$focus" "$run/shown"
-    if [ -n "$b" ] && [ -d "$b" ]; then
+    if [ -n "$b" ]; then
+      still "$b" "$rn" || { printf 'tab %s is gone: nothing ran\n' "${b##*/}"; exit 0; }
       ln -s "$b" "$run/pane"; ln -s "${b%/*}" "$run/workspace"
       x=${b%/*}; [ "$x" = "$w" ] || printf 'workspace %s\n' "${x##*/}"
     else ln -s "$w" "$run/workspace"; fi
