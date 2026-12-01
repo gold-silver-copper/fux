@@ -510,12 +510,12 @@ def t_sizes():
         f.write("\t".join(["a", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "-", "-", "-"]) + "\n")
     env = dict(os.environ, ROWS=rows, IN=f"{S}/main", MODE="t", COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C",
                PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main", NT="1")
-    out = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env,
-                         capture_output=True).stdout.decode("utf-8", "replace")
-    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out).split("\r\n")
+    r = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env, capture_output=True)
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout.decode("utf-8", "replace")).split("\r\n")
     cols = [sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in l) for l in out]
-    check(len(out) <= 6 and max(cols) <= 20, "20×6: the fallback is 6 lines or fewer, none over 20 columns",
-          f"{len(out)} lines, widths {cols}")
+    check(r.returncode == 0 and any("bigger window" in l for l in out) and len(out) <= 6 and max(cols) <= 20,
+          "20×6: the fallback alone is drawn, 6 lines or fewer, none over 20 columns",
+          f"exit {r.returncode}, {len(out)} lines, widths {cols}, {out}, stderr {r.stderr.decode('utf-8', 'replace')!r}")
     v.picker_gone()
     v.close()
     # The terminal resized while the picker is open: the next frames are of the new size.
