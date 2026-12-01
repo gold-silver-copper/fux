@@ -16,7 +16,6 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
       - run: cargo build --release --locked
-      - run: sh tools/picker/diag.sh || true
       - name: no dependencies but the three crates
         run: test "$(grep '^name = ' Cargo.lock | tr -d '\n')" = 'name = "fux"name = "fux-vt"name = "fuxix"'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
