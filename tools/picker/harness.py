@@ -361,6 +361,12 @@ def t_commands():
     v = Viewer("main", 120, 30)
     v.keys("cb", "1")
     until(lambda: v.shown() == "main/one")
+    # n counts from the row chosen; l then goes back to the tab shown before, not the row chosen.
+    v.open()
+    v.keys("down", "n")
+    check(until(lambda: v.shown() == "main/three", 3), "↓ n goes to the tab after the row chosen", str(v.shown()))
+    v.keys("cb", "l")
+    check(until(lambda: v.shown() == "main/one", 3), "and C-b l goes back to the tab shown before", str(v.shown()))
     # x y on the row chosen, not the tab shown.
     v.open()
     v.keys("down", "down", "x", "y")
@@ -399,14 +405,29 @@ def t_commands():
     v.close()
 
 
+def choose(v, name):
+    """Moves to the row of NAME in the list shown."""
+    v.keys("home")
+    for _ in range(8):
+        if any(l.startswith("▌") and name in l for l in v.screen()):
+            return True
+        v.keys("down")
+    return False
+
+
 def t_workspaces():
     clean()
     tab("main", "m1")
+    tab("main", "m2")
     tab("alpha", "a1")
     tab("alpha", "a2")
+    tab("alpha", "a3", busy=True)
     for i in range(3):
         tab(f"dead{i}", "x", ends=True)
     time.sleep(0.5)
+    # (An ended workspace with a notice not seen is shown, and is ended all the same: C-d removes it.)
+    with open(f"{S}/dead2/x/notice", "w") as f:
+        f.write("7 done\n")
     v = Viewer("main", 120, 30)
     t0 = time.time()
     v.open("s")
@@ -421,6 +442,14 @@ def t_workspaces():
     check(until(lambda: any("a1" in l for l in v.screen()), 2), "→ shows a workspace's tabs")
     v.keys("/", "a", "2", "enter")
     check(until(lambda: v.shown() == "alpha/a2", 3), "and enter goes there", str(v.shown()))
+    # A key on a tab of another workspace acts there, and the viewer shows it.
+    v.open("s")
+    until(lambda: any("main" in l for l in v.screen()), 3)
+    choose(v, "main")
+    v.keys("right")
+    until(lambda: any("m2" in l for l in v.screen()), 2)
+    v.keys("home", "n")
+    check(until(lambda: v.shown() == "main/m2", 3), "n on a tab of another workspace goes to the next one there", str(v.shown()))
     v.open("s")
     v.keys("cd")
     check(until(lambda: any("remove the 3 ended" in l for l in v.screen()), 2), "C-d asks to remove the 3 ended")
@@ -429,6 +458,14 @@ def t_workspaces():
     left = sorted(os.listdir(S))
     check(gone and os.path.exists(f"{S}/alpha") and os.path.exists(f"{S}/main"), "y removes them, and only them",
           f"left: {left}; their holders: " + str({f"dead{i}": [(h, alive(h)) for h in holders(f'{S}/dead{i}')] for i in range(3)}))
+    # x y on a workspace that runs (a busy tab): its panes closed, their holders gone, its folder too.
+    hs = holders(f"{S}/alpha")
+    choose(v, "alpha")
+    v.keys("x", "y")
+    check(until(lambda: not os.path.exists(f"{S}/alpha") and not any(alive(h) for h in hs)
+                and any("closed workspace alpha" in l for l in v.screen()), 4),
+          "x y closes a workspace that runs: its holders and its folder go",
+          f"left: {sorted(os.listdir(S))}; holders alive: {[h for h in hs if alive(h)]}")
     v.keys("esc")
     v.picker_gone()
     frames(v, t0, "the workspaces")
@@ -449,6 +486,15 @@ def t_sizes():
         v.picker_gone()
         frames(v, t0, f"{w}×{h}")
         v.close()
+    # Smaller than the frame: drawn at the real size, a line of the chosen tab, nothing wider.
+    v = Viewer("main", 20, 6)
+    v.keys("cb")
+    ok = until(lambda: any("bigger window" in l for l in v.screen()), 3)
+    sc = v.screen()
+    check(ok and len(sc) <= 6 and all(len(l) <= 20 for l in sc), "20×6: a frame that fits", str(sc))
+    v.keys("esc")
+    v.picker_gone()
+    v.close()
     # The terminal resized while the picker is open: the next frames are of the new size.
     v = Viewer("main", 120, 30)
     v.open()
