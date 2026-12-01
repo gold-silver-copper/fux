@@ -21,31 +21,45 @@ fn terminal_mode_and_focus_reports_are_not_keys() {
 #[test]
 fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
     use crate::view::{Probe, Reply, reply};
-    // Fifty turns while one set waits: asked once more after it, and no more.
+    use std::time::{Duration, Instant};
+    // Fifty turns while one set waits: asked once more when it is over, and no more. Its deadline ends it as
+    // its device attributes do, once.
     let mut probe = Probe::default();
     assert_eq!((0..50).filter(|_| probe.ask()).count(), 1);
-    assert!(probe.answered() && probe.asking());
-    assert!(!probe.answered() && !probe.asking());
-    let st = b"\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;#fff\x07";
-    for (bytes, whole, is) in [
-        // The first end, ST before a BEL; then BEL.
-        (&st[..], false, Reply::Taken(25, Some(&b"10;rgb:0000/0000/0000"[..]))),
-        (&st[26..], false, Reply::Taken(10, Some(&b"11;#fff"[..]))),
-        // Cut short: what could begin an answer is dropped, the key after it and DA1 are keys.
-        (b"\x1b]11;rgb:ff/y\x1b[?62;22c", false, Reply::Taken(12, None)),
-        (b"\x1b]4;1;rgb:ff\x1b[A", false, Reply::Taken(12, None)),
-        // It waits while it may yet be one, and only for the moment a lone ESC waits.
-        (b"\x1b]11;rgb:ff/", false, Reply::Wait),
-        (b"\x1b]11;rgb:ff/\x1b", false, Reply::Wait),
-        (b"\x1b]11;rgb:ff/", true, Reply::Taken(12, None)),
-        (b"\x1b]1", false, Reply::Wait),
-        // Alt-] and a key; no answer about another OSC; one too long.
-        (b"\x1b]xy", false, Reply::Key),
-        (b"\x1b]1", true, Reply::Key),
-        (b"\x1b]12;rgb:0/0/0\x07", false, Reply::Key),
-        (&[&b"\x1b]11;rgb:"[..], &[b'0'; 70], b"\x07"].concat(), false, Reply::Taken(62, None)),
+    assert!(probe.over(false, Instant::now()).is_none());
+    assert!(probe.over(false, Instant::now() + Duration::from_secs(11)).is_some_and(|(_, again)| again));
+    assert!(probe.over(true, Instant::now()).is_some_and(|(_, again)| !again));
+    assert!(probe.over(true, Instant::now()).is_none());
+    let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
+    let with = |more: &[u8]| [&answer[..], more].concat();
+    for (bytes, whole, late, is) in [
+        // Whole, BEL or ST, the first end theirs; `#` forms too; and palette numbers to 255.
+        (with(b"\x1b\\x\x07"), false, false, Reply::Taken(25, Some(&answer[2..]))),
+        (b"\x1b]10;#fff\x07".to_vec(), false, false, Reply::Taken(10, Some(&b"10;#fff"[..]))),
+        (b"\x1b]4;255;rgb:0/0/0\x07".to_vec(), false, false, Reply::Taken(18, Some(&b"4;255;rgb:0/0/0"[..]))),
+        // Begun, it waits for its end whatever the time between its bytes, the end's ESC alone too, to its deadline.
+        (b"\x1b]11;".to_vec(), true, false, Reply::Begun),
+        (b"\x1b]11;rgb:ffff/".to_vec(), true, false, Reply::Begun),
+        (with(b"\x1b"), true, false, Reply::Begun),
+        (with(b"\x1b"), true, true, Reply::Taken(24, None)),
+        // The first byte that cannot go on with it, and those after, are keys: a fifth digit, a fourth part,
+        // an end too soon, another ESC, a sixth `#` digit that is no `#` form's.
+        (with(b"x\x07"), false, false, Reply::Taken(23, None)),
+        (with(b"a\x1b[?62;22c"), false, false, Reply::Taken(23, None)),
+        (with(b"/0\x07"), false, false, Reply::Taken(23, None)),
+        (b"\x1b]11;rgb:ff/\x07".to_vec(), false, false, Reply::Taken(12, None)),
+        (with(b"\x1b[A"), false, false, Reply::Taken(23, None)),
+        (b"\x1b]11;#1234567890123\x07".to_vec(), false, false, Reply::Taken(18, None)),
+        (b"\x1b]11;#12345\x07".to_vec(), false, false, Reply::Taken(11, None)),
+        // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
+        (b"\x1b]4;25".to_vec(), false, false, Reply::Maybe),
+        (b"\x1b]4;25".to_vec(), true, false, Reply::Key),
+        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), false, false, Reply::Key),
+        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), false, false, Reply::Key),
+        (b"\x1b]xy".to_vec(), false, false, Reply::Key),
+        (b"\x1b".to_vec(), false, false, Reply::Key),
     ] {
-        assert_eq!(reply(bytes, whole), is, "{:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(reply(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
     }
 }
 

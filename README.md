@@ -337,20 +337,27 @@ The pane has one set of colours for its main and its alternate screen: the
 is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
 program did not set is the outer terminal's. A viewer asks its terminal at its start for the
 default foreground and background and palette 0 to 15, then the device attributes (`CSI c`),
-whose answer ends the wait (10 seconds at most); it asks the same again when the terminal says
-its theme turned (mode 2031, which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other),
-one set at a time (a turn while one waits is asked once after it). Once the answers are in, it
-tells the pane it shows with `colours` on its `ctl`, when it shows it and again when they
-change; `-` for each the terminal did not answer, so a pane shown on a terminal that answered
-none is told no colour, whatever another viewer told it before. As with the size, the last
+whose answer ends the wait (10 seconds at most: then the set is over all the same); it asks the
+same again when the terminal says its theme turned (mode 2031, which the viewer turns on:
+`CSI ? 997 ; 1 n` or `; 2 n`, no other), one set at a time (a turn while one waits is asked once
+after it is over). Once the first set is over, it tells the pane it shows with `colours` on its
+`ctl` what the last set over was answered, when it shows it and again when a set gives others;
+`-` for each that set was not answered, so a pane shown on a terminal that answered none is told
+no colour, whatever another viewer or an earlier set told it before. As with the size, the last
 viewer to show a pane is the one it hears. A pane no viewer showed yet, or one shown on a
 terminal that answers none, is told nothing (palette 16 to 255: xterm's), and a program that
-waits for an answer with `CSI c` after its question goes on. The terminal's answers are never
-keys: one that comes late (after the device attributes, or the 10 seconds) is still read as an
-answer; one cut short (`ESC ] 11;rgb:ff/`, then a key) is dropped up to the first byte that
-cannot be in one, and what follows is keys; one not whole when the terminal sends nothing more
-for a moment, as with a lone ESC, is dropped; and `ESC ]` followed by anything but `4;`, `10;`
-or `11;` is Alt-] and that. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+waits for an answer with `CSI c` after its question goes on. An answer is begun by
+`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255) and is `rgb:` and three parts of 1 to 4 hex digits
+parted by `/`, or `#` and 3, 6, 9 or 12 hex digits, then BEL or `ESC \`. Begun, it is never keys:
+it waits for its end however slowly its bytes come, for 10 seconds at most, and is then dropped.
+The first byte that cannot go on with it (`x` after `rgb:ffff/ffff/ffff`, a fifth digit, BEL
+after `rgb:ff/`, an ESC but that of `ESC \`) ends it: what came before is dropped, and that byte
+and what follows are keys. One that comes when no set waits (after the device attributes, or the
+10 seconds) is taken and not used. What may still become a beginning (`ESC ] 1`) waits only as a
+lone ESC does, a moment, else it is keys: `ESC ]` followed by anything else is Alt-] and that. An
+ESC that comes just before an answer or the terminal's report (the device attributes, 997, a
+mode, focus, the mouse) is the Escape key, and a lone ESC is the Escape key after that moment,
+whatever the viewer waits for. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 
@@ -403,7 +410,7 @@ pane's name (above) and that have a valid `run`, in birth order (the time of `ru
 name. It shows one of them at a time on the whole terminal, and asks that pane, through its
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
 changes or another pane is shown; a hidden pane keeps its size. When it shows a pane, once its
-terminal has answered, and whenever they change, it tells the pane its terminal's colours (`colours`, `-` for each not answered). Which tab has the focus is
+first set of questions about its terminal's colours is over, and whenever a later set gives others, it tells the pane those colours (`colours`, `-` for each that set was not answered). Which tab has the focus is
 the viewer's own: two viewers of one workspace choose apart, and the last of them to ask
 sets a pane's size. A viewer starts on the first tab. A new pane is not shown until a script
 says `pane NAME`; when the tab shown goes, the next is shown, else the last; with no tab at

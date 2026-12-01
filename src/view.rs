@@ -29,6 +29,9 @@ const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long the start of an escape sequence waits for the rest of it: after that an ESC by
 /// itself is the Escape key.
 const ESCAPE_WAIT: Duration = Duration::from_millis(4);
+/// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
+/// begun waits for its end.
+const PROBE_WAIT: Duration = Duration::from_secs(10);
 /// For how long after a key went to a pane its echo is looked for every millisecond.
 const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
@@ -113,10 +116,12 @@ struct View {
     /// The pane drawn last, and what is known of it.
     pane: (PathBuf, Pane, Option<Folder>),
     message: String,
-    /// While waiting for the device attributes reply, even a lone ESC may start an answer.
+    /// The questions about the terminal's colours that wait for their answers.
     asking: Probe,
-    /// The terminal's colours, as far as it answered.
-    colours: Colours,
+    /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
+    colours: Option<Colours>,
+    /// Since when the terminal's answer about a colour at the start of `carry` was begun.
+    answer: Option<Instant>,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
@@ -223,7 +228,8 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     let mut view = View {
         session,
         workspace,
-        asking: Probe { since: Some(Instant::now()), again: false },
+        asking: Probe { since: Some(Instant::now()), ..Probe::default() },
+        answer: None,
         keys,
         tty,
         out,
@@ -239,7 +245,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         pane: (PathBuf::new(), Pane::default(), None),
         message: String::new(),
         down: Vec::new(),
-        colours: Colours::default(),
+        colours: None,
         joins: None,
         told_focus: None,
         notices: HashMap::new(),
@@ -307,6 +313,7 @@ impl View {
                     Some(line) => self.command(line),
                 }
             }
+            self.probed(false);
             if self.frame()? || n > 0 {
                 active = Instant::now();
             }
@@ -475,6 +482,7 @@ impl View {
         // (And a key still down in the pane that had them is let go there, before what comes
         // of it now is looked at.)
         self.leave(has.as_deref());
+        let since = self.answer.take();
         let mut at = 0;
         while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if let Some(marked) = self.pasting {
@@ -495,9 +503,13 @@ impl View {
                 continue;
             }
             // The terminal's answer about a colour, whenever it comes, is no key.
-            match reply(rest, whole) {
+            match reply(rest, whole, at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT)) {
                 Reply::Key => {}
-                Reply::Wait => break,
+                Reply::Maybe => break,
+                Reply::Begun => {
+                    self.answer = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+                    break;
+                }
                 Reply::Taken(length, answer) => {
                     if let Some(answer) = answer {
                         self.heard(answer);
@@ -506,7 +518,9 @@ impl View {
                     continue;
                 }
             }
-            let Some((length, name, event)) = keys::next(rest, whole && !self.asking.asking()) else {
+            // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself.
+            let alone = rest.starts_with(b"\x1b\x1b") && rest.get(1..).is_some_and(|after| reported(after, whole));
+            let Some((length, name, event)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
                 break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
@@ -520,11 +534,7 @@ impl View {
                 }
                 ("mouse", report) => self.mouse(report, has.as_deref()),
                 // (It was asked last: its answer ends the wait for the one about mode 2027.)
-                ("terminal", _) => {
-                    if self.asking.answered() {
-                        self.write(questions());
-                    }
-                }
+                ("terminal", _) => self.probed(true),
                 // The window's own focus: for the pane shown, if it asked to be told.
                 ("focus", way) => {
                     self.window = way == "I";
@@ -560,11 +570,25 @@ impl View {
         self.send();
     }
 
-    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15); passes over
-    /// anything else (the text between `ESC ]` and its end).
+    /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
+    /// at its deadline: its answers are the terminal's colours, and a set asked meanwhile is asked now.
+    fn probed(&mut self, answered: bool) {
+        if let Some((colours, again)) = self.asking.over(answered, Instant::now()) {
+            self.colours = Some(colours);
+            if again {
+                self.write(questions());
+            }
+        }
+    }
+
+    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15) for the set of
+    /// questions that waits; passes over anything else, and any answer when none waits.
     fn heard(&mut self, answer: &[u8]) {
         let text = String::from_utf8_lossy(answer);
-        let colours = &mut self.colours;
+        if self.asking.since.is_none() {
+            return;
+        }
+        let colours = &mut self.asking.heard;
         let slot = match text.split_once(';') {
             Some(("10", value)) => Some((&mut colours.foreground, value)),
             Some(("11", value)) => Some((&mut colours.background, value)),
@@ -830,9 +854,9 @@ impl View {
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
         // writing, a pane is as it was last read.)
         let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
-        // The pane shown is told this terminal's colours (all `-` when it answered none) once its answers are
-        // in, and again when they change: as with its size, the last viewer to show a pane is the one it hears.
-        let colours = (!self.asking.asking()).then(|| told(&self.colours));
+        // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
+        // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
+        let colours = self.colours.as_ref().map(told);
         if held
             && let Some(line) = colours.as_ref().filter(|_| self.pane.1.colours != colours)
             && matches!(send_to(&directory.join("ctl"), line.as_bytes()), Ok(n) if n == line.len())
@@ -1117,89 +1141,124 @@ fn questions() -> String {
     format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[c")
 }
 
-/// The viewer's questions about its terminal's colours: since when they wait for their answers
-/// (until the device attributes', or 10 s), and whether they are to be asked again then. One set
-/// waits at a time, and one more at most after it.
+/// The viewer's questions about its terminal's colours: since when a set waits for its answers (until
+/// the device attributes', or `PROBE_WAIT`), whether it is to be asked again then, and the answers it
+/// heard so far. One set waits at a time, and one more at most after it. (A device attributes' answer
+/// that comes after its own set's deadline ends the set that waits then, if one does.)
 #[derive(Default)]
 pub(crate) struct Probe {
     since: Option<Instant>,
     again: bool,
+    heard: Colours,
 }
 
 impl Probe {
-    pub(crate) fn asking(&self) -> bool {
-        self.since.is_some_and(|since| since.elapsed() < Duration::from_secs(10))
-    }
-
-    /// Whether the questions are to be asked now: not while they wait (then once more after).
+    /// Whether the questions are to be asked now: not while a set waits (then once more after it).
     pub(crate) fn ask(&mut self) -> bool {
-        self.again = self.asking();
+        self.again = self.since.is_some();
         if !self.again {
-            self.since = Some(Instant::now());
+            *self = Probe { since: Some(Instant::now()), ..Probe::default() };
         }
         !self.again
     }
 
-    /// Their answers are in: whether the questions are to be asked again now.
-    pub(crate) fn answered(&mut self) -> bool {
+    /// The set that waits is over if its device attributes' answer came (`answered`) or its deadline is past
+    /// `now`: its answers, once, and whether the questions were asked again (`ask`).
+    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, bool)> {
+        self.since.filter(|since| answered || now.duration_since(*since) >= PROBE_WAIT)?;
         self.since = None;
-        std::mem::take(&mut self.again) && self.ask()
+        let heard = std::mem::take(&mut self.heard);
+        Some((heard, std::mem::take(&mut self.again) && self.ask()))
     }
 }
 
-/// What the start of the terminal's bytes is to the viewer: no answer about a colour (a key, then),
-/// one that may be when more has come, or so many bytes taken: an answer (the text between `ESC ]`
-/// and its end), or the start of one that turned out to be none, which is dropped.
+/// What the start of the terminal's bytes is to the viewer: no answer about a colour (a key, then);
+/// what may begin one if more comes at once; one begun, which waits for its end; or so many bytes
+/// taken: a whole answer (the text between `ESC ]` and its end), or one begun that turned out none.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Reply<'a> {
     Key,
-    Wait,
+    Maybe,
+    Begun,
     Taken(usize, Option<&'a [u8]>),
 }
 
-/// The terminal's answer about a colour at the start of `bytes`: `ESC ] 10;`, `11;` or `4;`, then
-/// up to the first BEL or ESC (an OSC has none in it), which is its end if it is BEL or ST and the
-/// answer is 64 bytes at most. Else it is none: of its bytes, those that could begin one (`10;C`,
-/// `11;C`, `4;N;C`, C as `rgb:…` or `#…`) are dropped, and what follows is keys; it waits for more
-/// only while it could still be one and the terminal sent nothing more for a moment (`whole`).
-/// (`ESC ]` and a key that goes on otherwise is Alt-] and that key.)
-pub(crate) fn reply(bytes: &[u8], whole: bool) -> Reply<'_> {
-    const STARTS: [&[u8]; 3] = [b"\x1b]10;", b"\x1b]11;", b"\x1b]4;"];
-    const MOST: usize = 64 - 4;
-    if !STARTS.iter().any(|start| bytes.starts_with(start)) {
-        let part = bytes.len() > 1 && STARTS.iter().any(|start| start.starts_with(bytes));
-        return if part && !whole { Reply::Wait } else { Reply::Key };
+/// The terminal's answer about a colour at the start of `bytes`. It is begun by `ESC ] 10;`, `11;` or
+/// `4;N;` (N 0 to 255); before that, what may still become such waits for more only while the terminal
+/// sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end
+/// however its bytes come, to its deadline (`late`: past it, it is dropped): `rgb:` and three parts of 1 to
+/// 4 hex digits parted by `/`, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first byte that
+/// cannot go on with it ends it: what came before is dropped, and that byte and those after it are keys.
+pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
+    let Some(text) = bytes.strip_prefix(b"\x1b]") else { return Reply::Key };
+    let start = match head(text) {
+        Ok(start) => start,
+        Err(maybe) => return if maybe && !whole { Reply::Maybe } else { Reply::Key },
+    };
+    let rest = text.get(start..).unwrap_or_default();
+    let fits = (0..rest.len()).find(|&k| value(rest.get(..=k).unwrap_or_default()) == Fit::No).unwrap_or(rest.len());
+    let (answer, at) = (text.get(..start + fits), 2 + start + fits);
+    match (value(rest.get(..fits).unwrap_or_default()), rest.get(fits), rest.get(fits + 1)) {
+        (Fit::Whole, Some(0x07), _) => Reply::Taken(at + 1, answer),
+        (Fit::Whole, Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
+        (Fit::Whole, Some(0x1b), None) | (_, None, _) if !late => Reply::Begun,
+        (Fit::Whole, Some(0x1b), None) | (_, None, _) => Reply::Taken(bytes.len(), None),
+        _ => Reply::Taken(at, None),
     }
-    let text = bytes.get(2..).unwrap_or_default();
-    let end = text.iter().position(|b| matches!(b, 0x07 | 0x1b)).unwrap_or(text.len());
-    match (text.get(end), text.get(end + 1)) {
-        (Some(0x07), _) if end <= MOST => return Reply::Taken(2 + end + 1, text.get(..end)),
-        (Some(_), Some(b'\\')) if end <= MOST => return Reply::Taken(2 + end + 2, text.get(..end)),
-        _ => {}
-    }
-    let fits = (0..=end.min(MOST)).rev().find(|&k| could_be(text.get(..k).unwrap_or_default())).unwrap_or(0);
-    let ended = end < text.len() && (text.get(end) == Some(&0x07) || end + 1 < text.len());
-    if fits == end && end <= MOST && !ended && !whole { Reply::Wait } else { Reply::Taken(2 + fits, None) }
 }
 
-/// Whether `text` begins an answer about a colour, as `reply` says one is.
-fn could_be(text: &[u8]) -> bool {
-    let value = match text.strip_prefix(b"4;") {
-        Some(rest) => {
-            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            match rest.get(digits..) {
-                Some([b';', value @ ..]) if (1..=2).contains(&digits) => value,
-                _ => return digits <= 2 && digits == rest.len(),
-            }
-        }
-        None => text.get(3..).unwrap_or_default(),
+/// The length of what begins an answer at the start of `text`; else whether it may yet.
+fn head(text: &[u8]) -> Result<usize, bool> {
+    const HEADS: [&[u8]; 3] = [b"10;", b"11;", b"4;"];
+    let Some(rest) = text.strip_prefix(b"4;") else {
+        return HEADS
+            .iter()
+            .take(2)
+            .find(|head| text.starts_with(head))
+            .map(|head| head.len())
+            .ok_or_else(|| HEADS.iter().any(|head| head.starts_with(text)));
     };
-    let hex = |text: &[u8], or: &[u8]| text.iter().all(|b| b.is_ascii_hexdigit() || or.contains(b));
-    match (value.strip_prefix(b"rgb:"), value.strip_prefix(b"#")) {
-        (Some(parts), _) => hex(parts, b"/"),
-        (_, Some(digits)) => hex(digits, b""),
-        _ => b"rgb:".starts_with(value),
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let number = std::str::from_utf8(rest.get(..digits).unwrap_or_default()).ok().and_then(|n| n.parse::<u8>().ok());
+    match (number.filter(|_| digits <= 3), rest.get(digits)) {
+        (Some(_), Some(b';')) => Ok(2 + digits + 1),
+        (number, None) => Err(digits == 0 || number.is_some()),
+        _ => Err(false),
     }
+}
+
+/// How the text after an answer's head stands to a colour, as `reply` reads one.
+#[derive(PartialEq)]
+enum Fit {
+    No,
+    Part,
+    Whole,
+}
+
+fn value(text: &[u8]) -> Fit {
+    let hex = |part: &[u8], most: usize| part.len() <= most && part.iter().all(u8::is_ascii_hexdigit);
+    let (fits, whole) = match (text.strip_prefix(b"rgb:"), text.strip_prefix(b"#")) {
+        (Some(parts), _) => {
+            let parts: Vec<&[u8]> = parts.split(|&b| b == b'/').collect();
+            let fits = parts.len() <= 3 && parts.iter().all(|part| hex(part, 4));
+            let full = parts.iter().rev().skip(1).all(|part| !part.is_empty());
+            (fits && full, parts.len() == 3 && parts.last().is_some_and(|part| !part.is_empty()))
+        }
+        (_, Some(digits)) => (hex(digits, 12), !digits.is_empty() && digits.len() % 3 == 0),
+        _ => (b"rgb:".starts_with(text), false),
+    };
+    match (fits, whole) {
+        (false, _) => Fit::No,
+        (_, false) => Fit::Part,
+        _ => Fit::Whole,
+    }
+}
+
+/// Whether `bytes` begin with the terminal's own words: an answer about a colour (or what may become one), or a
+/// report (the device attributes, its theme, a mode, its window's focus, the mouse).
+fn reported(bytes: &[u8], whole: bool) -> bool {
+    let report = |name: &str| ["terminal:", "theme:", "mode:", "focus:", "mouse:"].iter().any(|r| name.starts_with(r));
+    reply(bytes, whole, false) != Reply::Key || keys::next(bytes, whole).is_some_and(|(_, name, _)| report(&name))
 }
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to

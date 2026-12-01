@@ -2205,32 +2205,90 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
     let mut told =
         "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
     until("the pane is told the colours", || screen().contains(&told));
-    // What the terminal sends, each in one write: answers (whenever they come, the first end theirs), answers
-    // cut short, Alt-], 997 that is no theme and a burst of them. Each key reaches the pane in order, and at
-    // once: not held for a probe (10 s), and no answer with it.
+    // What the terminal sends, each in one write unless parted (50 ms between): answers (whenever they come,
+    // however slowly, the first end theirs), answers cut short (the first byte that cannot go on with one is
+    // a key), an Escape just before an answer or a report, Alt-], 997 that is no theme and a burst of them.
+    // Each key reaches the pane in order, and at once: not held for a probe (10 s), and no answer with it.
     let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
     let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
+    let answer = "\x1b]11;rgb:ffff/ffff/ffff";
     for (sent, shown) in [
-        ("\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;rgb:ffff/ffff/f0f0\x07", "x"),
-        ("\x1b]11;rgb:ff/y\x1b[?62;22c", "y"),
-        ("\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07", "^G"),
-        ("\x1b]xy", "^[]xy"),
-        (late, "z"),
-        ("\x1b[?997;9nw", "w"),
-        (&burst, "v"),
+        (&["\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;rgb:ffff/ffff/f0f0\x07"][..], "x"),
+        (&["\x1b]11;rgb:ff/y\x1b[?62;22c"], "y"),
+        (&["\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07"], "^G"),
+        (&["\x1b]11;rgb:ffff/", "ffff/ffff\x1b\\a"], "a"),
+        (&[&format!("{answer}\x1b"), "\\b"], "b"),
+        (&[&format!("{answer}k\x07")], "k^G"),
+        (&[&format!("{answer}a\x1b[?62;22c")], "a"),
+        (&[&format!("\x1b{answer}\x1b\\q")], "^[q"),
+        (&["\x1b\x1b[?62;22cd"], "^[d"),
+        (&["\x1b]xy"], "^[]xy"),
+        (&[late], "z"),
+        (&["\x1b[?997;9nw"], "w"),
+        (&[&burst], "v"),
     ] {
         let at = Instant::now();
-        send(&view.join("in"), sent);
+        for (i, part) in sent.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            send(&view.join("in"), part);
+        }
         told.push_str(shown);
         until(&format!("{shown} is shown"), || screen().contains(&told));
         assert!(at.elapsed() < Duration::from_secs(5), "{shown} took {:?}", at.elapsed());
     }
-    // A real turn: the viewer's terminal turns dark, palette 1 with it, and says so; the pane hears it from
-    // the viewer, which asks all its questions again.
-    send(&view.join("ctl"), format!("colours #ffffff #000000 - #405060{palette}\n"));
-    told.push_str("^[[?997;1n^[]4;1;rgb:4040/5050/6060^[\\^[[?62;22c");
+    // A real turn: the viewer's terminal turns dark, and knows palette 1 no more, and says so; the pane hears
+    // it from the viewer, which asks all its questions again and tells what this set answered, `-` for 1.
+    send(&view.join("ctl"), format!("colours #ffffff #000000 - -{palette}\n"));
+    told.push_str("^[[?997;1n^[[?62;22c");
     until("the pane is told the turn", || screen().contains(&told));
     assert_eq!(screen().trim_end(), told);
+}
+
+#[test]
+fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_a_turn_after_its_deadline() {
+    use std::os::fd::AsFd;
+    // The viewer's terminal is a pty of the test's own, which answers nothing; what the viewer writes is kept.
+    let inner = Session::new("dasilent");
+    let keys = inner.0.join(".keys");
+    fs::create_dir_all(&keys).unwrap();
+    inner.start("one", &["sh", "-c", "stty raw -echo; printf r''eady; exec cat -v"]);
+    let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel: 0, ypixel: 0 }).unwrap();
+    let args = viewer(&inner, &keys);
+    let mut command = inner.command(&args[0]);
+    command.args(&args[1..]).stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::null());
+    let (mut child, started) = (command.spawn().unwrap(), Instant::now());
+    let (written, over) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+    let reader = {
+        let (written, over, mut master) = (written.clone(), over.clone(), master.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while !over.load(Ordering::Relaxed) {
+                let _ = fuxix::wait([(Some(master.as_fd()), fuxix::POLLIN)], 20);
+                if let Ok(n @ 1..) = master.read(&mut buffer) {
+                    written.lock().unwrap().extend_from_slice(&buffer[..n]);
+                }
+            }
+        })
+    };
+    let asked = || String::from_utf8_lossy(&written.lock().unwrap()).matches("\x1b]10;?").count();
+    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
+    until("the viewer asks its terminal and the pane is ready", || asked() == 1 && screen().contains("ready"));
+    // A lone Escape reaches the pane at once, not at the probe's deadline.
+    let at = Instant::now();
+    (&master).write_all(b"\x1b").unwrap();
+    until("the Escape is shown", || screen().contains("ready^["));
+    assert!(at.elapsed() < Duration::from_secs(5), "the Escape took {:?}", at.elapsed());
+    // A turn while the set waits is asked once that set's deadline is past.
+    (&master).write_all(b"\x1b[?997;1n").unwrap();
+    until("the turn is asked", || asked() == 2);
+    assert!(started.elapsed() >= Duration::from_secs(10), "asked again after {:?}", started.elapsed());
+    send(&view_fifo(&inner.0), "quit\n");
+    assert!(child.wait().unwrap().success());
+    over.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    assert_eq!(screen().trim_end(), "ready^[");
 }
 
 #[test]
