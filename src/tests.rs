@@ -272,3 +272,18 @@ fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_onc
     let mark = term.marks().into_iter().find(|mark| matches!(mark.kind, crate::term::MarkKind::Output)).unwrap();
     assert_eq!((mark.line, &third[mark.byte..mark.byte + 4]), (2, &b"MARK"[..]));
 }
+
+#[test]
+fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii() {
+    // macOS's sh is bash 3.2, which in a UTF-8 locale reads such a byte into the name: `"$cap…"` is
+    // the unset `cap\342` and the rest of the `…`. A name followed by one of those is braced: `${cap}…`.
+    for (name, script) in crate::keys::DEFAULT {
+        let bytes = script.as_bytes();
+        for (at, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'$') {
+            let rest = &bytes[at + 1..];
+            let word = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+            let starts = rest.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+            assert!(!(starts && rest.get(word).is_some_and(|b| !b.is_ascii())), "{name}: {}", &script[at..at + word + 1]);
+        }
+    }
+}

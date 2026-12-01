@@ -116,7 +116,7 @@ if [ "$1" = --draw ]; then
   # caption FILE-OR-FOLDER: what the menu says of it (a script's line 2, a folder's .about, with …).
   caption() {
     cap=
-    if [ -d "$1" ]; then { IFS= read -r cap; } < "$1/.about" 2>/dev/null; cap="$cap…"
+    if [ -d "$1" ]; then { IFS= read -r cap; } < "$1/.about" 2>/dev/null; cap="${cap}…"
     else { read -r _; IFS= read -r cap; } < "$1" 2>/dev/null; cap=${cap#\# }; fi
   }
   # The key scripts for the foot, the usual ones first, then the rest (none of the picker's own keys).
@@ -275,7 +275,7 @@ if [ "$1" = --draw ]; then
           enter) act rename; [ -z "$renamed" ] || pact= ;; esc) pact= ;; bs) ptext=${ptext%?} ;;
           ctrl) [ "$N" = C-u ] && ptext= ;; char) ptext=$ptext$C ;;
         esac
-        [ -z "$pact" ] && prompt= || prompt="rename $selkey to: $ptext▏ (enter, esc)"
+        [ -z "$pact" ] && prompt= || prompt="rename $selkey to: ${ptext}▏ (enter, esc)"
       else
         [ "$K" = char ] && [ "$C" = y ] && act "$pact"
         pact= prompt=
@@ -320,7 +320,7 @@ if [ "$1" = --draw ]; then
       char/,)
         [ "$count" -gt 0 ] && [ "$selpr" != new ] || continue
         if [ "$mode" = w ] && [ "$selnow" = 1 ]; then msg="that is the workspace shown: it keeps its name"
-        else pact=rename ptext=$selkey prompt="rename $selkey to: $ptext▏ (enter, esc)"; fi ;;
+        else pact=rename ptext=$selkey prompt="rename $selkey to: ${ptext}▏ (enter, esc)"; fi ;;
       char/x | ctrl/C-d)
         if [ "$mode" != w ]; then [ -n "$N" ] && script "$k/C-b.d/$N"
         elif [ "$N" = C-d ]; then
