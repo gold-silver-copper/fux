@@ -5,8 +5,8 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellRef, Cursor, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out, REVERSE,
-    ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellRef, Colours, Cursor, DIM, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
+    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
@@ -1414,7 +1414,7 @@ fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
         1,
         "\x1b[?2026$p\x1b[?2027$p\x1b[?2031$p\x1b[?2048$p\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p\x1b[?1016$p\x1b[?12$p\x1b[?69$p",
     );
-    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;0$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
+    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;2$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
     assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
 }
 
@@ -1444,6 +1444,67 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
         String::from_utf8_lossy(&term.take(0).reply),
         format!("\x1b[48;3;9;{most};{most}t\x1b[4;{most};{most}t")
     );
+}
+
+#[test]
+fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else_xterms_else_not() {
+    let answers = |term: &mut Term, asks: &str| {
+        term.feed(asks.as_bytes());
+        String::from_utf8(term.take(0).reply).unwrap()
+    };
+    let told = Colours {
+        foreground: Some([0, 0, 0]),
+        background: Some([0xff, 0xff, 0xf0]),
+        palette: std::array::from_fn(|n| (n != 3).then_some([n as u8; 3])),
+    };
+    let mut term = Term::new(8, 2);
+    // Nothing told: the first sixteen and the defaults are not answered; past them, xterm's cube and greys.
+    let asks = "\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;1;?;16;?;17;?;196;?;231;?;232;?;255;?;256;?;x;?\x1b\\";
+    let xterm = ["16;rgb:0000/0000/0000", "17;rgb:0000/0000/5f5f", "196;rgb:ffff/0000/0000", "231;rgb:ffff/ffff/ffff"];
+    let greys = ["232;rgb:0808/0808/0808", "255;rgb:eeee/eeee/eeee"];
+    let xterm: String = xterm.iter().chain(&greys).map(|told| format!("\x1b]4;{told}\x1b\\")).collect();
+    assert_eq!(answers(&mut term, asks), xterm);
+    assert_eq!(answers(&mut term, "\x1b[?996n\x1b[?2031$p"), "\x1b[?2031;2$y", "no theme while none is known");
+    // Told: the outer terminal's, each pair in one OSC 4 answered, with the question's end (BEL or ST).
+    term.tell_colours(told);
+    let asks = "\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;1;?;3;?;16;?\x07";
+    let outer = "\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x1b]4;1;rgb:0101/0101/0101\x07";
+    assert_eq!(answers(&mut term, asks), format!("{outer}\x1b]4;16;rgb:0000/0000/0000\x07"));
+    // The program's own wins, and given back (104, 110, 111) the outer terminal's is answered again.
+    let set = "\x1b]10;#123456\x07\x1b]11;#000000\x07\x1b]4;1;#abcdef;16;#010203\x07";
+    let mine = "\x1b]10;rgb:1212/3434/5656\x07\x1b]11;rgb:0000/0000/0000\x07\x1b]4;1;rgb:abab/cdcd/efef\x07";
+    assert_eq!(
+        answers(&mut term, &format!("{set}\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?;16;?\x07")),
+        format!("{mine}\x1b]4;16;rgb:0101/0202/0303\x07")
+    );
+    assert_eq!(
+        answers(&mut term, "\x1b]110\x07\x1b]111\x07\x1b]104\x07\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;1;?;3;?;16;?\x07"),
+        format!("{outer}\x1b]4;16;rgb:0000/0000/0000\x07")
+    );
+    // The theme (2031) is the background's luminance: light (2) here, dark (1) under a program's black.
+    assert_eq!(answers(&mut term, "\x1b[?996n\x1b]11;#000000\x07\x1b[?996n\x1b]111\x07"), "\x1b[?997;2n\x1b[?997;1n");
+    // Reported unasked only with 2031 set, and only when the class turns: not for another light
+    // background, nor for the outer terminal's when the program's own hides it.
+    let dark = Colours { background: Some([0x30, 0x30, 0x30]), ..told };
+    term.tell_colours(dark);
+    assert_eq!(answers(&mut term, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;1$y");
+    let mut said = vec![];
+    for (colours, set) in [
+        (told, ""),
+        (Colours { background: Some([0xc0; 3]), ..told }, ""),
+        (dark, "\x1b]11;#ffffff\x07"),
+        (told, "\x1b]111\x07"),
+    ] {
+        term.feed(set.as_bytes());
+        term.tell_colours(colours);
+        said.push(String::from_utf8(term.take(0).reply).unwrap());
+    }
+    assert_eq!(said, ["\x1b[?997;2n", "", "", "\x1b[?997;2n"], "the last: the outer black under its own, given back");
+    term.feed(b"\x1b[?2031l");
+    term.tell_colours(dark);
+    assert_eq!(term.take(0).reply, b"");
+    // A replay tells none of the outer terminal's colours: they are its own.
+    assert!(!String::from_utf8_lossy(&term.replay()).contains("\x1b]"));
 }
 
 #[test]

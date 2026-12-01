@@ -6,7 +6,7 @@
 
 use crate::sys::{self, Winsize};
 use crate::term::files::Shown;
-use crate::term::{CellRef, Color, Modes, MouseMode, SIZE_MAX, Style, Term, Width, base64_encode};
+use crate::term::{CellRef, Color, Colours, Modes, MouseMode, SIZE_MAX, Style, Term, Width, base64_encode, colour};
 use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, keys, stamp, text};
 use std::collections::HashMap;
@@ -53,6 +53,8 @@ struct Pane {
     state: String,
     /// The size last asked for: asked once, not fought over.
     asked: Option<(usize, usize)>,
+    /// The `colours` line last sent to it.
+    colours: Option<String>,
     /// The title its program set (the `title` file), without control characters.
     title: String,
 }
@@ -111,8 +113,11 @@ struct View {
     /// The pane drawn last, and what is known of it.
     pane: (PathBuf, Pane, Option<Folder>),
     message: String,
-    /// While waiting for the device attributes reply, even a lone ESC may start an answer.
+    /// While waiting for the device attributes reply, even a lone ESC may start an answer, and
+    /// `ESC ]` does: the terminal's answer about a colour.
     asking: Option<Instant>,
+    /// The terminal's colours, as far as it answered.
+    colours: Colours,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
@@ -151,7 +156,7 @@ struct View {
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
 /// its mode is put back after it. (The cursor's shape is put to the terminal's own, not to what
 /// another program may have made it before.)
-const LEAVING: &[u8] = b"\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
+const LEAVING: &[u8] = b"\x1b[?2031l\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
 
 /// What a viewer with no terminal says: here, and before a folder is made for a path it was given.
 pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input";
@@ -235,6 +240,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         pane: (PathBuf::new(), Pane::default(), None),
         message: String::new(),
         down: Vec::new(),
+        colours: Colours::default(),
         joins: None,
         told_focus: None,
         notices: HashMap::new(),
@@ -252,7 +258,10 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         own,
         ctl_line: Vec::new(),
     };
-    view.write("\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u\x1b[?2027$p\x1b[c".into());
+    // (The terminal is asked its colours, and to say when its theme turns, mode 2031; the device attributes last.)
+    let colours: String = (0..16).map(|n| format!("\x1b]4;{n};?\x1b\\")).collect();
+    let asks = format!("\x1b[?2027$p\x1b[?2031h\x1b]10;?\x1b\\\x1b]11;?\x1b\\{colours}\x1b[c");
+    view.write(format!("\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u{asks}"));
     let result = view.run(&ctl, &wrote);
     // The keys leave with the viewer: a key that is down in a pane is let go there.
     view.leave(None);
@@ -487,9 +496,20 @@ impl View {
                 at += END.len();
                 continue;
             }
-            let Some((length, name, event)) =
-                keys::next(rest, whole && !self.asking.is_some_and(|since| since.elapsed() < Duration::from_secs(10)))
-            else {
+            let asking = self.asking.is_some_and(|since| since.elapsed() < Duration::from_secs(10));
+            // The terminal's answer about a colour, up to its BEL or ST: one not ended in 1 KiB is dropped.
+            if asking && let Some(answer) = rest.strip_prefix(b"\x1b]") {
+                let end = answer.iter().position(|b| *b == 0x07).map(|at| (at, 1));
+                let end = end.or_else(|| answer.windows(2).position(|two| two == b"\x1b\\").map(|at| (at, 2)));
+                match end {
+                    Some((length, _)) => self.heard(answer.get(..length).unwrap_or_default()),
+                    None if rest.len() < 1024 => break,
+                    None => {}
+                }
+                at += end.map_or(rest.len(), |(length, ended)| 2 + length + ended);
+                continue;
+            }
+            let Some((length, name, event)) = keys::next(rest, whole && !asking) else {
                 break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
@@ -524,6 +544,11 @@ impl View {
                     }
                 }
                 ("mode", _) => {}
+                // The terminal's theme turned (mode 2031): its colours are asked again.
+                ("theme", _) => {
+                    self.asking = Some(Instant::now());
+                    self.write("\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c".into());
+                }
                 _ => self.key(&name, raw, event, has.as_deref()),
             }
             if self.waiting() {
@@ -532,6 +557,24 @@ impl View {
         }
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
+    }
+
+    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15); passes over
+    /// anything else.
+    fn heard(&mut self, answer: &[u8]) {
+        let text = String::from_utf8_lossy(answer);
+        let colours = &mut self.colours;
+        let slot = match text.split_once(';') {
+            Some(("10", value)) => Some((&mut colours.foreground, value)),
+            Some(("11", value)) => Some((&mut colours.background, value)),
+            Some(("4", rest)) => rest
+                .split_once(';')
+                .and_then(|(n, value)| Some((colours.palette.get_mut(n.parse::<usize>().ok()?)?, value))),
+            _ => None,
+        };
+        if let Some((slot, Some(rgb))) = slot.map(|(slot, value)| (slot, colour(value))) {
+            *slot = Some(rgb);
+        }
     }
 
     /// Tells the pane shown that it has the keys, if it asked to be told (mode 1004), and the one
@@ -786,6 +829,15 @@ impl View {
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
         // writing, a pane is as it was last read.)
         let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
+        // The pane shown is told this terminal's colours, once they are known and again when they change (and
+        // with each `resize` below: as with its size, the last viewer to show a pane is the one it hears).
+        let colours = told(&self.colours);
+        if held
+            && let Some(line) = colours.as_ref().filter(|_| self.pane.1.colours != colours)
+            && matches!(send_to(&directory.join("ctl"), line.as_bytes()), Ok(n) if n == line.len())
+        {
+            self.pane.1.colours = colours.clone();
+        }
         let pane = &mut self.pane.1;
         pane.looked = generation(&directory, pane.looked);
         let seen = pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0);
@@ -816,9 +868,9 @@ impl View {
             // The pane shown is asked once to take the whole terminal's size.
             if pane.asked != Some((w, h)) {
                 if pane.size != (w, h) {
-                    let resize = format!("resize {w} {h}\n");
+                    let resize = format!("resize {w} {h}\n{}", colours.as_deref().unwrap_or_default());
                     if matches!(send_to(&directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
-                        pane.asked = Some((w, h));
+                        (pane.asked, pane.colours) = (Some((w, h)), colours.clone());
                     } else if held {
                         resize_pending = true;
                     }
@@ -1051,6 +1103,13 @@ fn put_cells(row: &mut [Drawn], x: usize, room: usize, cells: &[Drawn]) {
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to
 /// nothing else that has it (a link there leads anywhere, and a file there would be written into).
+/// The `colours` line for a holder (FG BG C0 to C15, each `#rrggbb` or `-`), if any is known.
+fn told(colours: &Colours) -> Option<String> {
+    let all = [colours.foreground, colours.background].into_iter().chain(colours.palette);
+    let words: Vec<String> = all.map(|c| c.map_or("-".into(), |[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))).collect();
+    (*colours != Colours::default()).then(|| format!("colours {}\n", words.join(" ")))
+}
+
 fn send_to(path: &Path, bytes: &[u8]) -> io::Result<usize> {
     sys::open_fifo(path)?.write(bytes)
 }

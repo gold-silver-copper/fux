@@ -32,27 +32,27 @@ impl Term {
     /// that draws a cluster wider (xterm and Alacritty draw a ZWJ sequence as its wide characters) is made to hold
     /// fux-vt's cells, not what a program's own output would leave there.
     ///
-    /// Not told, as no sequence tells a terminal so: history and the shell's marks; the character printed last,
-    /// which the next one may join or REP repeat; a sequence or a character half read; a screen's first row going on
-    /// from the row before; a gap at a row's end but where the next row goes on with a wide character (how a
-    /// terminal makes one) and no cursor waits to wrap (its character is printed again); a character whose parts are
-    /// not one printed anew (one between them was dropped, having no room): it is told as printed anew. Not told, as
-    /// they are the terminal's user's: the tab stops past the right edge (a resize may bring them in); colours the
-    /// program did not set or set back (OSC 104, 110, 111 would take the user's); the keyboard flags pushed beneath
-    /// those told (a program that pops more than it pushed reaches them: a holder that pushes an entry of its own
-    /// first and counts those above it, as koh does, keeps them); a title or icon name the program never set; the
-    /// titles put aside, as a terminal's stack cannot be emptied (a program's `CSI 23 t` may bring back one the
-    /// terminal had); mode 2048, as the size reports a program asked for are its holder's to send. With the main
-    /// screen shown, the alternate one (xterm clears it as it leaves it and tmux drops it) with its saved cursor and
-    /// keyboard flags (those on top are none). Told otherwise: a cursor in origin mode
+    /// Not told, as no sequence tells a terminal so: history and the shell's marks; the character printed last, which
+    /// the next one may join or REP repeat; a sequence or a character half read; a screen's first row going on from the
+    /// row before; a gap at a row's end but where the next row goes on with a wide character (how a terminal makes one)
+    /// and no cursor waits to wrap (its character is printed again); a character whose parts are not one printed anew
+    /// (one between them was dropped, having no room): it is told as printed anew. Not told, as they are the terminal's
+    /// user's: the tab stops past the right edge (a resize may bring them in); colours the program did not set or set
+    /// back (OSC 104, 110, 111 would take the user's); the keyboard flags pushed beneath those told (a program that
+    /// pops more than it pushed reaches them: a holder that pushes an entry of its own first and counts those above it,
+    /// as koh does, keeps them); a title or icon name the program never set; the titles put aside, as a terminal's
+    /// stack cannot be emptied (a program's `CSI 23 t` may bring back one the terminal had); modes 2048 and 2031, as
+    /// the reports a program asked for are its holder's to send; the outer colours told (`Term::tell_colours`), the
+    /// terminal's own. With the main screen shown, the alternate one (xterm clears it as it leaves it and tmux drops
+    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: a cursor in origin mode
     /// above the scroll region (only DECRC puts one there, and the saved cursor it would come from is wanted for its
-    /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings
-    /// it back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's
-    /// CHA puts it into the region), else at the region's bottom; a saved one past the screen (a resize leaves the
-    /// alternate screen's so) as DECRC brings it back; a cluster of more than one character that a terminal not
-    /// joining it draws past its row's end, wrapping the rest (xterm and Alacritty a ZWJ sequence), as its first
-    /// character if that takes its columns. What the holder tells the terminal (`Told`, `set_history_max`,
-    /// `set_keep_rows`) it tells again.
+    /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings it
+    /// back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's CHA
+    /// puts it into the region), else at the region's bottom; a saved one past the screen (a resize leaves the
+    /// alternate screen's so) as DECRC brings it back; a cluster of more than one character that a terminal not joining
+    /// it draws past its row's end, wrapping the rest (xterm and Alacritty a ZWJ sequence), as its first character if
+    /// that takes its columns. What the holder tells the terminal (`Told`, `set_history_max`, `set_keep_rows`) it tells
+    /// again.
     ///
     /// Seen on real terminals: Alacritty knows no `CSI = flags ; mode u`, so the flags a program pushed before stay
     /// in force. An underline but straight (curly, dotted…) is told as `4` then `4:n`, which a terminal without the

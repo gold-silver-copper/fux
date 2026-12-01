@@ -215,7 +215,7 @@ valid": TN name Co colors RGB Tc setrgbf setrgbb Smulx Setulc Ss Se. So Neovim u
 colour and curly underlines with no setting.
 
 RESIZE, RENAME, RING, END
-`ctl` is a FIFO too, one command a line: resize COLS ROWS, notify WORDS, kill [SIGNAL].
+`ctl` is a FIFO too, one command a line: resize COLS ROWS, colours FG BG C0 … C15 (each #rrggbb or -), notify WORDS, kill [SIGNAL].
     echo 'resize 100 30' > "$P/ctl"; seen '^100 30$' "$P/size"
     printf 'notify %s\n' 'the build is done' > "$P/ctl"; seen 'build is done' "$P/notice"
     mv "$W" "$D/agent-demo/broad"; W=$D/agent-demo/broad    # a rename: the pane lives on, under the new path

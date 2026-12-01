@@ -517,6 +517,8 @@ pub struct Screen {
     sync: bool,
     /// The program is told the size each time it changes (mode 2048).
     report_size: bool,
+    /// The program is told when the background turns from dark to light or back (mode 2031).
+    report_theme: bool,
     /// How input is to be sent, but for the keyboard flags (each buffer has its own).
     modes: Modes,
     autowrap: bool,
@@ -544,11 +546,39 @@ pub struct Told {
     pub name: String,
     /// The size of a cell in pixels, for a program that asks for the screen's.
     pub cell: (usize, usize),
+    /// The outer terminal's colours, as last told (`Term::tell_colours`).
+    colours: Colours,
 }
 
 impl Default for Told {
     fn default() -> Self {
-        Told { name: String::new(), cell: (10, 20) }
+        Told { name: String::new(), cell: (10, 20), colours: Colours::default() }
+    }
+}
+
+/// A terminal's own colours, each as far as it said: its default foreground and background (OSC
+/// 10, 11) and its palette's first sixteen (OSC 4).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Colours {
+    pub foreground: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+    pub palette: [Option<[u8; 3]>; 16],
+}
+
+/// Whether a background is dark (2031's 1) or light (2): dark when its luminance, 0.2126 R +
+/// 0.7152 G + 0.0722 B of the parts as sent (not made linear), is under half of the most.
+fn theme(background: [u8; 3]) -> u8 {
+    let [r, g, b] = background.map(u32::from);
+    if 2126 * r + 7152 * g + 722 * b < 1_275_000 { 1 } else { 2 }
+}
+
+/// Palette 16 to 255 as xterm has them, fixed: a 6x6x6 cube, then 24 greys.
+fn xterm(index: u8) -> Option<[u8; 3]> {
+    let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+    match index {
+        16..=231 => Some([(index - 16) / 36, (index - 16) / 6 % 6, (index - 16) % 6].map(level)),
+        232..=255 => Some([8 + 10 * (index - 232); 3]),
+        _ => None,
     }
 }
 
@@ -654,6 +684,7 @@ impl Screen {
             (7, &mut self.autowrap),
             (25, &mut self.cursor_shown),
             (2026, &mut self.sync),
+            (2031, &mut self.report_theme),
             (2048, &mut self.report_size),
         ];
         self.modes.switches().into_iter().map(|(mode, _, on)| (mode, on)).chain(more)
@@ -691,6 +722,7 @@ impl Term {
                 cursor_shape: CursorShape::Default,
                 sync: false,
                 report_size: false,
+                report_theme: false,
                 modes: Modes::default(),
                 autowrap: wrap,
             },
@@ -771,6 +803,37 @@ impl Term {
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
     pub fn told(&mut self) -> &mut Told {
         &mut self.told
+    }
+
+    /// Tells the terminal the outer terminal's colours, each kept until told again: a question
+    /// about a colour the program did not set is answered with them. A program that asked to
+    /// hear of it (mode 2031) is told when the background it would be answered with turns dark
+    /// from light or back, or is first known.
+    pub fn tell_colours(&mut self, colours: Colours) {
+        let was = self.answer(Slot::Background).map(theme);
+        self.told.colours = colours;
+        let now = self.answer(Slot::Background).map(theme);
+        if self.screen.report_theme && now.is_some() && now != was {
+            self.report_theme();
+        }
+    }
+
+    /// The colour a question about `slot` is answered with: the program's, else the outer
+    /// terminal's as told, else (palette 16 to 255) xterm's.
+    fn answer(&self, slot: Slot) -> Option<[u8; 3]> {
+        let told = &self.told.colours;
+        self.palette.get(slot).or(match slot {
+            Slot::Foreground => told.foreground,
+            Slot::Background => told.background,
+            Slot::Indexed(n) => told.palette.get(usize::from(n)).copied().flatten().or_else(|| xterm(n)),
+        })
+    }
+
+    /// Whether the background is dark or light (2031's report), if one is known.
+    fn report_theme(&mut self) {
+        if let Some(theme) = self.answer(Slot::Background).map(theme) {
+            self.respond(&format!("\x1b[?997;{theme}n"));
+        }
     }
 
     /// The window title the program set last, without control characters (empty: none).
@@ -1773,7 +1836,8 @@ impl Term {
     }
 
     /// An operating system command: a title or the icon's name (0, 1, 2), the clipboard (52), or a question
-    /// about a colour (4, 10, 11 with `?`) or a colour set for this pane (the same with a value).
+    /// about a colour (4, 10, 11 with `?`, answered as `Term::answer` says, each in xterm's form and with the
+    /// question's end) or a colour set for this pane (the same with a value).
     fn command(&mut self, text: &str, end: &str) {
         let (number, rest) = text.split_once(';').unwrap_or((text, ""));
         match number {
@@ -1808,7 +1872,7 @@ impl Term {
                         // what the string sets after it is set all the same.)
                         (Some(_), "?") if self.out.reply.len() + 28 > REPLY_MAX => self.refuse(DROPPED),
                         (Some(slot), "?") => {
-                            if let Some([r, g, b]) = self.palette.get(slot) {
+                            if let Some([r, g, b]) = self.answer(slot) {
                                 let answer = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
                                 self.respond(&format!("\x1b]{};{answer}{end}", slot.osc()));
                             }
@@ -2064,6 +2128,7 @@ impl Term {
                 }
                 _ => {}
             },
+            (b'?', 0, b'n') if self.arg(0, 0) == 996 => self.report_theme(),
             (b'?', b'$', b'p') => {
                 let mode = self.arg(0, 0);
                 let answer = self.dec_mode(mode) as u8;

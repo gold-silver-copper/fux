@@ -5,7 +5,7 @@
 //! the program of a pane with a terminal.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Out, SIZE_MAX, TERM, Term, files};
+use crate::term::{Colours, Out, SIZE_MAX, TERM, Term, colour, files};
 use crate::{Failed, plain, replace};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -411,7 +411,23 @@ impl Holder {
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
-            _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),
+            // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
+            Some("colours") => {
+                let told = |word: &str| match word {
+                    "-" => Some(None),
+                    _ => Some(Some(colour(word).filter(|_| word.len() == 7 && word.starts_with('#'))?)),
+                };
+                let wrong = || "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -".to_string();
+                let given: Vec<_> = words.map(told).collect::<Option<_>>().ok_or_else(wrong)?;
+                let [foreground, background, palette @ ..] = &given[..] else { return Err(wrong()) };
+                let palette = palette.try_into().map_err(|_| wrong())?;
+                self.term.tell_colours(Colours { foreground: *foreground, background: *background, palette });
+            }
+            _ => {
+                return Err(
+                    "not a command (kill [SIGNAL], resize COLS ROWS, colours FG BG C0..C15, notify TEXT)".into()
+                );
+            }
         }
         self.collect(READ_BUDGET);
         Ok(())

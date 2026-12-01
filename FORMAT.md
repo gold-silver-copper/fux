@@ -53,7 +53,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `log` | f, stream | `fux start` creates it; the holder appends its stderr, while `generation` is odd **(chosen)** | Before the holder starts | Folder | Lines, control characters shown as `?`; at most 64 KiB, the last line then says it is full | Why a start, a round or a write failed |
 | `main/` | d | holder | Before the FIFOs | Folder | – | Empty: no frame yet |
 | `in` | p | holder | Before `run` | Removed in the holder's last round, or by close | Bytes for the pty; 64 KiB are queued, then writers wait; dropped after a hangup | Bytes only. Opened O_NONBLOCK, ENXIO means nothing reads it |
-| `ctl` | p | holder | After `in` | The same | Lines up to 1280 B: `kill [SIGNAL]`, `resize COLS ROWS`, `notify TEXT`; blank lines are ignored | The sentinel: a holder that finds `ctl` gone leaves, at once if woken, else within 2 s |
+| `ctl` | p | holder | After `in` | The same | Lines up to 1280 B: `kill [SIGNAL]`, `resize COLS ROWS`, `colours FG BG C0 … C15` (18 values, each `#rrggbb` or `-`; kept in memory only), `notify TEXT`; blank lines are ignored | The sentinel: a holder that finds `ctl` gone leaves, at once if woken, else within 2 s |
 | `generation` | f | holder | `1` first, then odd and even around each round | Folder | Decimal u64, then `\n`; it wraps | Rule 4 and §3.3 |
 | `holder` | f | holder | Once, after `generation` | Folder | Decimal pid, then `\n` | The holder's process, for `lib/here`. Never signal it |
 | `run` | f | holder | Once, after `holder` | Folder | 32 lowercase hex digits, then `\n`; its mtime is the pane's birth | Which run this folder is. The same `run` before and after a read means the same folder. Tabs are shown in birth order, then by name **(chosen)** |
@@ -137,7 +137,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - **Other limits.**
   - The 50 tries in §3.3 are not a time bound.
   - Text older than `history.1` is gone.
-  - Two viewers on one pane each resize it, and the last one wins.
+  - Two viewers on one pane each resize it and tell it their terminal's colours, and the last one wins.
   - Killed viewers, scripts and installs leave their dot-names, unswept, but a `.ui.X` a minute old whose pane's holder is gone, which `keys/.picker` removes. Old `lib/V` folders stay until removed by hand.
 
 ## 5. Disposition
@@ -145,7 +145,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 **Removed** (decisions-v2):
 - **Splits:** `layout`, `.layout.new`, `fux layout`, the workspace lock, `N/row` and `N/col`, and the split, resize, move, arrange and zoom keys. Tabs only.
 - **`--out` jobs:** `out`, the job kind and the kind test. Every pane is a terminal.
-- **Telling programs about the outer terminal:** `colours`, `keyboard`, their staging, the viewer's queries, `told()` and the `../..` trust check.
+- **Telling programs about the outer terminal:** the `colours` and `keyboard` files, their staging, `told()` and the `../..` trust check. The colours came back as a `ctl` line instead (§2): the viewer asks its terminal (OSC 10, 11, 4 for 0 to 15, DA1 last) at its start and when it reports a theme turn (2031), and sends `colours …` to the pane it shows with each `resize`, the last viewer winning (§4); the holder keeps them in memory, for questions about colours the program did not set and for 996/997.
 - **Cell size in pixels** on `resize` (it existed for pictures only), and the **cursor colour** a program sets.
 - **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1), **links** (`main|alt/links`, the OSC 8 closer) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument).
 - **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; the prefix is `keys/.picker` and menus `lib/menu`, scripts that show a pane (§3.7).

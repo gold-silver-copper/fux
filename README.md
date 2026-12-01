@@ -114,7 +114,7 @@ folder.
 | File | What it is |
 |---|---|
 | `in` | FIFO. Bytes written here are typed to the program (and dropped after a hangup). Made before `run`; removed in the holder's last round, after the program's end, or by a close |
-| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`; a blank line is ignored): `kill` (hang up the program), `kill SIGNAL` (send the program's process group that signal, a number, until the holder has seen the program end), `resize COLS ROWS`, `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`). It is the sentinel: a holder that finds it gone leaves, at once if woken (a line written to it), else within 2 seconds, and writes no `state`. Removed with `in` |
+| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`; a blank line is ignored): `kill` (hang up the program), `kill SIGNAL` (send the program's process group that signal, a number, until the holder has seen the program end), `resize COLS ROWS`, `colours FG BG C0 … C15` (the colours of the terminal a viewer shows the pane on, 18 values each `#rrggbb` or `-` for not known: the default foreground and background and palette 0 to 15; kept in memory only, for a program that asks, below), `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`). It is the sentinel: a holder that finds it gone leaves, at once if woken (a line written to it), else within 2 seconds, and writes no `state`. Removed with `in` |
 | `main/`, `alt/` | a folder for each of the terminal's two screens, the same four names in each: `screen`, `screen.styled`, `lines`, `cursor` (below). `main/` is there always, made before anything else of the holder's (empty: no frame yet): the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
 | `shown` | a link to `main` or to `alt` (relative, so it holds in a copy of the folder): the screen that is drawn. `cat shown/screen` is what the pane shows, `readlink shown` says which screen that is. Replaced in one step, as a file is: when a program takes the alternate screen, `alt/` is filled first and `shown` turned to it after; when it leaves, `shown` is turned back first and `alt/` removed after, with all that is in it (a reader standing in `alt/` then is told: "No such file or directory") |
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
@@ -259,13 +259,15 @@ pane's first size is 80x24, or the `COLUMNS` and the `LINES` the starter set (ea
 500; one that is set and is not such a number fails the start, which says so).
 
 What is this terminal, and what can it do? Programs ask, and fux answers as
-itself and for itself, with nobody watching:
+itself and for itself, with nobody watching (but for the colours a program did not set, below):
 
 | Asked | Answered |
 |---|---|
 | `CSI > q` (XTVERSION) | `fux VERSION` |
 | `CSI c`, `CSI > c` (device attributes) | `CSI ? 62;22 c` (a VT220 with colour) and `CSI > 70;0;0 c`: a kind of terminal no other gives (xterm is 41, tmux 84, Ghostty 1 with version 10), so nothing a program knows of another terminal's versions is turned on |
 | `DCS $ q … ST` (DECRQSS) | what the emulator keeps: `m` (the colours and looks in force, in the form with colons), `r` (the scroll region), `SP q` (the cursor's shape); "not valid" for anything else |
+| `OSC 10 ; ?`, `OSC 11 ; ?`, `OSC 4 ; N ; ?` | the colour, in xterm's form `rgb:rrrr/gggg/bbbb` with the question's BEL or ST, as "What a colour is" under "Whose rules it follows" says; not answered when none is known |
+| `CSI ? 996 n` | `CSI ? 997 ; 1 n` when the background `OSC 11 ; ?` would be answered with is dark, `; 2 n` when light (dark: 0.2126 R + 0.7152 G + 0.0722 B under half of the most); not answered when none is known. With mode 2031 set the same is sent unasked when the viewer's terminal turns dark from light or back |
 | `DCS + q NAMES ST` (XTGETTCAP) | each name by itself, from the table below; "not valid" for every other name, so a name fux does not know never hides one it does (answers past the 16 KiB of them the emulator lets wait at once are dropped, with a line in `log`; what waits for the program, typed bytes and answers together, is 64 KiB at most) |
 
 | Name | Value |
@@ -327,11 +329,19 @@ it sets is set all the same. From then on:
   plain `screen` and `history` have no colours and do not change;
 - the program gives a colour back with OSC 104 (the whole palette, or the
   numbers it names), 110, 111, or a full reset (`ESC c`): then a program that asks is told
-  nothing, and the screen is drawn in your terminal's own colour.
+  the colour of the terminal a viewer last showed the pane on, if it said one, and the screen
+  is drawn in your terminal's own colour.
 
 The pane has one set of colours for its main and its alternate screen: the
 256 palette numbers and these two, no more. The cursor's colour (OSC 12)
-is not kept, set or told: the cursor is drawn in the terminal's own colour. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
+program did not set is the outer terminal's: a viewer asks its terminal once at its start for
+the default foreground and background and palette 0 to 15 (and again when the terminal says
+its theme turned, mode 2031, which the viewer turns on), and tells each pane it shows with
+`colours` on its `ctl`, with each `resize`; as with the size, the last viewer to show a pane
+is the one it hears. A pane no viewer showed yet, or one shown on a terminal that does not
+answer, is told nothing (palette 16 to 255: xterm's), and a program that waits for an answer
+with `CSI c` after its question goes on. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 
@@ -383,7 +393,8 @@ lives: `flock -n "$D/main/build" true` fails while it does (Linux), and
 pane's name (above) and that have a valid `run`, in birth order (the time of `run`), then by
 name. It shows one of them at a time on the whole terminal, and asks that pane, through its
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
-changes or another pane is shown; a hidden pane keeps its size. Which tab has the focus is
+changes or another pane is shown; a hidden pane keeps its size. With it, and whenever they
+change, it tells the pane its terminal's colours (`colours`, as far as the terminal answered). Which tab has the focus is
 the viewer's own: two viewers of one workspace choose apart, and the last of them to ask
 sets a pane's size. A viewer starts on the first tab. A new pane is not shown until a script
 says `pane NAME`; when the tab shown goes, the next is shown, else the last; with no tab at
@@ -653,11 +664,11 @@ does something else is a row below with a case that shows it.
 
 | Question | Authority |
 | --- | --- |
-| What a control sequence does | DEC STD 070 and ECMA-48, and xterm where they are silent. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the keypad's mode as DECNKM (`CSI ? 66 h`, as `ESC =`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), mode 2048 and its report, OSC 7, 8, 9 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's, OSC 4 and 104, and the cursor's, OSC 12 and 112, which fux ignores) |
+| What a control sequence does | DEC STD 070 and ECMA-48, and xterm where they are silent. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the keypad's mode as DECNKM (`CSI ? 66 h`, as `ESC =`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), mode 2048 and its report, mode 2031 and `CSI ? 996 n`, OSC 7, 8, 9 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's, OSC 4 and 104, and the cursor's, OSC 12 and 112, which fux ignores) |
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
 | A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
-| What a colour is (OSC 10, 11, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11 with a value, until 104, 110, 111 or a full reset gives it back); otherwise no answer |
+| What a colour is (OSC 10, 11, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11 with a value, until 104, 110, 111 or a full reset gives it back); else the viewer's terminal's, as a viewer last told it (`colours` on `ctl`: the two defaults and palette 0 to 15); else, for palette 16 to 255, xterm's fixed ones (the 6x6x6 cube and the greys); otherwise no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
 witnesses, and compares the screen's text and the cursor: xterm (under Xvfb,

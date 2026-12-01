@@ -2149,6 +2149,60 @@ fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it
 }
 
 #[test]
+fn a_program_that_asks_for_the_background_is_told_the_one_ctl_said() {
+    // The program waits on a FIFO until the colours are told, then asks for the background and the theme.
+    let session = Session::new("colours");
+    let go = session.root().join("go");
+    assert!(Command::new("mkfifo").arg(&go).ended().success());
+    let asks = "stty raw -echo; read x < \"$1\"; printf '\\033]11;?\\033\\\\\\033[?996n'; \
+        [ \"$(head -c 34)\" = \"$(printf '\\033]11;rgb:ffff/ffff/f0f0\\033\\\\\\033[?997;2n')\" ]";
+    let pane = session.start("p", &["sh", "-c", asks, "sh", go.to_str().unwrap()]);
+    let palette = " -".repeat(15);
+    send(&pane.join("ctl"), format!("colours #000000 #fffff0 #102030{palette}\nnotify told\n"));
+    // (`ctl`'s lines are taken in order: the notice says the colours were.)
+    until("the colours are told", || fact(&pane, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
+}
+
+#[test]
+fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_loses_no_key() {
+    // The viewer's terminal is a pane of `outer` that is told colours (the first two and palette 1 of 18:
+    // what it does not know it does not answer) before the viewer starts and asks it.
+    let (outer, inner) = (Session::new("couter"), Session::new("cinner"));
+    let keys = inner.0.join(".keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
+    assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
+    // The shown pane's program sets 2031 (its DA1 answer says it was taken), says it is ready, then shows
+    // the theme it is told, the background and palette 1 and 2 it asks for (2 is not answered: DA1 ends it),
+    // and what is typed.
+    let asks = "stty raw -echo; printf '\\033[?2031h\\033[c'; head -c 9 > /dev/null; : > \"$1\"; \
+        head -c 9 | cat -v; printf '\\033]11;?\\033\\\\\\033]4;1;?\\033\\\\\\033]4;2;?\\033\\\\\\033[c'; \
+        head -c 60 | cat -v; exec cat -v";
+    inner.start("one", &["sh", "-c", asks, "sh", ready.to_str().unwrap()]);
+    fs::read(&ready).unwrap();
+    let viewer = viewer(&inner, &keys).join("' '");
+    let view = outer.start("view", &["sh", "-c", &format!("read x < '{}'; exec '{viewer}'", go.display())]);
+    let palette = " -".repeat(14);
+    send(&view.join("ctl"), format!("colours #000000 #fffff0 - #102030{palette}\nnotify told\n"));
+    until("the colours are told", || fact(&view, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
+    let told = "^[[?997;2n^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c";
+    until("the pane is told the colours", || screen().contains(told));
+    // A turn the terminal says has the viewer ask again: answers it cannot read, or for no colour it
+    // keeps, are passed over, and keys typed meanwhile go to the pane.
+    send(&view.join("in"), "\x1b[?997;1n\x1b]11;junk\x07\x1b]4;99;rgb:1/2/3\x1b\\\x1b]10\x07xy");
+    until("what was typed is shown", || screen().contains(&format!("{told}xy")));
+    // A real turn: the viewer's terminal turns dark, and says so; the pane hears it from the viewer.
+    send(&view.join("ctl"), format!("colours #ffffff #000000 - #102030{palette}\n"));
+    until("the pane is told the turn", || screen().contains(&format!("{told}xy^[[?997;1n")));
+    assert_eq!(screen().trim_end(), format!("{told}xy^[[?997;1n"));
+}
+
+#[test]
 fn a_line_of_ctl_that_has_not_ended_writes_no_screen() {
     // The first half of a line is no command yet: who watches `generation` of a quiet pane is
     // not woken for it. The line's end is what has the notice written, and `generation` after it.
