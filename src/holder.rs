@@ -408,6 +408,7 @@ impl Holder {
                     return Err("the program was hung up".into());
                 };
                 sys::set_winsize(master, winsize(cols, rows)).map_err(|e| e.to_string())?;
+                // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
             _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),

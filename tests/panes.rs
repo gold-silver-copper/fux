@@ -2127,6 +2127,28 @@ fn a_program_that_writes_its_cwd_as_soon_as_it_runs_keeps_it() {
 }
 
 #[test]
+fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it_printed_nothing() {
+    // It sets mode 2048, takes the size that answers that (80x24, the cell 10x20 pixels), says on a FIFO
+    // that it waits, and then reads the next report, printing nothing.
+    let session = Session::new("inband");
+    let ready = session.root().join("ready");
+    assert!(Command::new("mkfifo").arg(&ready).ended().success());
+    let report = |rows: u32, cols: u32| format!("\\033[48;{rows};{cols};{};{}t", rows * 20, cols * 10);
+    let waits = format!(
+        "stty raw -echo; printf '\\033[?2048h'; [ \"$(head -c 19)\" = \"$(printf '{}')\" ] || exit 1; : > \"$1\"; \
+         [ \"$(head -c 19)\" = \"$(printf '{}')\" ]",
+        report(24, 80),
+        report(12, 40),
+    );
+    let pane = session.start("p", &["sh", "-c", &waits, "sh", ready.to_str().unwrap()]);
+    // (Opening the FIFO waits for the program to open it.)
+    fs::read(&ready).unwrap();
+    send(&pane.join("ctl"), "resize 40 12\n");
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
+}
+
+#[test]
 fn a_line_of_ctl_that_has_not_ended_writes_no_screen() {
     // The first half of a line is no command yet: who watches `generation` of a quiet pane is
     // not woken for it. The line's end is what has the notice written, and `generation` after it.

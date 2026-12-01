@@ -515,6 +515,8 @@ pub struct Screen {
     cursor_shown: bool,
     cursor_shape: CursorShape,
     sync: bool,
+    /// The program is told the size each time it changes (mode 2048).
+    report_size: bool,
     /// How input is to be sent, but for the keyboard flags (each buffer has its own).
     modes: Modes,
     autowrap: bool,
@@ -652,6 +654,7 @@ impl Screen {
             (7, &mut self.autowrap),
             (25, &mut self.cursor_shown),
             (2026, &mut self.sync),
+            (2048, &mut self.report_size),
         ];
         self.modes.switches().into_iter().map(|(mode, _, on)| (mode, on)).chain(more)
     }
@@ -687,6 +690,7 @@ impl Term {
                 cursor_shown: true,
                 cursor_shape: CursorShape::Default,
                 sync: false,
+                report_size: false,
                 modes: Modes::default(),
                 autowrap: wrap,
             },
@@ -1441,6 +1445,15 @@ impl Term {
         };
         let screens: Vec<At> = self.marks.iter().map(|mark| screen(mark.0)).collect();
         self.marks.iter_mut().zip(screens).for_each(|(mark, at)| mark.0 = at);
+        if self.screen.report_size {
+            self.report_size();
+        }
+    }
+
+    /// The size in-band (mode 2048), in pixels with the cell `CSI 14 t` counts.
+    fn report_size(&mut self) {
+        let (cols, rows, (w, h)) = (self.screen.cols(), self.screen.rows(), self.told.cell);
+        self.respond(&format!("\x1b[48;{rows};{cols};{};{}t", rows * h, cols * w));
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.
@@ -2205,6 +2218,7 @@ impl Term {
                 self.set_alt(on, on && !self.screen.is_alt());
             }
             1048 if on => self.save_cursor(),
+            2048 if on => self.report_size(),
             1048 => self.restore_cursor(),
             1049 if on => {
                 self.save_cursor();

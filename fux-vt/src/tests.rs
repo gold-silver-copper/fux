@@ -1414,8 +1414,28 @@ fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
         1,
         "\x1b[?2026$p\x1b[?2027$p\x1b[?2031$p\x1b[?2048$p\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p\x1b[?1016$p\x1b[?12$p\x1b[?69$p",
     );
-    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;0$y\x1b[?2048;0$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
+    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;0$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
     assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
+}
+
+#[test]
+fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_that_changes_it() {
+    // In rows and columns, then in pixels of the cell `CSI 14 t` counts (10x20 until told).
+    let mut term = term(8, 2, "\x1b[?2048h\x1b[?2048$p\x1b[14t");
+    assert_eq!(term.take(0).reply, b"\x1b[48;2;8;40;80t\x1b[?2048;1$y\x1b[4;40;80t");
+    term.resize(10, 3);
+    term.resize(10, 3);
+    assert_eq!(term.take(0).reply, b"\x1b[48;3;10;60;100t", "one report, none for the same size");
+    // DECSTR leaves it; `l` and a full reset end it.
+    term.feed(b"\x1b[!p");
+    term.resize(9, 3);
+    assert_eq!(term.take(0).reply, b"\x1b[48;3;9;60;90t");
+    term.feed(b"\x1b[?2048l\x1b[?2048$p");
+    term.resize(8, 3);
+    assert_eq!(term.take(0).reply, b"\x1b[?2048;2$y");
+    term.feed(b"\x1b[?2048h\x1bc\x1b[?2048$p");
+    term.resize(9, 3);
+    assert_eq!(term.take(0).reply, b"\x1b[48;3;8;60;80t\x1b[?2048;2$y");
 }
 
 #[test]

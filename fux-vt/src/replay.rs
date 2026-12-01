@@ -42,8 +42,9 @@ impl Term {
     /// those told (a program that pops more than it pushed reaches them: a holder that pushes an entry of its own
     /// first and counts those above it, as koh does, keeps them); a title or icon name the program never set; the
     /// titles put aside, as a terminal's stack cannot be emptied (a program's `CSI 23 t` may bring back one the
-    /// terminal had). With the main screen shown, the alternate one (xterm clears it as it leaves it and tmux drops
-    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: a cursor in origin mode
+    /// terminal had); mode 2048, as the size reports a program asked for are its holder's to send. With the main
+    /// screen shown, the alternate one (xterm clears it as it leaves it and tmux drops it) with its saved cursor and
+    /// keyboard flags (those on top are none). Told otherwise: a cursor in origin mode
     /// above the scroll region (only DECRC puts one there, and the saved cursor it would come from is wanted for its
     /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings
     /// it back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's
