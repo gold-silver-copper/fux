@@ -2348,6 +2348,33 @@ fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_a
 }
 
 #[test]
+fn a_viewer_holds_no_key_behind_a_report_or_answer_cut_short_past_its_deadline() {
+    // Keys in the old form; the terminal answers no device attributes.
+    let fake = Fake::new("cutshort", "stty raw -echo; printf r''eady; exec cat -v");
+    until("the pane is ready", || fake.screen().contains("ready"));
+    // Enter inside a device attributes' answer cut short reaches the pane at once, alone: no byte of the answer.
+    let since = Instant::now();
+    fake.send(&["\x1b[?62;", "\r"]);
+    until("Enter is shown", || fake.screen().contains("ready^M"));
+    assert!(since.elapsed() < Duration::from_secs(5), "Enter took {:?}", since.elapsed());
+    // (A letter typed after one is taken as its end, and dropped with it: the limit of a reply that lost bytes.)
+    fake.send(&["\x1b[?62;", "qy"]);
+    until("y is shown", || fake.screen().contains("ready^My"));
+    // A whole colour with no end yet, then a lone ESC: at the deadline the colour is dropped and ESC is Escape.
+    let since = Instant::now();
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("ready^My^["));
+    let took = since.elapsed();
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(12), "the Escape took {took:?}");
+    // A report cut short with nothing after it is dropped at the deadline: what comes after is keys.
+    fake.send(&["\x1b[?62;"]);
+    std::thread::sleep(Duration::from_millis(10_500));
+    fake.send(&["2cz"]);
+    until("2cz is shown", || fake.screen().contains("ready^My^[2cz"));
+    assert_eq!(fake.quit(), "ready^My^[2cz");
+}
+
+#[test]
 fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_however_slowly_they_come() {
     // The pane's program asks for keys in the kitty protocol's form (flag 1), which the viewer puts in force
     // on its terminal and asks back: from the terminal's answer on, no key of its is a lone ESC or `ESC ]`.

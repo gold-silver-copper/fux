@@ -78,7 +78,8 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         // Begun, it waits for its end whatever the time between its bytes, to its deadline.
         (b"\x1b]11;".to_vec(), true, false, Reply::Begun),
         (with(b"\x1b"), true, false, Reply::Begun),
-        (with(b"\x1b"), true, true, Reply::Taken(24, None)),
+        (with(b"\x1b"), true, true, Reply::Taken(23, None)),
+        (with(b""), true, true, Reply::Taken(23, None)),
         // The first byte that cannot go on with it ends it: it and those after it are keys. A key after a
         // reply cut short; another ESC; a control byte; a 5th digit; a 4th part; a bad alpha; a value not whole.
         (with(b"q"), true, false, Reply::Taken(23, None)),

@@ -355,8 +355,17 @@ waits for an answer with `CSI c` after its question goes on. An answer is begun 
 digits parted by `/`, `rgba:` and four such (urxvt's, with a translucent background: the alpha is
 passed over), or `#` and 3, 6, 9 or 12 hex digits; then BEL or `ESC \`. While its bytes so far
 can still be one, it waits for the rest however slowly they come, for 10 seconds at most, and is
-then dropped. The first byte that cannot go on with it ends it: what came before is dropped, and
-that byte and what follows are keys (so a `q` typed after an answer cut short is a `q`). An ESC that comes just
+then dropped (an ESC after a whole value, held as the start of `ESC \`, is then the Escape key). The first
+byte that cannot go on with it ends it: what came before is dropped, and that byte and what follows
+are keys. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
+dropped the same way, at the first byte that cannot go on with it (so an Enter typed inside it
+reaches the pane at once), else after 10 seconds; no byte of it reaches the pane. As the bytes of
+an answer and typed keys can look alike, an answer or report that lost bytes has a limit both
+ways. Hex digits and `/` typed just after an answer cut short may be taken as its rest and
+dropped (a `q` is a `q`), and so may any character typed just after a report cut short. A
+malformed answer's rest is keys: in `ESC ] 11;rgba:ffff/ffff/ffff/junk`, `junk` reaches the pane.
+Only a terminal or a link (ssh, koh) that loses bytes causes either: an answer that comes late,
+or in pieces after its `;`, is whole. An ESC that comes just
 before an answer or the terminal's report (the device attributes, 997, a mode, the kitty flags,
 focus, the mouse) is the Escape key. How long the rest waits depends on how the terminal tells
 keys. While the pane shown asked for the kitty keyboard protocol's flag 1, the viewer puts it in
@@ -368,7 +377,7 @@ protocol (kitty, foot, Ghostty, Alacritty, among others) with a program that ask
 fish). Otherwise (xterm, urxvt, the Linux console; any terminal while the pane shown did not ask)
 keys come in the old form: there a lone ESC is the Escape key after a moment (4 ms of quiet), and
 what may still become an answer's beginning (`ESC ] 1`) waits only that long, else it is keys
-(`ESC ]` and the rest are Alt-] and those). That is the one limit: an answer paused inside its
+(`ESC ]` and the rest are Alt-] and those). That is the one limit for answers that lose no bytes: an answer paused inside its
 first bytes, before its `;`, is typed into the pane. A terminal writes an answer in one piece, so
 only a link between (ssh, koh) may part it so; xterm and urxvt do not send 997 either, and are
 asked at the start only. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane

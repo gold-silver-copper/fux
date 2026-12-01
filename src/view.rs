@@ -528,6 +528,19 @@ impl View {
                     continue;
                 }
             }
+            // A report cut short is dropped at the first byte that cannot go on with it (which is a key), else at
+            // its deadline: no byte of it is a key, and no key waits behind it.
+            match unended(rest) {
+                Some(length) if length < rest.len() || late => {
+                    at += length;
+                    continue;
+                }
+                Some(_) => {
+                    self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+                    break;
+                }
+                None => {}
+            }
             // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself.
             let alone = rest.starts_with(b"\x1b\x1b") && rest.get(1..).is_some_and(|after| reported(after, whole));
             let Some((length, name, event)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
@@ -573,6 +586,8 @@ impl View {
                     }
                 }
                 ("theme", _) => {}
+                // (Any other report, or one cut short that a key ended, is no key either.)
+                _ if raw.starts_with(b"\x1b[?") || raw.starts_with(b"\x1b[<") => {}
                 _ => self.key(&name, raw, event, has.as_deref()),
             }
             if self.waiting() {
@@ -1220,9 +1235,10 @@ pub(crate) enum Reply<'a> {
 /// The terminal's answer about a colour at the start of `bytes`. It is begun by `ESC ] 10;`, `11;` or
 /// `4;N;` (N 0 to 255); before that, what may still become such waits for more only while the terminal
 /// sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end
-/// however its bytes come, to its deadline (`late`: past it, it is dropped): `rgb:` and three parts of 1 to 4
-/// hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first
-/// byte that cannot go on with it ends it: what came before is dropped, and that byte and those after it are keys.
+/// however its bytes come, to its deadline (`late`: past it, it is dropped, and an ESC after it is a key): `rgb:`
+/// and three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then
+/// BEL or ST. The first byte that cannot go on with it ends it: what came before is dropped, and that byte and those
+/// after it are keys.
 pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
     let Some(text) = bytes.strip_prefix(b"\x1b]") else { return Reply::Key };
     let start = match head(text) {
@@ -1235,7 +1251,7 @@ pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
         (true, Some(0x07), _) => Reply::Taken(at + 1, answer),
         (true, Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
         (true, Some(0x1b), None) | (_, None, _) if !late => Reply::Begun,
-        (true, Some(0x1b), None) | (_, None, _) => Reply::Taken(bytes.len(), None),
+        (_, None, _) => Reply::Taken(bytes.len(), None),
         _ => Reply::Taken(at, None),
     }
 }
@@ -1284,7 +1300,17 @@ fn head(text: &[u8]) -> Result<usize, bool> {
 fn reported(bytes: &[u8], whole: bool) -> bool {
     let report =
         |name: &str| ["terminal:", "theme:", "mode:", "keys:", "focus:", "mouse:"].iter().any(|r| name.starts_with(r));
-    reply(bytes, whole, false) != Reply::Key || keys::next(bytes, whole).is_some_and(|(_, name, _)| report(&name))
+    reply(bytes, whole, false) != Reply::Key
+        || unended(bytes).is_some()
+        || keys::next(bytes, whole).is_some_and(|(_, name, _)| report(&name))
+}
+
+/// The length of a report of the terminal's (`ESC [ ?` or `ESC [ <`, then parameters) at the start of `bytes` that
+/// has not ended: none came yet that ends it, or the next byte cannot go on with it.
+fn unended(bytes: &[u8]) -> Option<usize> {
+    let rest = bytes.strip_prefix(b"\x1b[?").or_else(|| bytes.strip_prefix(b"\x1b[<"))?;
+    let length = 3 + rest.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
+    (!bytes.get(length).is_some_and(|b| (0x40..0x7f).contains(b))).then_some(length)
 }
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to
