@@ -8,13 +8,15 @@ and holds the picker to timings): run it after changing the keys. `tests/panes.r
 picker's contracts that CI does run.
 
     cargo build --release
-    tools/picker/run                        # the contracts, under 5 shell:awk pairs (~1.5 min)
+    tools/picker/run                        # the contracts, under 6 shell:awk pairs (~2 min)
     tools/picker/run dash:mawk -- --only landing      # one contract, one pair
     tools/picker/run bash:gawk dash:mawk -- --only none --fuzz 150 --seed 42   # random keys (~4 min)
     tools/picker/run -j 5 ...               # 5 containers at once (default 3)
     FUX_KEYS=~/.config/fux/keys tools/picker/run      # your own keys instead
 
-Pairs are `SH:AWK`, of bash, dash, busybox and gawk, mawk, busybox. Logs: `~/.cache/fux-picker-test/`.
+Pairs are `SH:AWK`, of bash, dash, busybox and gawk, mawk, nawk (the one true awk, as macOS has it),
+busybox. macOS's `/bin/sh` is bash 3.2, which none of them is: a test of the default scripts
+(`src/tests.rs`) holds them to what it reads differently. Logs: `~/.cache/fux-picker-test/`.
 The image (`Containerfile`) is built the first time; `podman rmi fux-picker-test` makes it be built again.
 
 ## What it holds the picker to

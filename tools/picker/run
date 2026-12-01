@@ -1,8 +1,9 @@
 #!/bin/sh
 # run [-j N] [SH:AWK ...] [-- HARNESS-ARGUMENTS]: the C-b picker's tests (harness.py), each pair of a
 # shell and an awk in a container of its own, N at once (default 3). The pairs: bash, dash, busybox;
-# gawk, mawk, busybox. Default: bash:gawk dash:mawk busybox:busybox dash:gawk bash:mawk.
-#   ./run                                  the contracts, in the five pairs
+# gawk, mawk, nawk (the one true awk, as macOS has it), busybox. Default: bash:gawk dash:mawk
+# busybox:busybox dash:gawk bash:mawk bash:nawk.
+#   ./run                                  the contracts, in the six pairs
 #   ./run dash:mawk -- --fuzz 300          one pair, then 300 rounds of random keys
 #   ./run bash:gawk -- --only landing      one contract
 #   ./run dash:mawk -- --fuzz 200 --seed 7 a failing fuzz run again
@@ -22,7 +23,7 @@ jobs=3
 pairs=
 while [ $# -gt 0 ] && [ "$1" != -- ]; do pairs="$pairs $1"; shift; done
 [ "${1:-}" = -- ] && shift
-[ -n "$pairs" ] || pairs="bash:gawk dash:mawk busybox:busybox dash:gawk bash:mawk"
+[ -n "$pairs" ] || pairs="bash:gawk dash:mawk busybox:busybox dash:gawk bash:mawk bash:nawk"
 podman image exists fux-picker-test || podman build -q -t fux-picker-test -f "$here/Containerfile" "$here" > /dev/null || exit 2
 mkdir -p "$out"
 one() {
