@@ -19,6 +19,37 @@ fn terminal_mode_and_focus_reports_are_not_keys() {
 }
 
 #[test]
+fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
+    use crate::view::{Probe, Reply, reply};
+    // Fifty turns while one set waits: asked once more after it, and no more.
+    let mut probe = Probe::default();
+    assert_eq!((0..50).filter(|_| probe.ask()).count(), 1);
+    assert!(probe.answered() && probe.asking());
+    assert!(!probe.answered() && !probe.asking());
+    let st = b"\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;#fff\x07";
+    for (bytes, whole, is) in [
+        // The first end, ST before a BEL; then BEL.
+        (&st[..], false, Reply::Taken(25, Some(&b"10;rgb:0000/0000/0000"[..]))),
+        (&st[26..], false, Reply::Taken(10, Some(&b"11;#fff"[..]))),
+        // Cut short: what could begin an answer is dropped, the key after it and DA1 are keys.
+        (b"\x1b]11;rgb:ff/y\x1b[?62;22c", false, Reply::Taken(12, None)),
+        (b"\x1b]4;1;rgb:ff\x1b[A", false, Reply::Taken(12, None)),
+        // It waits while it may yet be one, and only for the moment a lone ESC waits.
+        (b"\x1b]11;rgb:ff/", false, Reply::Wait),
+        (b"\x1b]11;rgb:ff/\x1b", false, Reply::Wait),
+        (b"\x1b]11;rgb:ff/", true, Reply::Taken(12, None)),
+        (b"\x1b]1", false, Reply::Wait),
+        // Alt-] and a key; no answer about another OSC; one too long.
+        (b"\x1b]xy", false, Reply::Key),
+        (b"\x1b]1", true, Reply::Key),
+        (b"\x1b]12;rgb:0/0/0\x07", false, Reply::Key),
+        (&[&b"\x1b]11;rgb:"[..], &[b'0'; 70], b"\x07"].concat(), false, Reply::Taken(62, None)),
+    ] {
+        assert_eq!(reply(bytes, whole), is, "{:?}", String::from_utf8_lossy(bytes));
+    }
+}
+
+#[test]
 fn a_program_says_how_it_wants_keys_told() {
     let asked = |bytes: &str| {
         let mut term = Term::new(9, 2);

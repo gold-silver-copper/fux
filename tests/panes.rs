@@ -1972,7 +1972,8 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
     send(&view.join("in"), key(98, 1));
     until("the next key is down", || got(&typed, &all).ends_with(&key(98, 1)));
     let (typed, asked, all) = make(2);
-    until("the new folder is asked its size", || got(&asked, &all).starts_with("resize 80 24\n"));
+    // (It is told the terminal's colours too: none were answered.)
+    until("the new folder is asked its size", || got(&asked, &all).contains("resize 80 24\n"));
     // And what is drawn is the new folder's own screen: what was read of the one before is not its
     // (neither has a `generation` to say that its files are others).
     until("the new folder's screen is drawn", || read(&view.join("shown/screen")).starts_with("made 2\n"));
@@ -2166,6 +2167,17 @@ fn a_program_that_asks_for_the_background_is_told_the_one_ctl_said() {
     assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
 }
 
+/// What a pane's program for the colour tests begins with: `upto END [show]` reads the answers to its
+/// questions a byte at a time (into `r`) until they end with END, shown as `cat -v` shows them with
+/// `show`; `da` is the device attributes' answer. It sets 2031 and says it did on the FIFO `$1`, then
+/// asks the theme (`CSI ? 996 n`) until a viewer told it one, and shows it.
+const COLOURED: &str = r#"stty raw -echo; da=$(printf '\033[?62;22c')
+upto() { r=; while :; do c=$(dd bs=1 count=1 2>/dev/null); r=$r$c; [ -z "$2" ] || printf %s "$c" | cat -v
+    case $r in *"$1") return;; esac; done; }
+printf '\033[?2031h\033[c'; upto 22c; : > "$1"
+while printf '\033[?996n\033[c'; upto 22c; [ "$r" = "$da" ]; do sleep 0.02; done; printf %s "$r" | cat -v
+"#;
+
 #[test]
 fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_loses_no_key() {
     // The viewer's terminal is a pane of `outer` that is told colours (the first two and palette 1 of 18:
@@ -2175,13 +2187,13 @@ fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_lo
     fs::create_dir_all(&keys).unwrap();
     let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
     assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
-    // The shown pane's program sets 2031 (its DA1 answer says it was taken), says it is ready, then shows
-    // the theme it is told, the background and palette 1 and 2 it asks for (2 is not answered: DA1 ends it),
-    // and what is typed.
-    let asks = "stty raw -echo; printf '\\033[?2031h\\033[c'; head -c 9 > /dev/null; : > \"$1\"; \
-        head -c 9 | cat -v; printf '\\033]11;?\\033\\\\\\033]4;1;?\\033\\\\\\033]4;2;?\\033\\\\\\033[c'; \
-        head -c 60 | cat -v; exec cat -v";
-    inner.start("one", &["sh", "-c", asks, "sh", ready.to_str().unwrap()]);
+    // The shown pane's program, once told the theme, shows the background and palette 1 and 2 it asks for (2
+    // is not answered: DA1 ends it), what is typed up to a turn to dark, then palette 1 asked again.
+    let asks = format!(
+        r#"{COLOURED}printf '\033]11;?\033\\\033]4;1;?\033\\\033]4;2;?\033\\\033[c'; upto 22c show
+upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"#
+    );
+    inner.start("one", &["sh", "-c", &asks, "sh", ready.to_str().unwrap()]);
     fs::read(&ready).unwrap();
     let viewer = viewer(&inner, &keys).join("' '");
     let view = outer.start("view", &["sh", "-c", &format!("read x < '{}'; exec '{viewer}'", go.display())]);
@@ -2190,16 +2202,65 @@ fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_lo
     until("the colours are told", || fact(&view, "notice") == "1 told");
     fs::write(&go, "\n").unwrap();
     let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
-    let told = "^[[?997;2n^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c";
-    until("the pane is told the colours", || screen().contains(told));
-    // A turn the terminal says has the viewer ask again: answers it cannot read, or for no colour it
-    // keeps, are passed over, and keys typed meanwhile go to the pane.
-    send(&view.join("in"), "\x1b[?997;1n\x1b]11;junk\x07\x1b]4;99;rgb:1/2/3\x1b\\\x1b]10\x07xy");
-    until("what was typed is shown", || screen().contains(&format!("{told}xy")));
-    // A real turn: the viewer's terminal turns dark, and says so; the pane hears it from the viewer.
-    send(&view.join("ctl"), format!("colours #ffffff #000000 - #102030{palette}\n"));
-    until("the pane is told the turn", || screen().contains(&format!("{told}xy^[[?997;1n")));
-    assert_eq!(screen().trim_end(), format!("{told}xy^[[?997;1n"));
+    let mut told =
+        "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
+    until("the pane is told the colours", || screen().contains(&told));
+    // What the terminal sends, each in one write: answers (whenever they come, the first end theirs), answers
+    // cut short, Alt-], 997 that is no theme and a burst of them. Each key reaches the pane in order, and at
+    // once: not held for a probe (10 s), and no answer with it.
+    let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
+    let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
+    for (sent, shown) in [
+        ("\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;rgb:ffff/ffff/f0f0\x07", "x"),
+        ("\x1b]11;rgb:ff/y\x1b[?62;22c", "y"),
+        ("\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07", "^G"),
+        ("\x1b]xy", "^[]xy"),
+        (late, "z"),
+        ("\x1b[?997;9nw", "w"),
+        (&burst, "v"),
+    ] {
+        let at = Instant::now();
+        send(&view.join("in"), sent);
+        told.push_str(shown);
+        until(&format!("{shown} is shown"), || screen().contains(&told));
+        assert!(at.elapsed() < Duration::from_secs(5), "{shown} took {:?}", at.elapsed());
+    }
+    // A real turn: the viewer's terminal turns dark, palette 1 with it, and says so; the pane hears it from
+    // the viewer, which asks all its questions again.
+    send(&view.join("ctl"), format!("colours #ffffff #000000 - #405060{palette}\n"));
+    told.push_str("^[[?997;1n^[]4;1;rgb:4040/5050/6060^[\\^[[?62;22c");
+    until("the pane is told the turn", || screen().contains(&told));
+    assert_eq!(screen().trim_end(), told);
+}
+
+#[test]
+fn a_viewer_whose_terminal_answers_no_colour_takes_back_those_another_viewer_told() {
+    // Two viewers' terminals, panes of `outer`: one told white, one told nothing.
+    let (outer, inner) = (Session::new("souter"), Session::new("sinner"));
+    let keys = inner.0.join(".keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
+    assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
+    // Told white, the pane's program asks for the background until it is not answered (only DA1 is).
+    let asks = format!(
+        r#"{COLOURED}while printf '\033]11;?\033\\\033[c'; upto 22c; [ "$r" != "$da" ]; do sleep 0.02; done
+printf %s "$r" | cat -v; exec cat -v"#
+    );
+    inner.start("one", &["sh", "-c", &asks, "sh", ready.to_str().unwrap()]);
+    fs::read(&ready).unwrap();
+    let viewer = viewer(&inner, &keys);
+    let quoted = viewer.join("' '");
+    let white = outer.start("white", &["sh", "-c", &format!("read x < '{}'; exec '{quoted}'", go.display())]);
+    send(&white.join("ctl"), format!("colours #000000 #ffffff{}\nnotify told\n", " -".repeat(16)));
+    until("the colours are told", || fact(&white, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
+    until("the pane is told light", || screen().contains("^[[?997;2n^[[?62;22c"));
+    // The silent viewer shows it: it is told nothing is known (and no turn, from light to none).
+    outer.start("silent", &viewer);
+    let both = "^[[?997;2n^[[?62;22c^[[?62;22c";
+    until("the background is not answered", || screen().contains(both));
+    assert_eq!(screen().trim_end(), both);
 }
 
 #[test]

@@ -267,7 +267,7 @@ itself and for itself, with nobody watching (but for the colours a program did n
 | `CSI c`, `CSI > c` (device attributes) | `CSI ? 62;22 c` (a VT220 with colour) and `CSI > 70;0;0 c`: a kind of terminal no other gives (xterm is 41, tmux 84, Ghostty 1 with version 10), so nothing a program knows of another terminal's versions is turned on |
 | `DCS $ q … ST` (DECRQSS) | what the emulator keeps: `m` (the colours and looks in force, in the form with colons), `r` (the scroll region), `SP q` (the cursor's shape); "not valid" for anything else |
 | `OSC 10 ; ?`, `OSC 11 ; ?`, `OSC 4 ; N ; ?` | the colour, in xterm's form `rgb:rrrr/gggg/bbbb` with the question's BEL or ST, as "What a colour is" under "Whose rules it follows" says; not answered when none is known |
-| `CSI ? 996 n` | `CSI ? 997 ; 1 n` when the background `OSC 11 ; ?` would be answered with is dark, `; 2 n` when light (dark: 0.2126 R + 0.7152 G + 0.0722 B under half of the most); not answered when none is known. With mode 2031 set the same is sent unasked when the viewer's terminal turns dark from light or back |
+| `CSI ? 996 n` | `CSI ? 997 ; 1 n` when the background `OSC 11 ; ?` would be answered with is dark, `; 2 n` when light (dark: 0.2126 R + 0.7152 G + 0.0722 B under half of the most); not answered when none is known. With mode 2031 set the same is sent unasked when that background turns dark from light or back: from the one last known to another, however long none was known between; the first one known is told only to a program that asks |
 | `DCS + q NAMES ST` (XTGETTCAP) | each name by itself, from the table below; "not valid" for every other name, so a name fux does not know never hides one it does (answers past the 16 KiB of them the emulator lets wait at once are dropped, with a line in `log`; what waits for the program, typed bytes and answers together, is 64 KiB at most) |
 
 | Name | Value |
@@ -335,13 +335,22 @@ it sets is set all the same. From then on:
 The pane has one set of colours for its main and its alternate screen: the
 256 palette numbers and these two, no more. The cursor's colour (OSC 12)
 is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
-program did not set is the outer terminal's: a viewer asks its terminal once at its start for
-the default foreground and background and palette 0 to 15 (and again when the terminal says
-its theme turned, mode 2031, which the viewer turns on), and tells each pane it shows with
-`colours` on its `ctl`, with each `resize`; as with the size, the last viewer to show a pane
-is the one it hears. A pane no viewer showed yet, or one shown on a terminal that does not
-answer, is told nothing (palette 16 to 255: xterm's), and a program that waits for an answer
-with `CSI c` after its question goes on. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+program did not set is the outer terminal's. A viewer asks its terminal at its start for the
+default foreground and background and palette 0 to 15, then the device attributes (`CSI c`),
+whose answer ends the wait (10 seconds at most); it asks the same again when the terminal says
+its theme turned (mode 2031, which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other),
+one set at a time (a turn while one waits is asked once after it). Once the answers are in, it
+tells the pane it shows with `colours` on its `ctl`, when it shows it and again when they
+change; `-` for each the terminal did not answer, so a pane shown on a terminal that answered
+none is told no colour, whatever another viewer told it before. As with the size, the last
+viewer to show a pane is the one it hears. A pane no viewer showed yet, or one shown on a
+terminal that answers none, is told nothing (palette 16 to 255: xterm's), and a program that
+waits for an answer with `CSI c` after its question goes on. The terminal's answers are never
+keys: one that comes late (after the device attributes, or the 10 seconds) is still read as an
+answer; one cut short (`ESC ] 11;rgb:ff/`, then a key) is dropped up to the first byte that
+cannot be in one, and what follows is keys; one not whole when the terminal sends nothing more
+for a moment, as with a lone ESC, is dropped; and `ESC ]` followed by anything but `4;`, `10;`
+or `11;` is Alt-] and that. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 
@@ -393,8 +402,8 @@ lives: `flock -n "$D/main/build" true` fails while it does (Linux), and
 pane's name (above) and that have a valid `run`, in birth order (the time of `run`), then by
 name. It shows one of them at a time on the whole terminal, and asks that pane, through its
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
-changes or another pane is shown; a hidden pane keeps its size. With it, and whenever they
-change, it tells the pane its terminal's colours (`colours`, as far as the terminal answered). Which tab has the focus is
+changes or another pane is shown; a hidden pane keeps its size. When it shows a pane, once its
+terminal has answered, and whenever they change, it tells the pane its terminal's colours (`colours`, `-` for each not answered). Which tab has the focus is
 the viewer's own: two viewers of one workspace choose apart, and the last of them to ask
 sets a pane's size. A viewer starts on the first tab. A new pane is not shown until a script
 says `pane NAME`; when the tab shown goes, the next is shown, else the last; with no tab at

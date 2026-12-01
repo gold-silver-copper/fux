@@ -137,7 +137,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - **Other limits.**
   - The 50 tries in §3.3 are not a time bound.
   - Text older than `history.1` is gone.
-  - Two viewers on one pane each resize it and tell it their terminal's colours, and the last one wins.
+  - Two viewers on one pane each resize it and tell it their terminal's colours (all `-` from one whose terminal answered none), and the last one wins.
   - Killed viewers, scripts and installs leave their dot-names, unswept, but a `.ui.X` a minute old whose pane's holder is gone, which `keys/.picker` removes. Old `lib/V` folders stay until removed by hand.
 
 ## 5. Disposition
@@ -145,7 +145,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 **Removed** (decisions-v2):
 - **Splits:** `layout`, `.layout.new`, `fux layout`, the workspace lock, `N/row` and `N/col`, and the split, resize, move, arrange and zoom keys. Tabs only.
 - **`--out` jobs:** `out`, the job kind and the kind test. Every pane is a terminal.
-- **Telling programs about the outer terminal:** the `colours` and `keyboard` files, their staging, `told()` and the `../..` trust check. The colours came back as a `ctl` line instead (§2): the viewer asks its terminal (OSC 10, 11, 4 for 0 to 15, DA1 last) at its start and when it reports a theme turn (2031), and sends `colours …` to the pane it shows with each `resize`, the last viewer winning (§4); the holder keeps them in memory, for questions about colours the program did not set and for 996/997.
+- **Telling programs about the outer terminal:** the `colours` and `keyboard` files, their staging, `told()` and the `../..` trust check. The colours came back as a `ctl` line instead (§2): the viewer asks its terminal (OSC 10, 11, 4 for 0 to 15, DA1 last) at its start and again when it reports a theme turn (2031), one set at a time, and sends `colours …` to the pane it shows once the answers are in and when they change (all `-` when none came), the last viewer winning (§4); the holder keeps them in memory, for questions about colours the program did not set and for 996/997.
 - **Cell size in pixels** on `resize` (it existed for pictures only), and the **cursor colour** a program sets.
 - **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1), **links** (`main|alt/links`, the OSC 8 closer) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument).
 - **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; the prefix is `keys/.picker` and menus `lib/menu`, scripts that show a pane (§3.7).

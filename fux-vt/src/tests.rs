@@ -1500,6 +1500,16 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
         said.push(String::from_utf8(term.take(0).reply).unwrap());
     }
     assert_eq!(said, ["\x1b[?997;2n", "", "", "\x1b[?997;2n"], "the last: the outer black under its own, given back");
+    // The first one known is no turn, nor the same one again after none was known: the one last known counts.
+    let mut fresh = Term::new(8, 2);
+    fresh.feed(b"\x1b[?2031h");
+    let said: Vec<_> = [told, Colours::default(), told, Colours::default(), dark]
+        .map(|colours| {
+            fresh.tell_colours(colours);
+            String::from_utf8(fresh.take(0).reply).unwrap()
+        })
+        .into();
+    assert_eq!(said, ["", "", "", "", "\x1b[?997;1n"]);
     term.feed(b"\x1b[?2031l");
     term.tell_colours(dark);
     assert_eq!(term.take(0).reply, b"");

@@ -548,11 +548,13 @@ pub struct Told {
     pub cell: (usize, usize),
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
+    /// Whether the background was dark or light (2031's 1 or 2) when last known, kept while none is.
+    theme: Option<u8>,
 }
 
 impl Default for Told {
     fn default() -> Self {
-        Told { name: String::new(), cell: (10, 20), colours: Colours::default() }
+        Told { name: String::new(), cell: (10, 20), colours: Colours::default(), theme: None }
     }
 }
 
@@ -808,14 +810,16 @@ impl Term {
     /// Tells the terminal the outer terminal's colours, each kept until told again: a question
     /// about a colour the program did not set is answered with them. A program that asked to
     /// hear of it (mode 2031) is told when the background it would be answered with turns dark
-    /// from light or back, or is first known.
+    /// from light or back: from the one last known to another, however long none was known
+    /// between (the first known it is told only when it asks, `CSI ? 996 n`).
     pub fn tell_colours(&mut self, colours: Colours) {
-        let was = self.answer(Slot::Background).map(theme);
+        let was = self.answer(Slot::Background).map(theme).or(self.told.theme);
         self.told.colours = colours;
         let now = self.answer(Slot::Background).map(theme);
-        if self.screen.report_theme && now.is_some() && now != was {
+        if self.screen.report_theme && was.is_some() && now.is_some() && now != was {
             self.report_theme();
         }
+        self.told.theme = now.or(was);
     }
 
     /// The colour a question about `slot` is answered with: the program's, else the outer
