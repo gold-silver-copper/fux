@@ -30,8 +30,10 @@ const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// itself is the Escape key.
 const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
-/// begun waits for its end.
+/// begun (or, in the kitty protocol, any escape sequence) waits for its end.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
+/// The most bytes of an answer about a colour after its `ESC ]`.
+const ANSWER_MAX: usize = 64;
 /// For how long after a key went to a pane its echo is looked for every millisecond.
 const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
@@ -120,8 +122,12 @@ struct View {
     asking: Probe,
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
     colours: Option<Colours>,
-    /// Since when the terminal's answer about a colour at the start of `carry` was begun.
-    answer: Option<Instant>,
+    /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
+    held: Option<Instant>,
+    /// The kitty protocol's flags last put in force on the terminal (each time asked back, `CSI ? u`), and
+    /// whether it said its keys come in that protocol's form (flag 1): then no key is a lone ESC or `ESC ]`.
+    flags: Option<u8>,
+    kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
@@ -228,8 +234,10 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     let mut view = View {
         session,
         workspace,
-        asking: Probe { since: Some(Instant::now()), ..Probe::default() },
-        answer: None,
+        asking: Probe::default(),
+        held: None,
+        flags: None,
+        kitty: false,
         keys,
         tty,
         out,
@@ -264,6 +272,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         ctl_line: Vec::new(),
     };
     // (The terminal is asked to say when its theme turns, mode 2031, and its colours, the device attributes last.)
+    view.asking.ask(Instant::now());
     let asks = format!("\x1b[?2027$p\x1b[?2031h{}", questions());
     view.write(format!("\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u{asks}"));
     let result = view.run(&ctl, &wrote);
@@ -482,7 +491,7 @@ impl View {
         // (And a key still down in the pane that had them is let go there, before what comes
         // of it now is looked at.)
         self.leave(has.as_deref());
-        let since = self.answer.take();
+        let since = self.held.take();
         let mut at = 0;
         while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if let Some(marked) = self.pasting {
@@ -502,12 +511,15 @@ impl View {
                 at += END.len();
                 continue;
             }
+            // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
+            // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
+            let late = at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT);
+            let whole = if self.kitty { late } else { whole };
             // The terminal's answer about a colour, whenever it comes, is no key.
-            match reply(rest, whole, at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT)) {
+            match reply(rest, whole, late) {
                 Reply::Key => {}
-                Reply::Maybe => break,
-                Reply::Begun => {
-                    self.answer = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+                Reply::Maybe | Reply::Begun => {
+                    self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
                     break;
                 }
                 Reply::Taken(length, answer) => {
@@ -521,6 +533,7 @@ impl View {
             // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself.
             let alone = rest.starts_with(b"\x1b\x1b") && rest.get(1..).is_some_and(|after| reported(after, whole));
             let Some((length, name, event)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
+                self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
                 break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
@@ -553,9 +566,11 @@ impl View {
                     }
                 }
                 ("mode", _) => {}
+                // The kitty protocol's flags in force on the terminal: from here on its keys come so.
+                ("keys", flags) => self.kitty = flags.parse::<u8>().is_ok_and(|flags| flags & 1 != 0),
                 // The terminal's theme turned dark (1) or light (2), mode 2031: its colours are asked again.
                 ("theme", "?997;1" | "?997;2") => {
-                    if self.asking.ask() {
+                    if self.asking.ask(Instant::now()) {
                         self.write(questions());
                     }
                 }
@@ -581,24 +596,28 @@ impl View {
         }
     }
 
-    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15) for the set of
-    /// questions that waits; passes over anything else, and any answer when none waits.
+    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15; C `rgb:R/G/B`,
+    /// `rgba:R/G/B/A` of which the alpha is passed over, or `#` hex) for the sets of questions that wait;
+    /// passes over anything else (its slot stays `-`), and any answer when none waits.
     fn heard(&mut self, answer: &[u8]) {
         let text = String::from_utf8_lossy(answer);
-        if self.asking.since.is_none() {
-            return;
-        }
-        let colours = &mut self.asking.heard;
-        let slot = match text.split_once(';') {
-            Some(("10", value)) => Some((&mut colours.foreground, value)),
-            Some(("11", value)) => Some((&mut colours.background, value)),
-            Some(("4", rest)) => rest
-                .split_once(';')
-                .and_then(|(n, value)| Some((colours.palette.get_mut(n.parse::<usize>().ok()?)?, value))),
-            _ => None,
+        let (slot, value) = match text.split_once(';') {
+            Some(("10", value)) => (0, value),
+            Some(("11", value)) => (1, value),
+            Some(("4", rest)) => {
+                match rest.split_once(';').and_then(|(n, value)| Some((n.parse::<usize>().ok()?, value))) {
+                    Some((n @ 0..16, value)) => (2 + n, value),
+                    _ => return,
+                }
+            }
+            _ => return,
         };
-        if let Some((slot, Some(rgb))) = slot.map(|(slot, value)| (slot, colour(value))) {
-            *slot = Some(rgb);
+        let rgb = match value.strip_prefix("rgba:") {
+            Some(parts) => parts.rsplit_once('/').and_then(|(rgb, _)| colour(&format!("rgb:{rgb}"))),
+            None => colour(value),
+        };
+        if let Some(rgb) = rgb {
+            self.asking.hear(slot, rgb);
         }
     }
 
@@ -1056,6 +1075,12 @@ impl View {
         let set = if modes == self.modes { "" } else { modes.as_str() };
         self.write(format!("\x1b[?2026h\x1b[?25l{out}\x1b[m{cursor}{set}\x1b[?2026l"));
         (self.cursor, self.modes) = (cursor, modes);
+        // The terminal is asked which flags of the kitty protocol it put in force: its answer comes after its
+        // keys told the old way and before those told the new (one that knows none does not answer).
+        if self.flags != Some(keys) {
+            self.write("\x1b[?u".into());
+            self.flags = Some(keys);
+        }
         Ok(true)
     }
 }
@@ -1141,34 +1166,64 @@ fn questions() -> String {
     format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[c")
 }
 
-/// The viewer's questions about its terminal's colours: since when a set waits for its answers (until
-/// the device attributes', or `PROBE_WAIT`), whether it is to be asked again then, and the answers it
-/// heard so far. One set waits at a time, and one more at most after it. (A device attributes' answer
-/// that comes after its own set's deadline ends the set that waits then, if one does.)
+/// The viewer's sets of questions about its terminal's colours that wait for the device attributes' answer,
+/// oldest first, each with when it was asked, what it heard and whether its deadline (`PROBE_WAIT`) passed;
+/// and whether the questions are to be asked again once none is before its deadline. A terminal answers in
+/// order, and each set ends with one device attributes' answer: so an answer is the oldest set's, and the
+/// device attributes' answer ends that one. A set past its deadline is told as far as it was answered, and
+/// waits on for its end until the set after it is past its own too: then it is lost, and that set has what
+/// came since it was asked. So two sets wait at most: one past its deadline, and one before it.
 #[derive(Default)]
 pub(crate) struct Probe {
-    since: Option<Instant>,
+    sets: Vec<(Instant, Colours, bool)>,
     again: bool,
-    heard: Colours,
 }
 
 impl Probe {
-    /// Whether the questions are to be asked now: not while a set waits (then once more after it).
-    pub(crate) fn ask(&mut self) -> bool {
-        self.again = self.since.is_some();
+    /// Whether the questions are to be asked now: not while a set is before its deadline (then once more after).
+    pub(crate) fn ask(&mut self, now: Instant) -> bool {
+        self.again = self.sets.last().is_some_and(|(.., past)| !past);
         if !self.again {
-            *self = Probe { since: Some(Instant::now()), ..Probe::default() };
+            self.sets.push((now, Colours::default(), false));
         }
         !self.again
     }
 
-    /// The set that waits is over if its device attributes' answer came (`answered`) or its deadline is past
-    /// `now`: its answers, once, and whether the questions were asked again (`ask`).
+    /// Keeps a colour heard (0 the foreground, 1 the background, 2 + N palette N) for every set that waits:
+    /// it is the oldest one's, and once that one has ended what the one after it heard is forgotten.
+    pub(crate) fn hear(&mut self, slot: usize, rgb: [u8; 3]) {
+        for (_, colours, _) in &mut self.sets {
+            let slot = match slot {
+                0 => Some(&mut colours.foreground),
+                1 => Some(&mut colours.background),
+                n => colours.palette.get_mut(n - 2),
+            };
+            if let Some(slot) = slot {
+                *slot = Some(rgb);
+            }
+        }
+    }
+
+    /// A set is over when the device attributes' answer came (`answered`: the oldest that waits), or when
+    /// the newest is past its deadline at `now`: what it heard (the colours the terminal has now), and
+    /// whether the questions were asked again (`ask`).
     pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, bool)> {
-        self.since.filter(|since| answered || now.duration_since(*since) >= PROBE_WAIT)?;
-        self.since = None;
-        let heard = std::mem::take(&mut self.heard);
-        Some((heard, std::mem::take(&mut self.again) && self.ask()))
+        let heard = if answered {
+            (!self.sets.is_empty()).then(|| self.sets.remove(0).1)?
+        } else {
+            let (since, heard, past) = self.sets.last_mut()?;
+            if *past || now.duration_since(*since) < PROBE_WAIT {
+                return None;
+            }
+            *past = true;
+            *heard
+        };
+        // (What the next set heard so far was the one that ended; one before the newest that is past its deadline is lost.)
+        match answered {
+            true => self.sets.iter_mut().for_each(|(_, colours, _)| *colours = Colours::default()),
+            false => drop(self.sets.drain(..self.sets.len() - 1)),
+        }
+        Some((heard, self.again && self.ask(now)))
     }
 }
 
@@ -1186,23 +1241,21 @@ pub(crate) enum Reply<'a> {
 /// The terminal's answer about a colour at the start of `bytes`. It is begun by `ESC ] 10;`, `11;` or
 /// `4;N;` (N 0 to 255); before that, what may still become such waits for more only while the terminal
 /// sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end
-/// however its bytes come, to its deadline (`late`: past it, it is dropped): `rgb:` and three parts of 1 to
-/// 4 hex digits parted by `/`, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first byte that
-/// cannot go on with it ends it: what came before is dropped, and that byte and those after it are keys.
+/// however its bytes come, to its deadline (`late`: past it, it is dropped): any printable bytes, `ANSWER_MAX`
+/// at most after `ESC ]`, then BEL or ST (what they say is read afterwards). Any other byte ends it: what came
+/// before is dropped, and that byte and those after it are keys.
 pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
     let Some(text) = bytes.strip_prefix(b"\x1b]") else { return Reply::Key };
-    let start = match head(text) {
-        Ok(start) => start,
-        Err(maybe) => return if maybe && !whole { Reply::Maybe } else { Reply::Key },
-    };
-    let rest = text.get(start..).unwrap_or_default();
-    let fits = (0..rest.len()).find(|&k| value(rest.get(..=k).unwrap_or_default()) == Fit::No).unwrap_or(rest.len());
-    let (answer, at) = (text.get(..start + fits), 2 + start + fits);
-    match (value(rest.get(..fits).unwrap_or_default()), rest.get(fits), rest.get(fits + 1)) {
-        (Fit::Whole, Some(0x07), _) => Reply::Taken(at + 1, answer),
-        (Fit::Whole, Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
-        (Fit::Whole, Some(0x1b), None) | (_, None, _) if !late => Reply::Begun,
-        (Fit::Whole, Some(0x1b), None) | (_, None, _) => Reply::Taken(bytes.len(), None),
+    if let Err(maybe) = head(text) {
+        return if maybe && !whole { Reply::Maybe } else { Reply::Key };
+    }
+    let printable = text.iter().take(ANSWER_MAX).take_while(|b| (0x20..=0x7e).contains(*b)).count();
+    let (answer, at, room) = (text.get(..printable), 2 + printable, printable < ANSWER_MAX);
+    match (text.get(printable), text.get(printable + 1)) {
+        (Some(0x07), _) => Reply::Taken(at + 1, answer),
+        (Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
+        (Some(0x1b), None) | (None, _) if room && !late => Reply::Begun,
+        (Some(0x1b), None) | (None, _) if room => Reply::Taken(bytes.len(), None),
         _ => Reply::Taken(at, None),
     }
 }
@@ -1227,37 +1280,11 @@ fn head(text: &[u8]) -> Result<usize, bool> {
     }
 }
 
-/// How the text after an answer's head stands to a colour, as `reply` reads one.
-#[derive(PartialEq)]
-enum Fit {
-    No,
-    Part,
-    Whole,
-}
-
-fn value(text: &[u8]) -> Fit {
-    let hex = |part: &[u8], most: usize| part.len() <= most && part.iter().all(u8::is_ascii_hexdigit);
-    let (fits, whole) = match (text.strip_prefix(b"rgb:"), text.strip_prefix(b"#")) {
-        (Some(parts), _) => {
-            let parts: Vec<&[u8]> = parts.split(|&b| b == b'/').collect();
-            let fits = parts.len() <= 3 && parts.iter().all(|part| hex(part, 4));
-            let full = parts.iter().rev().skip(1).all(|part| !part.is_empty());
-            (fits && full, parts.len() == 3 && parts.last().is_some_and(|part| !part.is_empty()))
-        }
-        (_, Some(digits)) => (hex(digits, 12), !digits.is_empty() && digits.len() % 3 == 0),
-        _ => (b"rgb:".starts_with(text), false),
-    };
-    match (fits, whole) {
-        (false, _) => Fit::No,
-        (_, false) => Fit::Part,
-        _ => Fit::Whole,
-    }
-}
-
 /// Whether `bytes` begin with the terminal's own words: an answer about a colour (or what may become one), or a
-/// report (the device attributes, its theme, a mode, its window's focus, the mouse).
+/// report (the device attributes, its theme, a mode, its keys' flags, its window's focus, the mouse).
 fn reported(bytes: &[u8], whole: bool) -> bool {
-    let report = |name: &str| ["terminal:", "theme:", "mode:", "focus:", "mouse:"].iter().any(|r| name.starts_with(r));
+    let report =
+        |name: &str| ["terminal:", "theme:", "mode:", "keys:", "focus:", "mouse:"].iter().any(|r| name.starts_with(r));
     reply(bytes, whole, false) != Reply::Key || keys::next(bytes, whole).is_some_and(|(_, name, _)| report(&name))
 }
 

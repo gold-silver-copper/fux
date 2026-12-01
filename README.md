@@ -337,27 +337,42 @@ The pane has one set of colours for its main and its alternate screen: the
 is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
 program did not set is the outer terminal's. A viewer asks its terminal at its start for the
 default foreground and background and palette 0 to 15, then the device attributes (`CSI c`),
-whose answer ends the wait (10 seconds at most: then the set is over all the same); it asks the
-same again when the terminal says its theme turned (mode 2031, which the viewer turns on:
-`CSI ? 997 ; 1 n` or `; 2 n`, no other), one set at a time (a turn while one waits is asked once
-after it is over). Once the first set is over, it tells the pane it shows with `colours` on its
-`ctl` what the last set over was answered, when it shows it and again when a set gives others;
+whose answer ends the set (after 10 seconds it is told as far as it was answered, and its end is
+still waited for); it asks the same again when the terminal says its theme turned (mode 2031,
+which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other), one set at a time (a turn
+while one waits is asked once it is over or past its 10 seconds). A terminal answers in order, so
+an answer is the oldest set's that waits, and a device attributes' answer ends that set: a set
+past its 10 seconds whose answers come late is told whole when they end, and the set asked after
+it then hears only its own. (One still unended when the set after it is past its 10 seconds too
+is given up: that set has what came since it was asked.) Once the first set is over, it tells
+the pane it shows with `colours` on its `ctl` what the last set over was answered, when it shows
+it and again when a set gives others;
 `-` for each that set was not answered, so a pane shown on a terminal that answered none is told
 no colour, whatever another viewer or an earlier set told it before. As with the size, the last
 viewer to show a pane is the one it hears. A pane no viewer showed yet, or one shown on a
 terminal that answers none, is told nothing (palette 16 to 255: xterm's), and a program that
 waits for an answer with `CSI c` after its question goes on. An answer is begun by
-`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255) and is `rgb:` and three parts of 1 to 4 hex digits
-parted by `/`, or `#` and 3, 6, 9 or 12 hex digits, then BEL or `ESC \`. Begun, it is never keys:
-it waits for its end however slowly its bytes come, for 10 seconds at most, and is then dropped.
-The first byte that cannot go on with it (`x` after `rgb:ffff/ffff/ffff`, a fifth digit, BEL
-after `rgb:ff/`, an ESC but that of `ESC \`) ends it: what came before is dropped, and that byte
-and what follows are keys. One that comes when no set waits (after the device attributes, or the
-10 seconds) is taken and not used. What may still become a beginning (`ESC ] 1`) waits only as a
-lone ESC does, a moment, else it is keys: `ESC ]` followed by anything else is Alt-] and that. An
-ESC that comes just before an answer or the terminal's report (the device attributes, 997, a
-mode, focus, the mouse) is the Escape key, and a lone ESC is the Escape key after that moment,
-whatever the viewer waits for. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255), and is any printable bytes (64 at most after `ESC ]`)
+up to BEL or `ESC \`. Its own bytes are never keys: it waits for its end however slowly they
+come, for 10 seconds at most, and is then dropped. What it says is read after: `rgb:` and three
+parts of hex digits, `rgba:` and four (urxvt's, with a translucent background: the alpha is
+passed over), or `#` and hex digits; any other is no colour (`-`). Any other byte (a control
+byte, an ESC but that of `ESC \`) ends it: what came before is dropped, and that byte and what
+follows are keys. One that comes when no set waits is taken and not used. An ESC that comes just
+before an answer or the terminal's report (the device attributes, 997, a mode, the kitty flags,
+focus, the mouse) is the Escape key. How long the rest waits depends on how the terminal tells
+keys. While the pane shown asked for the kitty keyboard protocol's flag 1, the viewer puts it in
+force on its terminal and asks back (`CSI ? u`); from the terminal's answer on, Escape and Alt-]
+are escape codes of their own and no key is a lone ESC or `ESC ]`, so whatever begins with ESC
+waits for its end by what it says alone (10 seconds at most): so in a terminal that takes the
+protocol (kitty, foot, Ghostty, Alacritty, among others) with a program that asks (an editor,
+fish). Otherwise (xterm, urxvt, the Linux console; any terminal while the pane shown did not ask)
+keys come in the old form: there a lone ESC is the Escape key after a moment (4 ms of quiet), and
+what may still become an answer's beginning (`ESC ] 1`) waits only that long, else it is keys
+(`ESC ]` and the rest are Alt-] and those). That is the one limit: an answer paused inside its
+first bytes, before its `;`, is typed into the pane. A terminal writes an answer in one piece, so
+only a link between (ssh, koh) may part it so; xterm and urxvt do not send 997 either, and are
+asked at the start only. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 

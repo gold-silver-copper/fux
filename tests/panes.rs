@@ -2206,20 +2206,25 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
     until("the pane is told the colours", || screen().contains(&told));
     // What the terminal sends, each in one write unless parted (50 ms between): answers (whenever they come,
-    // however slowly, the first end theirs), answers cut short (the first byte that cannot go on with one is
-    // a key), an Escape just before an answer or a report, Alt-], 997 that is no theme and a burst of them.
+    // however slowly, the first end theirs, whatever their printable bytes), answers cut short (a byte that is
+    // not printable is a key), an Escape just before an answer or a report, Alt-], 997 that is no theme and a
+    // burst of them.
     // Each key reaches the pane in order, and at once: not held for a probe (10 s), and no answer with it.
     let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
     let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
     let answer = "\x1b]11;rgb:ffff/ffff/ffff";
     for (sent, shown) in [
         (&["\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;rgb:ffff/ffff/f0f0\x07"][..], "x"),
-        (&["\x1b]11;rgb:ff/y\x1b[?62;22c"], "y"),
+        (&["\x1b]11;rgb:ff/\x1b[?62;22cy"], "y"),
         (&["\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07"], "^G"),
         (&["\x1b]11;rgb:ffff/", "ffff/ffff\x1b\\a"], "a"),
         (&[&format!("{answer}\x1b"), "\\b"], "b"),
-        (&[&format!("{answer}k\x07")], "k^G"),
-        (&[&format!("{answer}a\x1b[?62;22c")], "a"),
+        (&[&format!("{answer}k\x07m")], "m"),
+        (&[&format!("{answer}\x01n")], "^An"),
+        (&["\x1b]11;rgba:0000/0000/0000/dddd\x1b\\r"], "r"),
+        (&["\x1b]11;rgba:0000/", "0000/0000/dddd\x07s"], "s"),
+        // (The one limit with keys in the old form: a pause before an answer's head is whole.)
+        (&["\x1b]11", ";rgb:ffff/ffff/ffff\x1b\\"], "^[]11;rgb:ffff/ffff/ffff^[\\"),
         (&[&format!("\x1b{answer}\x1b\\q")], "^[q"),
         (&["\x1b\x1b[?62;22cd"], "^[d"),
         (&["\x1b]xy"], "^[]xy"),
@@ -2246,49 +2251,114 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
     assert_eq!(screen().trim_end(), told);
 }
 
+/// A viewer whose terminal is a pty of the test's own: what the viewer writes is kept (`written`), and what the
+/// test writes to `master` is what the terminal sends. Its session's one pane runs `program`, and the viewer
+/// shows it.
+struct Fake {
+    inner: Session,
+    master: fs::File,
+    written: Arc<Mutex<Vec<u8>>>,
+    over: Arc<AtomicBool>,
+    child: std::process::Child,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Fake {
+    fn new(name: &str, program: &str) -> Fake {
+        use std::os::fd::AsFd;
+        let inner = Session::new(name);
+        let keys = inner.0.join(".keys");
+        fs::create_dir_all(&keys).unwrap();
+        inner.start("one", &["sh", "-c", program]);
+        let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel: 0, ypixel: 0 }).unwrap();
+        let args = viewer(&inner, &keys);
+        let mut command = inner.command(&args[0]);
+        command.args(&args[1..]).stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let (written, over) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let reader = {
+            let (written, over, mut master) = (written.clone(), over.clone(), master.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while !over.load(Ordering::Relaxed) {
+                    let _ = fuxix::wait([(Some(master.as_fd()), fuxix::POLLIN)], 20);
+                    if let Ok(n @ 1..) = master.read(&mut buffer) {
+                        written.lock().unwrap().extend_from_slice(&buffer[..n]);
+                    }
+                }
+            })
+        };
+        Fake { inner, master, written, over, child, reader: Some(reader) }
+    }
+
+    fn written(&self) -> String {
+        String::from_utf8_lossy(&self.written.lock().unwrap()).into_owned()
+    }
+
+    fn screen(&self) -> String {
+        read(&self.inner.0.join("main/one/shown/screen")).replace('\n', "")
+    }
+
+    /// The terminal sends these, 50 ms apart.
+    fn send(&self, parts: &[&str]) {
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (&self.master).write_all(part.as_bytes()).unwrap();
+        }
+    }
+
+    /// The viewer is told to quit, and has: the pane's screen then.
+    fn quit(mut self) -> String {
+        send(&view_fifo(&self.inner.0), "quit\n");
+        assert!(self.child.wait().unwrap().success());
+        self.over.store(true, Ordering::Relaxed);
+        self.reader.take().unwrap().join().unwrap();
+        self.screen().trim_end().to_string()
+    }
+}
+
 #[test]
 fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_a_turn_after_its_deadline() {
-    use std::os::fd::AsFd;
-    // The viewer's terminal is a pty of the test's own, which answers nothing; what the viewer writes is kept.
-    let inner = Session::new("dasilent");
-    let keys = inner.0.join(".keys");
-    fs::create_dir_all(&keys).unwrap();
-    inner.start("one", &["sh", "-c", "stty raw -echo; printf r''eady; exec cat -v"]);
-    let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel: 0, ypixel: 0 }).unwrap();
-    let args = viewer(&inner, &keys);
-    let mut command = inner.command(&args[0]);
-    command.args(&args[1..]).stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::null());
-    let (mut child, started) = (command.spawn().unwrap(), Instant::now());
-    let (written, over) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
-    let reader = {
-        let (written, over, mut master) = (written.clone(), over.clone(), master.try_clone().unwrap());
-        std::thread::spawn(move || {
-            let mut buffer = [0u8; 4096];
-            while !over.load(Ordering::Relaxed) {
-                let _ = fuxix::wait([(Some(master.as_fd()), fuxix::POLLIN)], 20);
-                if let Ok(n @ 1..) = master.read(&mut buffer) {
-                    written.lock().unwrap().extend_from_slice(&buffer[..n]);
-                }
-            }
-        })
-    };
-    let asked = || String::from_utf8_lossy(&written.lock().unwrap()).matches("\x1b]10;?").count();
-    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
-    until("the viewer asks its terminal and the pane is ready", || asked() == 1 && screen().contains("ready"));
+    // The pane's program shows what it reads, and is told of turns of the theme (2031).
+    let started = Instant::now();
+    let fake = Fake::new("dasilent", "stty raw -echo; printf '\\033[?2031h'; printf r''eady; exec cat -v");
+    let asked = || fake.written().matches("\x1b]10;?").count();
+    until("the viewer asks its terminal and the pane is ready", || asked() == 1 && fake.screen().contains("ready"));
     // A lone Escape reaches the pane at once, not at the probe's deadline.
     let at = Instant::now();
-    (&master).write_all(b"\x1b").unwrap();
-    until("the Escape is shown", || screen().contains("ready^["));
+    fake.send(&["\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("ready^["));
     assert!(at.elapsed() < Duration::from_secs(5), "the Escape took {:?}", at.elapsed());
-    // A turn while the set waits is asked once that set's deadline is past.
-    (&master).write_all(b"\x1b[?997;1n").unwrap();
+    // The first set (A) is answered light, and no more; a turn while it waits is asked (B) once A's deadline
+    // is past, and A is told as far as it was answered.
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?997;1n"]);
     until("the turn is asked", || asked() == 2);
     assert!(started.elapsed() >= Duration::from_secs(10), "asked again after {:?}", started.elapsed());
-    send(&view_fifo(&inner.0), "quit\n");
-    assert!(child.wait().unwrap().success());
-    over.store(true, Ordering::Relaxed);
-    reader.join().unwrap();
-    assert_eq!(screen().trim_end(), "ready^[");
+    // Then, in order: A's late answer (dark) and its device attributes, then B's (light) and its. A is told
+    // whole (a turn to dark), then B (a turn to light).
+    fake.send(&["\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c"]);
+    until("A is told whole", || fake.screen().contains("^[[?997;1n"));
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
+    until("B is told", || fake.screen().contains("^[[?997;2n"));
+    assert_eq!(fake.quit(), "ready^[^[[?997;1n^[[?997;2n");
+}
+
+#[test]
+fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_however_slowly_they_come() {
+    // The pane's program asks for keys in the kitty protocol's form (flag 1), which the viewer puts in force
+    // on its terminal and asks back: from the terminal's answer on, no key of its is a lone ESC or `ESC ]`.
+    let fake = Fake::new("kittyslow", "stty raw -echo; printf '\\033[>1u'; printf r''eady; exec cat -v");
+    let asked = || fake.written().split_once("\x1b[=1u").is_some_and(|(_, after)| after.contains("\x1b[?u"));
+    until("the viewer puts flag 1 in force and asks", || asked() && fake.screen().contains("ready"));
+    // An answer's head parted from the rest by 50 ms is an answer still; an ESC before an ESC is Escape, and
+    // the device attributes' answer parted from its ESC is that answer.
+    fake.send(&["\x1b[?1u\x1b]11", ";rgb:ffff/ffff/ffff\x1b\\k"]);
+    until("k is shown", || fake.screen().contains("readyk"));
+    fake.send(&["\x1b\x1b", "[?62;22ce"]);
+    until("e is shown", || fake.screen().contains("readyk^[e"));
+    assert_eq!(fake.quit(), "readyk^[e");
 }
 
 #[test]

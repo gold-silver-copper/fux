@@ -16,41 +16,89 @@ fn terminal_mode_and_focus_reports_are_not_keys() {
     assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "mode:2027;2".into())));
     // And its window's gain and loss of the keys as that, not as a key.
     assert_eq!(next(b"\x1b[Ox", false), Some((3, "focus:O".into())));
+    // And its answer about the kitty protocol's flags in force.
+    assert_eq!(next(b"\x1b[?1u", false), Some((5, "keys:1".into())));
 }
 
 #[test]
 fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
+    use crate::term::Colours;
     use crate::view::{Probe, Reply, reply};
     use std::time::{Duration, Instant};
-    // Fifty turns while one set waits: asked once more when it is over, and no more. Its deadline ends it as
-    // its device attributes do, once.
+    let (t0, s) = (Instant::now(), Duration::from_secs);
+    // Fifty turns while one set waits: asked once more when its deadline is past, and no more. A device
+    // attributes' answer ends the oldest set; one with no set waiting ends none.
     let mut probe = Probe::default();
-    assert_eq!((0..50).filter(|_| probe.ask()).count(), 1);
-    assert!(probe.over(false, Instant::now()).is_none());
-    assert!(probe.over(false, Instant::now() + Duration::from_secs(11)).is_some_and(|(_, again)| again));
-    assert!(probe.over(true, Instant::now()).is_some_and(|(_, again)| !again));
-    assert!(probe.over(true, Instant::now()).is_none());
+    assert!(probe.ask(t0));
+    assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
+    assert!(probe.over(false, t0 + s(9)).is_none());
+    assert!(probe.over(false, t0 + s(10)).is_some_and(|(_, again)| again));
+    assert!(probe.over(false, t0 + s(11)).is_none());
+    assert!(probe.over(true, t0 + s(11)).is_some_and(|(_, again)| !again));
+    assert!(probe.over(true, t0 + s(11)).is_some_and(|(_, again)| !again));
+    assert!(probe.over(true, t0 + s(11)).is_none());
+    // A set A past its deadline while a turn waits: B is asked. What comes is in order: A's late answers and
+    // its device attributes' answer (palette 2 too), then B's (light, and no palette 1 or 2). A is told as far
+    // as it was answered, then whole, then B is told: B's own, with `-` for palette 1 and 2 that A had.
+    let ([dark, late, light], p1) = ([[0x10; 3], [0x20; 3], [0xf0; 3]], [0xcc, 4, 4]);
+    let told = |background: [u8; 3], palette1: Option<[u8; 3]>| {
+        let mut colours = Colours { background: Some(background), ..Colours::default() };
+        colours.palette[1] = palette1;
+        colours
+    };
+    let (mut probe, mut late_only) = (Probe::default(), Colours::default());
+    late_only.background = Some(late);
+    probe.ask(t0);
+    probe.hear(1, dark);
+    probe.hear(3, p1);
+    assert!(!probe.ask(t0 + s(1)));
+    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, Some(p1)), true)));
+    probe.hear(1, late);
+    probe.hear(4, p1);
+    let mut whole = told(late, Some(p1));
+    whole.palette[2] = Some(p1);
+    assert_eq!(probe.over(true, t0 + s(11)), Some((whole, false)));
+    probe.hear(1, light);
+    assert_eq!(probe.over(true, t0 + s(12)), Some((told(light, None), false)));
+    // The same with A's device attributes' answer before any of B's answers (A heard all it hears in time).
+    let mut probe = Probe::default();
+    probe.ask(t0);
+    probe.hear(1, dark);
+    probe.ask(t0 + s(1));
+    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, None), true)));
+    assert_eq!(probe.over(true, t0 + s(11)), Some((told(dark, None), false)));
+    probe.hear(1, light);
+    assert_eq!(probe.over(true, t0 + s(12)), Some((told(light, None), false)));
+    // A terminal that never answers the device attributes: A is lost at B's deadline, and B has what came
+    // since B was asked.
+    let mut probe = Probe::default();
+    probe.ask(t0);
+    probe.hear(1, dark);
+    probe.ask(t0 + s(1));
+    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, None), true)));
+    probe.hear(1, late);
+    probe.ask(t0 + s(11));
+    assert_eq!(probe.over(false, t0 + s(20)), Some((late_only, true)));
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
     let with = |more: &[u8]| [&answer[..], more].concat();
+    let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd";
     for (bytes, whole, late, is) in [
-        // Whole, BEL or ST, the first end theirs; `#` forms too; and palette numbers to 255.
+        // Whole, BEL or ST, the first end theirs, whatever its printable bytes say: `#`, urxvt's `rgba:`, junk.
         (with(b"\x1b\\x\x07"), false, false, Reply::Taken(25, Some(&answer[2..]))),
         (b"\x1b]10;#fff\x07".to_vec(), false, false, Reply::Taken(10, Some(&b"10;#fff"[..]))),
         (b"\x1b]4;255;rgb:0/0/0\x07".to_vec(), false, false, Reply::Taken(18, Some(&b"4;255;rgb:0/0/0"[..]))),
+        ([&rgba[..], b"\x1b\\q"].concat(), false, false, Reply::Taken(31, Some(&rgba[2..]))),
+        (with(b"k\x07m"), false, false, Reply::Taken(25, Some(&b"11;rgb:ffff/ffff/ffffk"[..]))),
         // Begun, it waits for its end whatever the time between its bytes, the end's ESC alone too, to its deadline.
         (b"\x1b]11;".to_vec(), true, false, Reply::Begun),
-        (b"\x1b]11;rgb:ffff/".to_vec(), true, false, Reply::Begun),
+        (rgba[..20].to_vec(), true, false, Reply::Begun),
         (with(b"\x1b"), true, false, Reply::Begun),
         (with(b"\x1b"), true, true, Reply::Taken(24, None)),
-        // The first byte that cannot go on with it, and those after, are keys: a fifth digit, a fourth part,
-        // an end too soon, another ESC, a sixth `#` digit that is no `#` form's.
-        (with(b"x\x07"), false, false, Reply::Taken(23, None)),
-        (with(b"a\x1b[?62;22c"), false, false, Reply::Taken(23, None)),
-        (with(b"/0\x07"), false, false, Reply::Taken(23, None)),
-        (b"\x1b]11;rgb:ff/\x07".to_vec(), false, false, Reply::Taken(12, None)),
+        // Any other byte, and those after, are keys: a control byte, another ESC, more than 64 bytes.
+        (with(b"\x01\x07"), false, false, Reply::Taken(23, None)),
+        (with(b"a\x1b[?62;22c"), false, false, Reply::Taken(24, None)),
         (with(b"\x1b[A"), false, false, Reply::Taken(23, None)),
-        (b"\x1b]11;#1234567890123\x07".to_vec(), false, false, Reply::Taken(18, None)),
-        (b"\x1b]11;#12345\x07".to_vec(), false, false, Reply::Taken(11, None)),
+        ([&answer[..], &[b'f'; 60]].concat(), true, false, Reply::Taken(66, None)),
         // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
         (b"\x1b]4;25".to_vec(), false, false, Reply::Maybe),
         (b"\x1b]4;25".to_vec(), true, false, Reply::Key),

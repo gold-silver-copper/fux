@@ -113,6 +113,8 @@ fn sequence(parameters: &str, last: u8) -> (String, Option<Event>) {
         }
         // The terminal's answer to "what are you": not a key, but ours to read.
         (b'c', _) if first.starts_with('?') => return (format!("terminal:{parameters}"), None),
+        // Its answer to which flags of the kitty protocol are in force: `?FLAGS`.
+        (b'u', _) if first.starts_with('?') => return (format!("keys:{}", parameters.trim_start_matches('?')), None),
         // The terminal's window gained or lost the keys (it was asked to say: mode 1004).
         (b'I' | b'O', _) if parameters.is_empty() => return (format!("focus:{}", char::from(last)), None),
         // Its theme turned dark or light (it was asked to say: mode 2031).
