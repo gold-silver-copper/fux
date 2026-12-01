@@ -1424,9 +1424,15 @@ fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
 
 #[test]
 fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_that_changes_it() {
-    // In rows and columns, then in pixels of the cell `CSI 14 t` counts (10x20 until told).
-    let mut term = term(8, 2, "\x1b[?2048h\x1b[?2048$p\x1b[14t");
-    assert_eq!(term.take(0).reply, b"\x1b[48;2;8;40;80t\x1b[?2048;1$y\x1b[4;40;80t");
+    // In rows and columns, then in pixels of the cell told: of none, 0 and 0, and `CSI 14 t` and `16 t` are not answered.
+    let mut term = term(8, 2, "\x1b[?2048h\x1b[?2048$p\x1b[14t\x1b[16t\x1b[18t");
+    assert_eq!(term.take(0).reply, b"\x1b[48;2;8;0;0t\x1b[?2048;1$y\x1b[8;2;8t");
+    // A cell told is told at the next resize, also of the same size, and answered at once.
+    term.told().cell = Some((10, 20));
+    term.feed(b"\x1b[14t\x1b[16t");
+    assert_eq!(term.take(0).reply, b"\x1b[4;40;80t\x1b[6;20;10t");
+    term.resize(8, 2);
+    assert_eq!(term.take(0).reply, b"\x1b[48;2;8;40;80t");
     term.resize(10, 3);
     term.resize(10, 3);
     assert_eq!(term.take(0).reply, b"\x1b[48;3;10;60;100t", "one report, none for the same size");
@@ -1441,13 +1447,18 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     term.resize(9, 3);
     assert_eq!(term.take(0).reply, b"\x1b[48;3;8;60;80t\x1b[?2048;2$y");
     // A cell told too big for the sum is answered at the most there is, as `CSI 14 t` is.
-    term.told().cell = (usize::MAX, usize::MAX);
+    term.told().cell = Some((usize::MAX, usize::MAX));
     term.feed(b"\x1b[?2048h\x1b[14t");
     let most = usize::MAX;
     assert_eq!(
         String::from_utf8_lossy(&term.take(0).reply),
         format!("\x1b[48;3;9;{most};{most}t\x1b[4;{most};{most}t")
     );
+    // A cell no longer known is cleared: pixels 0 again, and no answer.
+    term.told().cell = None;
+    term.resize(9, 3);
+    term.feed(b"\x1b[14t\x1b[16t");
+    assert_eq!(term.take(0).reply, b"\x1b[48;3;9;0;0t");
 }
 
 #[test]

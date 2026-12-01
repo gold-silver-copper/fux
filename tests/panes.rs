@@ -2129,22 +2129,26 @@ fn a_program_that_writes_its_cwd_as_soon_as_it_runs_keeps_it() {
 
 #[test]
 fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it_printed_nothing() {
-    // It sets mode 2048, takes the size that answers that (80x24, the cell 10x20 pixels), says on a FIFO
-    // that it waits, and then reads the next report, printing nothing.
+    // It sets mode 2048, takes the size that answers that (80x24, in pixels 0 and 0: no cell is known), says on a
+    // FIFO that it waits, and then reads the next reports, printing nothing: the size of a cell `ctl` told, then none.
     let session = Session::new("inband");
     let ready = session.root().join("ready");
     assert!(Command::new("mkfifo").arg(&ready).ended().success());
-    let report = |rows: u32, cols: u32| format!("\\033[48;{rows};{cols};{};{}t", rows * 20, cols * 10);
+    let report = |rows: u32, cols: u32, (w, h): (u32, u32)| {
+        let report = format!("\\033[48;{rows};{cols};{};{}t", rows * h, cols * w);
+        format!("[ \"$(head -c {})\" = \"$(printf '{report}')\" ]", report.len() - 3) // (`\\033` is one byte)
+    };
     let waits = format!(
-        "stty raw -echo; printf '\\033[?2048h'; [ \"$(head -c 19)\" = \"$(printf '{}')\" ]; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; \
-         [ \"$(head -c 19)\" = \"$(printf '{}')\" ]",
-        report(24, 80),
-        report(12, 40),
+        "stty raw -echo; printf '\\033[?2048h'; {}; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; {} && {}",
+        report(24, 80, (0, 0)),
+        report(12, 40, (9, 21)),
+        report(10, 30, (0, 0)),
     );
     let pane = session.start("p", &["sh", "-c", &waits, "sh", ready.to_str().unwrap()]);
     // (Opening the FIFO waits for the program to open it.)
     fs::read(&ready).unwrap();
-    send(&pane.join("ctl"), "resize 40 12\n");
+    // (A resize with no cell says none is known any more.)
+    send(&pane.join("ctl"), "resize 40 12 9 21\nresize 30 10\n");
     let waited = session.fux().arg("wait").arg(&pane).run();
     assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
 }
@@ -2255,7 +2259,7 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
 
 /// A viewer whose terminal is a pty of the test's own: what the viewer writes is kept (`written`), and what the
 /// test writes to `master` is what the terminal sends. Its session's one pane runs `program`, and the viewer
-/// shows it.
+/// shows it. The terminal is 80x24, and its window `pixels` wide and high (0 and 0: it does not say).
 struct Fake {
     inner: Session,
     master: fs::File,
@@ -2266,13 +2270,13 @@ struct Fake {
 }
 
 impl Fake {
-    fn new(name: &str, program: &str) -> Fake {
+    fn new(name: &str, program: &str, (xpixel, ypixel): (u16, u16)) -> Fake {
         use std::os::fd::AsFd;
         let inner = Session::new(name);
         let keys = inner.0.join(".keys");
         fs::create_dir_all(&keys).unwrap();
         inner.start("one", &["sh", "-c", program]);
-        let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel: 0, ypixel: 0 }).unwrap();
+        let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel, ypixel }).unwrap();
         let args = viewer(&inner, &keys);
         let mut command = inner.command(&args[0]);
         command.args(&args[1..]).stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::null());
@@ -2322,12 +2326,37 @@ impl Fake {
 }
 
 #[test]
+fn a_pane_is_told_the_pixels_of_its_viewers_terminal_and_none_when_it_says_none() {
+    // The pane's program shows its size in-band (mode 2048) as it changes, and its pty's size (rows, columns,
+    // pixels wide and high) when `w` is typed.
+    let program = r#"stty raw -echo; printf '\033[?2048h'; while c=$(dd bs=1 count=1 2>/dev/null); do case $c in
+        w) perl -e '$c = $^O eq "darwin" ? 0x40087468 : 0x5413; ioctl(STDIN, $c, $w = "\0" x 8) or die;
+            print "=", join(",", unpack "S4", $w), "."';; *) printf %s "$c" | cat -v;; esac; done"#;
+    // A window of 720x480 pixels in 80x24 cells has a cell of 9x20; one of 0 says none, and so is one of fewer
+    // pixels than cells.
+    for (i, (pixels, report, winsize)) in [
+        ((725, 487), "^[[48;24;80;480;720t", "=24,80,720,480."),
+        ((0, 0), "^[[48;24;80;0;0t", "=24,80,0,0."),
+        ((70, 480), "^[[48;24;80;0;0t", "=24,80,0,0."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fake = Fake::new(&format!("pixels{i}"), program, pixels);
+        until("the size is told", || fake.screen().ends_with(report));
+        fake.send(&["w"]);
+        until("the pty's size is shown", || fake.screen().ends_with(winsize));
+        assert!(fake.quit().ends_with(&format!("{report}{winsize}")), "{pixels:?}");
+    }
+}
+
+#[test]
 fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_no_more_after_its_deadline() {
     // The pane's program is told of turns of the theme (2031), shows the first byte it reads, and asks its
     // background once it reads a second.
     let program = "stty raw -echo; printf '\\033[?2031h'; printf r''eady; dd bs=1 count=1 2>/dev/null | cat -v
         dd bs=1 count=1 >/dev/null 2>&1; printf '\\033]11;?\\033\\\\'; exec cat -v";
-    let fake = Fake::new("dasilent", program);
+    let fake = Fake::new("dasilent", program, (0, 0));
     let asked = || fake.written().matches("\x1b]10;?").count();
     until("the viewer asks its terminal and the pane is ready", || asked() == 1 && fake.screen().contains("ready"));
     let since = Instant::now();
@@ -2350,7 +2379,7 @@ fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_a
 #[test]
 fn a_viewer_holds_no_key_behind_a_report_or_answer_cut_short_past_its_deadline() {
     // Keys in the old form; the terminal answers no device attributes.
-    let fake = Fake::new("cutshort", "stty raw -echo; printf r''eady; exec cat -v");
+    let fake = Fake::new("cutshort", "stty raw -echo; printf r''eady; exec cat -v", (0, 0));
     until("the pane is ready", || fake.screen().contains("ready"));
     // Enter inside a device attributes' answer cut short reaches the pane at once, alone: no byte of the answer.
     let since = Instant::now();
@@ -2379,7 +2408,7 @@ fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_
     // The pane's program asks for keys in the kitty protocol's form (flag 1), which the viewer puts in force
     // on its terminal and asks back: from the terminal's answer on, no key of its is a lone ESC or `ESC ]`.
     let program = "stty raw -echo; printf '\\033[>1u\\033[?2031h'; printf r''eady; exec cat -v";
-    let fake = Fake::new("kittyslow", program);
+    let fake = Fake::new("kittyslow", program, (0, 0));
     let asked = || fake.written().split_once("\x1b[=1u").is_some_and(|(_, after)| after.contains("\x1b[?u"));
     until("the viewer puts flag 1 in force and asks", || asked() && fake.screen().contains("ready"));
     // An answer parted anywhere (50 ms between) is an answer still (dark). One cut short, and one whose alpha is
@@ -3626,8 +3655,11 @@ fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
 #[test]
 fn a_link_a_pane_prints_is_one_run_in_its_row_and_its_viewer_ends_it_and_a_file_of_someones_own_draws_none() {
     let link = "\x1b]8;;https://fux.example/x\x1b\\";
-    let fake =
-        Fake::new("links", "printf 'a\\033]8;x=1;https://fux.example/x\\033\\\\linked\\033]8;;\\007b'; exec cat");
+    let fake = Fake::new(
+        "links",
+        "printf 'a\\033]8;x=1;https://fux.example/x\\033\\\\linked\\033]8;;\\007b'; exec cat",
+        (0, 0),
+    );
     until("the viewer draws the link", || fake.written().contains(link));
     let styled = read(&fake.inner.0.join("main/one/shown/screen.styled"));
     assert_eq!(styled.lines().next(), Some(&*format!("a{link}linked\x1b]8;;\x1b\\b")));

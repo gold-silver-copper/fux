@@ -89,7 +89,7 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         size.ok_or(format!("{name} is not a number from 1 to {SIZE_MAX}"))
     };
     let (cols, rows) = (number("COLUMNS", 80)?, number("LINES", 24)?);
-    let size = winsize(cols, rows);
+    let size = winsize(cols, rows, None);
     let mut child = Command::new(program);
     child.args(program_args).current_dir(cwd);
     // The slave stays open until this function ends, so that output a program wrote just before it
@@ -120,9 +120,12 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
     holder.start(child)
 }
 
-/// A pty's size: in cells, and in pixels as the emulator tells a program that asks (a cell of 10 by 20).
-fn winsize(cols: u16, rows: u16) -> Winsize {
-    Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 }
+/// A pty's size: in cells, and in pixels by the cell (width, height) of the terminal a viewer shows the
+/// pane on, as the emulator tells a program that asks (0 when not known; at most what a winsize holds).
+fn winsize(cols: u16, rows: u16, cell: Option<(u16, u16)>) -> Winsize {
+    let (w, h) = cell.unwrap_or_default();
+    let (xpixel, ypixel) = (cols.saturating_mul(w), rows.saturating_mul(h));
+    Winsize { cols, rows, xpixel, ypixel }
 }
 
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
@@ -397,9 +400,17 @@ impl Holder {
                 _ => return Err("kill takes one SIGNAL, a number, or none".into()),
             },
             Some("resize") => {
+                // (With the size of a cell in pixels of the viewer's terminal, when it knows it: else none is known.)
                 let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
-                let [cols @ 1..=500, rows @ 1..=500] = numbers[..] else {
-                    return Err("resize takes COLS ROWS, each 1 to 500".into());
+                let (cols, rows, cell) = match numbers[..] {
+                    [cols @ 1..=500, rows @ 1..=500] => (cols, rows, None),
+                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=u16::MAX, h @ 1..=u16::MAX] => (cols, rows, Some((w, h))),
+                    _ => {
+                        return Err(
+                            "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none"
+                                .into(),
+                        );
+                    }
                 };
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
@@ -407,8 +418,9 @@ impl Holder {
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
-                sys::set_winsize(master, winsize(cols, rows)).map_err(|e| e.to_string())?;
+                sys::set_winsize(master, winsize(cols, rows, cell)).map_err(|e| e.to_string())?;
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
+                self.term.told().cell = cell.map(|(w, h)| (usize::from(w), usize::from(h)));
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
             // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
@@ -425,7 +437,8 @@ impl Holder {
             }
             _ => {
                 return Err(
-                    "not a command (kill [SIGNAL], resize COLS ROWS, colours FG BG C0..C15, notify TEXT)".into()
+                    "not a command (kill [SIGNAL], resize COLS ROWS [CELLW CELLH], colours FG BG C0..C15, notify TEXT)"
+                        .into(),
                 );
             }
         }

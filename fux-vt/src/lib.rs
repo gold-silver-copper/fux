@@ -607,21 +607,20 @@ enum Which {
 }
 
 /// What whoever keeps a terminal tells it of the world outside it.
+#[derive(Default)]
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
-    /// The size of a cell in pixels, for a program that asks for the screen's.
-    pub cell: (usize, usize),
+    /// The size of a cell in pixels, width and height, of the terminal the screen is shown on, if
+    /// that is known: a program is told pixels only from it (none of them while it is `None`). The
+    /// size in-band (mode 2048) tells it at the next `Term::resize`.
+    pub cell: Option<(usize, usize)>,
+    /// The cell at the last `Term::resize`.
+    resized: Option<(usize, usize)>,
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
     /// Whether the background was dark or light (2031's 1 or 2) when last known, kept while none is.
     theme: Option<u8>,
-}
-
-impl Default for Told {
-    fn default() -> Self {
-        Told { name: String::new(), cell: (10, 20), colours: Colours::default(), theme: None }
-    }
 }
 
 /// A terminal's own colours, each as far as it said: its default foreground and background (OSC
@@ -1512,7 +1511,13 @@ impl Term {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
         let was = self.screen.cols();
+        // (Another cell at the same size is another size in pixels: told in-band, nothing else changes.)
+        let new_cell = self.told.resized != self.told.cell;
+        self.told.resized = self.told.cell;
         if (cols, rows) == (was, self.screen.rows()) {
+            if new_cell && self.screen.report_size {
+                self.report_size();
+            }
             return;
         }
         // A command is being typed if the shell's last two marks are a prompt and where its
@@ -1630,16 +1635,17 @@ impl Term {
         }
     }
 
-    /// The size in-band (mode 2048), in pixels with the cell `CSI 14 t` counts.
+    /// The size in-band (mode 2048), in pixels with the cell `CSI 14 t` counts (0 and 0 when no cell is known).
     fn report_size(&mut self) {
-        let ((rows, cols), (height, width)) = ((self.screen.rows(), self.screen.cols()), self.pixels());
+        let ((rows, cols), (height, width)) =
+            ((self.screen.rows(), self.screen.cols()), self.pixels().unwrap_or_default());
         self.respond(&format!("\x1b[48;{rows};{cols};{height};{width}t"));
     }
 
-    /// The screen's size in pixels, height and width, by the cell the holder told (at most `usize::MAX`).
-    fn pixels(&self) -> (usize, usize) {
-        let (w, h) = self.told.cell;
-        (self.screen.rows().saturating_mul(h), self.screen.cols().saturating_mul(w))
+    /// The screen's size in pixels, height and width, by the cell the holder told (at most `usize::MAX`), if one is known.
+    fn pixels(&self) -> Option<(usize, usize)> {
+        let (w, h) = self.told.cell?;
+        Some((self.screen.rows().saturating_mul(h), self.screen.cols().saturating_mul(w)))
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.
@@ -2342,13 +2348,19 @@ impl Term {
                 }
             }
             (0, 0, b't') => {
-                let (cols, rows, (w, h)) = (self.screen.cols(), self.screen.rows(), self.told.cell);
+                let (cols, rows) = (self.screen.cols(), self.screen.rows());
+                // (Pixels not known are not answered, as xterm answers none it does not allow.)
                 match self.arg(0, 0) {
                     14 => {
-                        let (height, width) = self.pixels();
-                        self.respond(&format!("\x1b[4;{height};{width}t"));
+                        if let Some((height, width)) = self.pixels() {
+                            self.respond(&format!("\x1b[4;{height};{width}t"));
+                        }
                     }
-                    16 => self.respond(&format!("\x1b[6;{h};{w}t")),
+                    16 => {
+                        if let Some((w, h)) = self.told.cell {
+                            self.respond(&format!("\x1b[6;{h};{w}t"));
+                        }
+                    }
                     18 => self.respond(&format!("\x1b[8;{rows};{cols}t")),
                     // The title put aside (the oldest is forgotten past 8), and brought back.
                     // (`22;1` and `23;1` are the icon's name, which is not kept.)

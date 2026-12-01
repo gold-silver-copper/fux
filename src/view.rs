@@ -55,8 +55,8 @@ struct Pane {
     /// The size the pane says it has (`size`), if it says one.
     size: (usize, usize),
     state: String,
-    /// The size last asked for: asked once, not fought over.
-    asked: Option<(usize, usize)>,
+    /// The `resize` line last asked for (the size, and the cell in pixels if known): asked once, not fought over.
+    asked: Option<String>,
     /// The `colours` line last sent to it.
     colours: Option<String>,
     /// The title its program set (the `title` file), without control characters.
@@ -865,6 +865,9 @@ impl View {
             return Ok(false);
         }
         let mut size = sys::winsize(&self.tty)?;
+        // The size of a cell in pixels, if the terminal says how many its window has (it is not asked: none is guessed).
+        let cell = |pixels: u16, cells: u16| pixels.checked_div(cells).filter(|cell| *cell > 0);
+        let cell = cell(size.xpixel, size.cols).zip(cell(size.ypixel, size.rows));
         // A terminal larger than the largest pane is drawn in its top left corner.
         (size.cols, size.rows) = (size.cols.min(SIZE_MAX as u16), size.rows.min(SIZE_MAX as u16));
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
@@ -930,17 +933,19 @@ impl View {
         if current.is_some() {
             let pane = &mut self.pane.1;
             pane.read(&directory, seen, held);
-            // The pane shown is asked once to take the whole terminal's size.
-            if pane.asked != Some((w, h)) {
-                if pane.size != (w, h) {
-                    let resize = format!("resize {w} {h}\n");
+            // The pane shown is asked once to take the whole terminal's size, and its cell in pixels where it is
+            // known (it may be another than the pane had: at the same size it is told too).
+            let pixels = cell.map(|(cw, ch)| format!(" {cw} {ch}")).unwrap_or_default();
+            let resize = format!("resize {w} {h}{pixels}\n");
+            if pane.asked.as_ref() != Some(&resize) {
+                if pane.size != (w, h) || cell.is_some() {
                     if matches!(send_to(&directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
-                        pane.asked = Some((w, h));
+                        pane.asked = Some(resize);
                     } else if held {
                         resize_pending = true;
                     }
                 } else {
-                    pane.asked = Some((w, h));
+                    pane.asked = Some(resize);
                 }
             }
             for y in 0..h {
@@ -1388,7 +1393,7 @@ impl Pane {
             return;
         }
         let colours = self.colours.clone();
-        let new = Pane { seen: Some(seen), looked: self.looked, asked: self.asked, colours, ..Pane::default() };
+        let new = Pane { seen: Some(seen), looked: self.looked, asked: self.asked.clone(), colours, ..Pane::default() };
         let last = std::mem::replace(self, new);
         let fact = |name: &str, most: u64| text(&directory.join(name), most);
         let numbers = |text: &str| {
