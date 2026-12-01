@@ -1,5 +1,5 @@
 #!/bin/sh
-# the last command's output in the editor
+# output
 # group: Panes
 # A shell that marks its prompts (OSC 133) says where a command's output starts
 # and ends: the pane's `marks` has, for each mark, the line's number counted from

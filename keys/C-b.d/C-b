@@ -1,4 +1,4 @@
 #!/bin/sh
-# send C-b to the pane
+# send C-b
 # group: Session
 [ -p pane/in ] && printf '\002' 1<>pane/in

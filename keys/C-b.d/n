@@ -1,4 +1,4 @@
 #!/bin/sh
-# next tab
+# next
 # group: Tabs
-echo next
+exec "$(readlink keys)/.go" next

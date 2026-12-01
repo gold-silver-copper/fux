@@ -1,4 +1,4 @@
 #!/bin/sh
-# previous tab
+# previous
 # group: Tabs
-echo prev
+exec "$(readlink keys)/.go" prev

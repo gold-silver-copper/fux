@@ -3394,6 +3394,70 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   `round_due`, with a unit test of its rates (40 rounds a second under output,
   up to 125 for a trickle, half a second at most while drawing).
 
+- **D134. The default prefix is a picker of the tabs, and its keys act on the tab chosen**
+  (the owner's, 2026-11-30, after using it for a day; replaces the default `C-b` of the menu,
+  which stays as `"$(fux lib)"/menu`). `C-b` shows the workspace's tabs in the viewer's order,
+  numbered as `C-b 1`…`9` reach them, the tab shown chosen, the chosen one's screen beside the
+  list. A letter is a command, not a filter: a file of `C-b.d/` runs on the tab chosen (its
+  `pane`), so `C-b n`, `C-b x y`, `C-b [` are what they were, and after ↑ ↓ they are about another
+  tab; `/` filters. Opening on the tab shown, not on the tab that most wants you, keeps `C-b x`
+  closing the tab you see (space goes to the one that wants you). The keys follow tmux's where it
+  has one, and none needs Shift: `c n p l 1-9 , d [`, `w` the tabs, `s` the workspaces (choose-tree,
+  choose-session), `g` a grid of the tabs' screens, `o` the last output (was `S-c`), `x y`/`x k` close
+  or hang up (`k` was its own key). Gone with their keys: `S-p` (now `[`, which opens at the last
+  command's prompt where the shell marks prompts), `w h` and `w l` (the workspaces are newest first,
+  so `C-b s` Enter is the last one), `w n` (a name typed in `C-b s` that no workspace has starts
+  one; the name is yours, not the next free `wN`), and `.pick` with its finders.
+  How it is drawn was measured, not guessed, by `tools/picker` (a real viewer in containers, every
+  screen it publishes read back): the pane is born at the terminal's size and shown once its first
+  frame is drawn (shown at once, it was blank for about three screens of each opening); each frame
+  is one write in mode 2026; where to go is told the viewer by its FIFO before the picker's pane
+  ends (else the tab shown before flashed between the two, on 21 of 24 goings); the pane's folder
+  goes 0.1 s after its holder (removed at once, the viewer drew it blank once in about 20
+  closings); a character two columns wide counts two (else a wide title scrolled the frame). The
+  picker is plain sh and awk, tested under bash, bash 3.2 (macOS's sh, built in the bench's
+  image), dash and busybox sh with gawk, mawk, the one true awk (macOS's) and busybox awk. bash 3.2
+  failed it twice where the others did not, both found by macOS's CI: it reads a byte that is not
+  ASCII into a name before it (`"$cap…"`), and ends a `$(` at a `case` pattern's `)`; a unit test
+  holds the default scripts to the first, and `(pattern)` avoids the second. Left in the viewer:
+  going back to a tab that is writing at that moment draws it blank for one frame about once in
+  80 (`Pane::read` keeps nothing of a first read taken mid-round): a fix of its own.
+
+- **D135. The picker trusts names, not what a row or a title says** (the review of D134, four
+  seats). A row's directory is made of the workspace's and the checked name, never read from the
+  row: a working directory with a tab in it shifted the fields, and `x y` closed whatever directory
+  the row then named. Titles, directories and states are made single lines of no control character
+  before they are written in a row, and what holds a title is printed with `printf '%s\n'`, never
+  `echo` (dash's and macOS's `echo` read `x\nquit` as two lines, the second a viewer command).
+  The tab order is `.go --tabs`, shared by `.go` and the picker: `stat` (`-c` on GNU and busybox,
+  `-f` on macOS) gives `run`'s mtime to the nanosecond, sorted, then the name; `ls -tr` reversed
+  the name of a tie, and busybox's `ls` counts whole seconds. What removes a workspace (C-d) asks
+  the lock (`lib/held`), as D4 has it, not the picker's display priority (an ended workspace with
+  a notice is ended; a hung-up pane still held runs); `x` closes each pane as `C-b x y` does before
+  the folder goes, never `rm -rf` under live holders, and of the workspace named when it asked. A
+  key run on a tab of another workspace tells the viewer that workspace first; its folder has a
+  link `shown`, the tab the viewer showed, which `C-b l` returns to (not the row chosen). The
+  sweep of stale `.ui.X` iterates the glob, not words of `find`, and the picker's answer is in its
+  `.ui.X`, so no other viewer's sweep takes it.
+
+- **D136. A question is about what it named; names are text** (the second review of D134). Every
+  question keeps what it asked of: `x`'s on a tab the tab's folder (gone: nothing runs), C-d the
+  names it counted, each removed on `y` only if its locks are still free. C-d counts by the lock
+  alone (`lib/held`): a lost pane's `holder` pid may be another process's by now. A `.ui.X` names in
+  `.by` the picker that reads its `.ans`, and the sweep leaves it while that pid lives (a reused pid
+  keeps a folder too long, never takes an answer). `.picker.awk` compares names as strings: awk
+  compares two fields that look like numbers as numbers, and `1` was `01`. `.go --tabs` gives `stat`
+  only the checked names and reads its fields by what they are, not how many: some busybox builds
+  print `%y` without a zone or a fraction; macOS's `%.9Fm` is `tv_sec.tv_nsec` printed as integers
+  (file_cmds `stat.c`), so it loses no nanosecond.
+
+- **D137. A tab is its run, not its name** (the third review of D134). A key script of the picker
+  carries its tab's folder and `run` (FORMAT: which run a folder is) in `.ans`; a question saves
+  them when it opens. The answer is refused if the folder is gone, a link, or another run under
+  the same name, and the wrapper asks again just before it runs the script, after the picker's
+  pane has ended: a name can be closed and started again in between. An empty tab (the workspaces
+  view with no tab shown) still runs on the workspace alone.
+
 ## The old fux3's bugs: which classes are gone
 
 From the seventy-odd reproductions in the notes of 2026-11-18.

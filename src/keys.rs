@@ -1,16 +1,16 @@
 //! Keys: the bytes a terminal sends, cut into keys with names, and the
 //! default key scripts. A key's name is the name of the file that is run for
 //! it: `C-b`, `v`, `up`, `S-h`, `M-left`, `f5`. The default `C-b` runs the
-//! menu script (`lib/menu`) on the folder `C-b.d/`.
+//! picker (`keys/.picker`): the tabs, and the keys of the folder `C-b.d/` on the one chosen.
 
 /// The scripts written to the keys directory when it does not exist yet.
 macro_rules! scripts {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../keys/", $name)))),*] };
 }
 pub const DEFAULT: &[(&str, &str)] = scripts!(
-    ".new-shell" ".shell" ".empty" ".pick" ".edit" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b" "C-b.d/d"
-    "C-b.d/k" "C-b.d/n" "C-b.d/p" "C-b.d/S-c" "C-b.d/S-p" "C-b.d/w/.about" "C-b.d/w/g" "C-b.d/w/h" "C-b.d/w/l"
-    "C-b.d/w/n" "C-b.d/x/.about" "C-b.d/x/y"
+    ".new-shell" ".shell" ".empty" ".edit" ".go" ".picker" ".picker.awk" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b"
+    "C-b.d/d" "C-b.d/l" "C-b.d/n" "C-b.d/o" "C-b.d/p" "C-b.d/1" "C-b.d/2" "C-b.d/3" "C-b.d/4" "C-b.d/5" "C-b.d/6"
+    "C-b.d/7" "C-b.d/8" "C-b.d/9" "C-b.d/x/.about" "C-b.d/x/k" "C-b.d/x/y"
 );
 
 /// The key at the start of `bytes`: how many bytes it is, its name, and what more it says. The
