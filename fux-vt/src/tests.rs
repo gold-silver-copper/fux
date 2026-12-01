@@ -2451,8 +2451,8 @@ fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
     assert!(t.take(0).refused == [crate::LINKS_FULL] && t.screen.links.uris.len() == 4096);
     t.feed(b"\x1b[41;1H\x1b[2K\x1b]8;;http://new\x1b\\y");
     assert_eq!(cell(&t, 40, 0), None);
-    // A screen erased whole has its links back at once (as a replay into a terminal wants).
-    t.feed(b"\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
+    // Both screens erased whole have their links back at once (as a replay into a terminal wants).
+    t.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
     assert_eq!((cell(&t, 0, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
     // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none,
     // on each of its cells: a run is never cut.
@@ -2464,10 +2464,11 @@ fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
     let kept: Vec<bool> = (0..7).map(|x| read.screen.cell_at(0, x).unwrap().link.is_some()).collect();
     assert!(kept == [true, true, true, true, true, false, false] && styled.len() < 8300, "{kept:?}");
     // A link broken off (CAN, SUB, an ESC) or past the bound of a string ends the one open and is refused.
-    for cut in ["\x18", "\x1a", "\x1b[m", &format!("{}\x1b\\", "a".repeat(crate::STRING_MAX))] {
-        let mut t = term(4, 1, &format!("\x1b]8;;http://a\x1b\\\x1b]8;;http://b{cut}x"));
-        assert_eq!(t.screen.cell_at(0, 0).unwrap().link, None, "{:?}", &cut[..cut.len().min(9)]);
-        assert!(t.take(0).refused.contains(&crate::LINK_REFUSED));
+    let over = format!("\x1b]8;;http://b{}\x1b\\", "a".repeat(crate::STRING_MAX));
+    for cut in ["\x1b]8;;http://b\x18", "\x1b]8;;http://b\x1a", "\x1b]8;;http://b\x1b[m", "\x1b]8\x18", &over] {
+        let mut t = term(4, 1, &format!("\x1b]8;;http://a\x1b\\{cut}x"));
+        assert_eq!(t.screen.cell_at(0, 0).unwrap().link, None, "{:?}", &cut[..cut.len().min(16)]);
+        assert_eq!(t.take(0).refused, [crate::LINK_REFUSED], "{:?}", &cut[..cut.len().min(16)]);
     }
 }
 
@@ -2481,6 +2482,12 @@ fn sweeping_the_links_costs_a_bounded_share_of_the_bytes_wherever_a_feed_ends() 
     t.feed(fresh.as_bytes());
     let most = 1 + fresh.len() / (2 * 100 * 50);
     assert!(t.screen.links.sweeps <= most, "{} sweeps, {most} at most", t.screen.links.sweeps);
+    // Erasing one screen ends no wait: a sweep looks through both.
+    let mut t = Term::new(100, 50);
+    (0..4096).for_each(|n| t.feed(format!("\x1b]8;;http://{n}\x1b\\x").as_bytes()));
+    t.feed(b"\x1b]8;;\x1b\\\x1b[?1049h");
+    (0..100).for_each(|_| t.feed(b"\x1b[2J\x1b]8;;http://absent\x1b\\"));
+    assert!(t.screen.links.sweeps <= 1, "{} sweeps", t.screen.links.sweeps);
     // The same stream fed whole, and a byte at a time, links the same cells: bytes pay as they come.
     let stream = format!(
         "{}\x1b[H\x1b]8;;http://full\x1b\\{}\x1b[H\x1b]8;;http://after\x1b\\z",

@@ -260,12 +260,13 @@ impl Palette {
 /// The targets of the links (OSC 8) on both screens, each kept once (empty: a free place), and the link
 /// of what is printed next (`active`, 0: none). Those no cell has are taken back when room is wanted
 /// (`Term::link`), and the next time not before as many bytes came as that sweep looked at cells and
-/// places (`wait`; a screen erased whole ends it).
+/// places (`wait`), unless both screens were erased whole with no link open since (`clean`, a bit each).
 #[derive(Default)]
 pub(crate) struct Links {
     uris: Vec<(u64, Box<str>)>,
     active: u16,
     wait: usize,
+    clean: u8,
     #[cfg(test)]
     sweeps: usize,
 }
@@ -1445,11 +1446,12 @@ impl Term {
             return self.refuse(LINK_REFUSED);
         }
         let mut id = self.screen.links.find(uri);
-        if id.is_none() && self.screen.links.wait == 0 {
+        if id.is_none() && (self.screen.links.wait == 0 || self.screen.links.clean == 3) {
             self.sweep();
             id = self.screen.links.find(uri);
             self.screen.links.wait = 2 * self.screen.cols() * self.screen.rows() + LINKS_MAX;
         }
+        self.screen.links.clean = 0;
         let Some(id) = id else { return self.refuse(LINKS_FULL) };
         self.screen.links.active = id;
     }
@@ -1731,7 +1733,11 @@ impl Term {
                 // (The one byte too many is kept: the string's length says that it is dropped.)
                 _ if self.string.len() == STRING_MAX + 1 => {
                     self.string.push(byte);
-                    self.refuse("a control string over 4 MiB (a clipboard, a title) was dropped");
+                    self.refuse(if self.string.starts_with(b"]8;") {
+                        LINK_REFUSED
+                    } else {
+                        "a control string over 4 MiB (a clipboard, a title) was dropped"
+                    });
                 }
                 _ => {}
             },
@@ -1902,11 +1908,14 @@ impl Term {
     fn end_string(&mut self, end: Option<&str>) {
         self.state = State::Ground;
         let string = std::mem::take(&mut self.string);
-        let Some(end) = end.filter(|_| string.len() <= STRING_MAX + 1) else {
-            // A link broken off or past its bound ends the one open, and is refused, its target unread.
-            if string.starts_with(b"]8;") {
+        let over = string.len() > STRING_MAX + 1;
+        let Some(end) = end.filter(|_| !over) else {
+            // A link broken off or past its bound (refused as it passed it) ends the one open, its target unread.
+            if string == b"]8" || string.starts_with(b"]8;") {
                 self.screen.links.active = 0;
-                self.refuse(LINK_REFUSED);
+                if !over {
+                    self.refuse(LINK_REFUSED);
+                }
             }
             return;
         };
@@ -2172,10 +2181,9 @@ impl Term {
                     _ => return,
                 };
                 self.erase(from, to);
-                // (A screen erased whole, as a replay begins, has its links back at the next sweep: the
-                // erase took as long as the sweep's scan of its cells.)
-                if last == b'J' && from == first && to == end {
-                    self.screen.links.wait = 0;
+                // (Both screens erased whole with no link open, as a replay begins: `Links::clean`.)
+                if last == b'J' && from == first && to == end && self.screen.links.active == 0 {
+                    self.screen.links.clean |= 1 << u8::from(self.screen.is_alt());
                 }
             }
             (0, 0, b'X') => self.erase((row, col), (row, col.saturating_add(n).min(self.screen.cols()))),
