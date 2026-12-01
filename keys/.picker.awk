@@ -15,6 +15,9 @@
 # and a character as wide as two columns (East Asian, most emoji) counts two: a row too wide would
 # wrap, and scroll the frame.
 function clean(s) { gsub(/[\001-\037\177]/, " ", s); return s }
+# Whether two names are one: as text (a field and an environment's value that look like numbers
+# are compared as numbers otherwise, and 1 would be 01).
+function same(a, b) { return ("" a) == ("" b) }
 # The columns of the character that begins at byte i of s (a lead byte): 1 or 2.
 function wide(s, i,   b0, b1, b2, cp) {
   b0 = ORD[substr(s, i, 1)]
@@ -135,7 +138,7 @@ BEGIN {
     if (split(line, x, "\t") != 12 || x[1] !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/) continue
     x[10] = ENVIRON["IN"] "/" x[1]
     if (x[12] != "") { nb = x[12]; sub(/.*\//, "", nb); x[12] = nb ~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ ? x[10] "/" nb : "" }
-    if (x[1] == typed) taken = 1
+    if (same(x[1], typed)) taken = 1
     # (The ended workspaces are many, and wanted seldom: they are left out until you filter.)
     if (mode == "w" && F == "" && x[3] == 3 && x[5] != 1) { hid++; continue }
     s = score(tolower(x[6]), tolower(x[7] " " x[8]))
@@ -153,8 +156,8 @@ BEGIN {
   # (Chosen first: the tab shown (DEF), else the first row that is not what is shown, so that enter
   # goes somewhere; the row that starts a new one only if nothing else matches.)
   sel = 0
-  for (i = 1; i <= n; i++) if (want != "" && R[O[i], 1] == want) sel = i
-  if (!sel && want == "") for (i = 1; i <= n; i++) if (ENVIRON["DEF"] != "" && R[O[i], 1] == ENVIRON["DEF"]) sel = i
+  for (i = 1; i <= n; i++) if (want != "" && same(R[O[i], 1], want)) sel = i
+  if (!sel && want == "") for (i = 1; i <= n; i++) if (ENVIRON["DEF"] != "" && same(R[O[i], 1], ENVIRON["DEF"])) sel = i
   if (!sel) { sel = 1; for (i = n; i >= 1; i--) if (R[O[i], 5] != 1 && R[O[i], 3] != "new") sel = i }
 
   # The foot: a question or a word, then the keys (those of the key scripts in the tab views, then

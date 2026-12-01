@@ -19,20 +19,27 @@ seen() {
 # tabs WORKSPACE: the viewer's order is the mtime of each tab's `run`, to the nanosecond, then the
 # name. `ls -t` cannot give it (it breaks ties by name the other way round when reversed, and
 # busybox's counts whole seconds): `stat` can, as `-c` (GNU, busybox) or `-f` (macOS, the BSDs).
-# (A line that is not the one field count of its stat is a name with a blank or a line end: left out,
-# as every name that is not a tab's.)
+# Only the tabs' names are given it, so its lines are NAME/run SECONDS then the time: `%y`'s
+# `DATE HH:MM:SS[.FRACTION] [ZONE]` (no fraction, or no zone, in some busybox builds: the fraction
+# is then 0), or `%.9Fm`'s SECONDS.NANOSECONDS (BSD stat prints tv_sec and tv_nsec as two integers,
+# `%lld.%09ld`, not a float). Each field is checked; a line that fails is left out.
 tabs() (
   set +f; cd "$1" 2> /dev/null || exit 0
-  m=f; stat -c %Y / > /dev/null 2>&1 && m=c
-  if [ $m = c ]; then stat -c '%Y %y %n' -- */run; else stat -f '%.9Fm %N' -- */run; fi 2> /dev/null |
-    awk -v m="$m" '
-      m == "c" && NF == 5 { s = $1; f = $3; sub(/^[^.]*\.?/, "", f); p = $5 }
-      m == "f" && NF == 2 { s = $1; f = ""; i = index(s, "."); if (i) { f = substr(s, i + 1); s = substr(s, 1, i - 1) } p = $2 }
-      (m == "c" && NF != 5) || (m == "f" && NF != 2) { next }
+  set --
+  for d in */; do
+    d=${d%/}
+    case $d in '' | -* | .* | *[!A-Za-z0-9._-]*) continue ;; esac
+    [ ${#d} -le 64 ] && [ -f "$d/run" ] && set -- "$@" "$d/run"
+  done
+  [ $# -gt 0 ] || exit 0
+  if stat -c %Y / > /dev/null 2>&1; then stat -c '%n %Y %y' -- "$@"; else stat -f '%N %m %.9Fm' -- "$@"; fi 2> /dev/null |
+    awk '
+      $1 !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*\/run$/ || $2 !~ /^[0-9]+$/ { next }
       {
-        n = p
-        if (!sub(/\/run$/, "", n) || n !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ || length(n) > 64) next
-        printf "%s %s %s\n", s, substr(f "000000000", 1, 9), n
+        n = $1; sub(/\/run$/, "", n); f = ""
+        if (NF >= 4 && $4 ~ /^[0-9]+:[0-9]+:[0-9]+\.[0-9]+$/) { f = $4; sub(/^[^.]*\./, "", f) }
+        else if (NF == 3 && $3 ~ /^[0-9]+\.[0-9]+$/) { f = $3; sub(/^[^.]*\./, "", f) }
+        printf "%s %s %s\n", $2, substr(f "000000000", 1, 9), n
       }' | LC_ALL=C sort -k1,1n -k2,2 -k3,3 | awk '{ print $3 }'
 )
 [ "$1" = --seen ] && { seen "$2"; exit 0; }
@@ -69,6 +76,6 @@ seen "$w/$to"
 # (The title is a program's, one line with no control character but what a program may say: it is
 # printed as text, never read by echo, whose backslashes would make it lines of commands.)
 title=; [ -f "$w/$to/title" ] && IFS= read -r title < "$w/$to/title"
-case $title in *[[:cntrl:]]*) title=$(printf '%s' "$title" | tr '\001-\037\177' ' ') ;; esac
+case $title in *[[:cntrl:]]*) title=$(printf '%s' "$title" | LC_ALL=C tr '\001-\037\177' ' ') ;; esac
 printf 'pane %s\n' "$to"
 printf '%s\n' "$j/$n $to${title:+ · $title}"
