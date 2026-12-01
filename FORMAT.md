@@ -22,7 +22,8 @@ The rules have no exceptions. fux writes no name that is not a row in §2.
 CONFIG = $XDG_CONFIG_HOME/fux (else ~/.config/fux)
   keys/   lib/V/{here,text,close,held,menu}   lib/.V.XXXXXX/
 SESSION = $XDG_RUNTIME_DIR/fux (else ~/.cache/fux), or any folder
-  .view.XXXXXX/{ctl,cwd,N/{pane,workspace,session,keys,ctl}}   .text.XXXXXX   .pick.XXXXXX   .closed.XXXXXX/pane/
+  .view.XXXXXX/{ctl,cwd,N/{pane,workspace,session,keys,ctl}}   .view.XXXXXX/.pick.XXXXXX/{pane,workspace,session,keys,ctl,shown}
+  .text.XXXXXX   .ui.XXXXXX/   .closed.XXXXXX/pane/
   WORKSPACE/                 `main` by default; it holds panes and nothing else of fux's
     PANE/  log generation holder run pid in| ctl| state size modes title cwd notice clipboard
            marks marks.dropped history history.1 shown->main|alt main/ alt/ .F.new
@@ -33,9 +34,9 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 
 | Name | T | Writer | When | Lifetime | Grammar | A reader may conclude · absence |
 |---|---|---|---|---|---|---|
-| `keys/` | d | `fux view` | When it is absent: the defaults | For ever; fux never touches it again | A file `keys/KEY` (0755) is the script the viewer runs when KEY is pressed; every other key goes to the shown pane. A folder is data for scripts (the default menu reads `keys/C-b.d/` as a menu: a file is a key's script, a folder a submenu). A dot-file is a helper run by path, never bound to a key | The user's bindings. The viewer reads only `keys/KEY` files; it knows no chords or menus. No: the next `fux view` writes the defaults |
-| `keys/.shell .new-shell .empty .edit .pick` | f | `fux view` | With `keys/` | The user's | sh | The user's policy. `.empty` is what the viewer runs for an empty workspace. `.editor` is the user's own and is never written |
-| `keys/C-b` and `keys/…/.about`, `keys/…/.repeat` | f | `fux view` | With `keys/` | The user's | `keys/C-b` runs `"$(fux lib)"/menu` on `keys/C-b.d/`. `.about`: a caption line, then optionally `# group: NAME`; `.repeat`: may be empty | Read by `lib/menu`, not by the viewer: a folder's caption and heading; `.repeat` present: the menu stays open for the next key. A key script's caption is its line 2 after `# `, its heading line 3 `# group: NAME` |
+| `keys/` | d | `fux view` | When it is absent: the defaults | For ever; fux never touches it again | A file `keys/KEY` (0755) is the script the viewer runs when KEY is pressed; every other key goes to the shown pane. A folder is data for scripts (the default prefix, `keys/.picker`, reads `keys/C-b.d/`: a file is a key's script, run on the tab chosen, a folder a question of its own keys; `lib/menu` reads a folder as a menu, a folder in it a submenu). A dot-file is a helper run by path, never bound to a key | The user's bindings. The viewer reads only `keys/KEY` files; it knows no chords or menus. No: the next `fux view` writes the defaults |
+| `keys/.shell .new-shell .empty .edit .go .picker .picker.awk` | f | `fux view` | With `keys/` | The user's | sh; `.picker.awk` awk | The user's policy. `.empty` is what the viewer runs for an empty workspace. `.go` shows a tab by place, name, next, prev or last, in the viewer's order (`run`'s mtime, then the name, by `stat`), and prints that order (`.go --tabs WORKSPACE`). `.picker` is the default prefix; `.picker.awk` draws its frames. `.editor` is the user's own and is never written |
+| `keys/C-b` and `keys/…/.about`, `keys/…/.repeat` | f | `fux view` | With `keys/` | The user's | `keys/C-b` runs `keys/.picker`, which reads `keys/C-b.d/`. `.about`: a caption line, then optionally `# group: NAME`; `.repeat`: may be empty | Read by `.picker` and `lib/menu`, not by the viewer: a folder's caption (and, for `lib/menu`, heading); `.repeat` present: `lib/menu` stays open for the next key. A key script's caption is its line 2 after `# `, its heading line 3 `# group: NAME` |
 | `lib/V/` | d | `fux lib` only **(chosen)** | When absent, by §3.8 | For ever; never rewritten or swept | V = crate version, `-`, 8 hex digits of a hash of the scripts | Complete scripts for build V. No: never written, or the write failed |
 | `lib/V/here text close held menu` | f 0755 | the same | With `lib/V` | With `lib/V` | `here [SESSION]` prints the pane it runs in · `text PANE FILE [MARKS]` writes the pane's text and prints the line offset; exits 0 whole, 2 torn but written, 1 failed **(chosen)** · `close PANE` (§3.4) · `held DIR` exits 0 held, 1 free, 2 cannot tell · `menu FOLDER` (§3.7) | fux's sh and perl readers of FORMAT 2. To override one, copy it into `keys/` and bind the copy |
 | `lib/.V.XXXXXX/` | d | the same | While `lib/V` is written | Renamed or removed; a crash leaves it | – | Nobody's |
@@ -44,8 +45,9 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `.view.X/ctl` | p | the viewer | At the start | With the folder | Lines up to 4096 B: `quit`, `workspace NAME`, `pane NAME`, `next`, `prev`, `show DIR` **(chosen)**; any other line is a message | Key scripts' stdout and stderr go here |
 | `.view.X/cwd` | f | the viewer | Once, at the start | With the folder | Path, then `\n` | Where the viewer was started |
 | `.view.X/N/` and its links `pane workspace session keys ctl` | d, l | the viewer; N = 1, 2, … | Before key script N starts | Removed when it ends | Absolute targets | The script's working directory. No `pane`: the workspace shows no pane |
-| `.text.X`, `.pick.X` | f | key scripts (mktemp) | Scratch | Removed by the script that made it | Script's own | Nobody's but its maker's |
-| `.ui.XXXXXX/` | d | scripts that show a pane of their own (`lib/menu`), by mkdtemp | While that pane lives | Removed by its maker once the pane has ended | A dot-named workspace holding the script's pane | Nobody's: never listed as a workspace or a tab, by rule 2 |
+| `.view.X/.pick.XXXXXX/` and its links `pane workspace shown session keys ctl` | d, l | `keys/.picker` (mkdtemp), beside its own `N/` | Before a key script chosen in the picker runs | Removed when that script ends | Absolute targets | That script's working directory: `pane` the tab chosen, `workspace` its workspace, `shown` the tab the viewer showed (none: it showed none) |
+| `.text.X` | f | key scripts (mktemp) | Scratch | Removed by the script that made it | Script's own | Nobody's but its maker's |
+| `.ui.XXXXXX/` | d | scripts that show a pane of their own (`keys/.picker`, `lib/menu`), by mkdtemp | While that pane lives | Removed by its maker once the pane has ended; `keys/.picker` also removes one a minute old whose pane's holder is gone | A dot-named workspace holding the script's pane, and that script's dot-files (the picker's `.ans`, what was chosen) | Nobody's: never listed as a workspace or a tab, by rule 2 |
 | `.closed.X/pane/` | d | `lib/close` | At close | Removed once `fux wait` returns | A pane | A pane that is in no workspace |
 | `PANE/` | d 0700 | `fux start` (`mkdir`, the claim) | Birth step 1 | Until `rm -r`; one run, never restarted | A name | With a valid `run`: a pane. Without one: being born, or a failed start (see `log`) |
 | `log` | f, stream | `fux start` creates it; the holder appends its stderr, while `generation` is odd **(chosen)** | Before the holder starts | Folder | Lines, control characters shown as `?`; at most 64 KiB, the last line then says it is full | Why a start, a round or a write failed |
@@ -114,7 +116,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 5. `show DIR` puts the pane DIR, wherever it is, on top of a stack of shown panes, and the top one is shown full screen with the keys: when it ends (its lock is free or its folder another) the one beneath it is shown if it still lives, else the focused tab, and `pane NAME` empties the stack. It is how every UI of fux's own or the user's is a script: a menu, a picker, a whole other view.
 6. A new pane is not focused until a script says `pane NAME`. If the focused pane goes, focus moves to the next tab, else to the last. If there is no tab, the viewer runs `keys/.empty`.
 
-**3.7 The default menu** (`lib/menu FOLDER`, run by `keys/C-b` on `keys/C-b.d/`)
+**3.7 The menu** (`lib/menu FOLDER`, a prefix for a keys folder of one's own; the default `keys/C-b` runs `keys/.picker`, which shows its pane the same way, in steps 1 and 2, and runs a key script chosen in `.view.X/.pick.X/`)
 1. Make `.ui.XXXXXX/` in the session, and start in it a pane running the menu: it draws FOLDER's entries (each file's caption and heading, each folder's `.about`, `…` for a folder) and reads one key.
 2. Print `show` with that pane's path, and wait for it to end.
 3. The pane prints the chosen entry and ends. A file: run it, here, in this key script's `N/`, so it has the same links and its lines reach `ctl`. A folder: go back to 1 with it. A key with no entry: nothing.
@@ -136,7 +138,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
   - The 50 tries in §3.3 are not a time bound.
   - Text older than `history.1` is gone.
   - Two viewers on one pane each resize it, and the last one wins.
-  - Killed viewers, scripts and installs leave their dot-names, unswept. Old `lib/V` folders stay until removed by hand.
+  - Killed viewers, scripts and installs leave their dot-names, unswept, but a `.ui.X` a minute old whose pane's holder is gone, which `keys/.picker` removes. Old `lib/V` folders stay until removed by hand.
 
 ## 5. Disposition
 
@@ -146,11 +148,11 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - **Telling programs about the outer terminal:** `colours`, `keyboard`, their staging, the viewer's queries, `told()` and the `../..` trust check.
 - **Cell size in pixels** on `resize` (it existed for pictures only), and the **cursor colour** a program sets.
 - **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1), **links** (`main|alt/links`, the OSC 8 closer) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument).
-- **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; menus are `lib/menu`, a script that shows a pane (§3.7).
+- **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; the prefix is `keys/.picker` and menus `lib/menu`, scripts that show a pane (§3.7).
 - **Scripts:**
   - restore: `.restore`, `command`, `.before`, `.restore.X/`, the session lock;
   - rename: `.rename`, `reserved`;
-  - search and find: `.search`, `C-b f *`, `.pick`'s default branch;
+  - search and find: `.search`, `C-b f *`, `.pick` and its finders (the prefix is `.picker`);
   - zoom: `.alone`.
 - **koh's tree** (`STATE/fux/`, `koh-sessions/`, `koh-jobs/`, `.gone.*`), and fux's Rust API for koh (`view_pane`, `command`, the shared pane reader).
 
@@ -179,7 +181,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
   - names may not start with `-`, and there is no reserved-word list;
   - `lib/V` is written by `fux lib` only, and there is no `N/lib` link: scripts call `"$(fux lib)"`;
   - lib staging is `lib/.V.XXXXXX` (mkdtemp);
-  - a menu is a pane: `keys/C-b` runs `lib/menu` on `keys/C-b.d/`, which shows a pane of its own through `show DIR`; `.about`, captions and `.repeat` are its data (owner's choice).
+  - a menu is a pane: `keys/C-b` runs `keys/.picker`, which shows a pane of its own through `show DIR` and runs a key of `keys/C-b.d/` on the tab chosen; `lib/menu` is the plainer menu; `.about`, captions and `.repeat` are their data (owner's choice, D134).
 - **Holder:**
   - the holder appends to `log` only while `generation` is odd, so rule 4 needs no exception;
   - the holder removes `in` and `ctl` inside its last round.

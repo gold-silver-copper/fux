@@ -465,35 +465,50 @@ viewer was started): the script's folder is removed when the script has ended. U
 scripts run at once: one more is refused, and the corner says so. When the viewer leaves, its
 folder goes, with the folders of scripts that still run. A viewer that is killed leaves it.
 
-**The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, plain sh
-and awk. It makes a dot-named workspace of its own in the session, `.ui.XXXXXX`, starts there a
-pane of the terminal's size, and prints `show` with that pane's path once its first frame is
-drawn; when the pane has ended, it does what was chosen there. The pane lists the workspace's
-tabs in the viewer's order, numbered as `C-b 1`…`9` reach them, with the tab shown chosen and
-marked `*`; a tab with a notice not seen yet is marked `●`, one whose title says idle, waiting,
-ready or done is green, one that ended is dim. Beside the list is the chosen tab's screen, drawn
-again five times a second.
+**The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, plain sh,
+awk, stty, stat and sort. It makes a dot-named workspace of its own in the session,
+`.ui.XXXXXX`, starts there a pane of the terminal's size, and prints `show` with that pane's
+path once its first frame is drawn; when the pane has ended, it does what was chosen there. The
+pane lists the workspace's tabs in the viewer's order, numbered as `C-b 1`…`9` reach them, with
+the tab shown chosen and marked `*`; a tab with a notice not seen yet is marked `●`, one whose
+title says idle, waiting, ready or done is green, one that ended is dim. Beside the list is the
+chosen tab's screen, drawn again five times a second. In a terminal smaller than 24 columns by 8
+lines it shows the tab chosen alone, and its keys work the same.
 
 A key there is a command: a file of `keys/C-b.d/` runs, once the picker has gone, as a key's
-script whose `pane` is the tab chosen. So `C-b n`, `C-b x y` and `C-b [` are about the tab
-shown, and the same keys after ↑ or ↓ about another. A folder is a question of its own keys, its
-entries' captions in the bottom line, and any other key answers no. Keys typed ahead go through:
-`C-b x y` in one go closes the tab. The picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn,
-Home End choose; Enter goes to the tab chosen; `/` filters (the letters typed, in their order:
-`wb` finds `web-build`; a name that no tab has is a row of its own, which starts a tab of that
-name with your shell in it; Escape ends the filter); `,` renames the tab chosen; space goes to
-the next tab that wants you (one with a notice, else an idle one); Tab and S-Tab go round three
-views, which `w`, `g` and `s` choose directly: the tabs, a grid of every tab's screen, and the
-session's workspaces. The workspaces are newest first, those with nothing running left out until
-you filter: Enter goes to one, → shows its tabs and ← comes back, `x` closes one and `,` renames
-one, C-d removes all those with nothing running, and a name none has starts one. Escape leaves.
-The bottom lines are the keys of `C-b.d/` by their captions (a script's second line after `# `,
-a folder's `.about`), then the picker's own.
+script whose `pane` is the tab chosen. It runs in a folder of its own, `.pick.XXXXXX` in the
+viewer's folder, with the links a key's script has, `pane` the tab chosen and `workspace` its
+workspace (if that is another, the viewer is told `workspace NAME` first, so the script's lines
+are about it), and one more, `shown`, the tab the viewer showed: `C-b l` goes back to that one.
+So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
+another. A folder is a question of its own keys, its entries' captions in the bottom line, and
+any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
+picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn, Home End choose; Enter goes to the tab
+chosen; `/` filters (the letters typed, in their order: `wb` finds `web-build`; a name that no
+tab has is a row of its own, which starts a tab of that name with your shell in it; Escape ends
+the filter); `,` renames the tab chosen; space goes to the next tab that wants you (one with a
+notice, else an idle one); Tab and S-Tab go round three views, which `w`, `g` and `s` choose
+directly: the tabs, a grid of every tab's screen, and the session's workspaces. The workspaces
+are those with a notice not seen first, then those where a pane runs, then those where none does
+(left out until you filter), each group by when one of its screens was last drawn, the latest
+first: Enter goes to one, → shows its tabs and ← comes back, `,` renames one, and a name none
+has starts one. `x` closes one, but the one shown: each of its panes as `C-b x y` closes one,
+then its folder; the corner says whether that worked. C-d removes every one in which no pane's
+lock is held (`"$(fux lib)"/held`), but the one shown, with a notice not seen or not. Escape
+leaves. The bottom lines are the keys of `C-b.d/` by their captions (a script's second line
+after `# `, a folder's `.about`), then the picker's own.
 
 The picker writes what goes wrong to `picker.log` in `$XDG_CACHE_HOME/fux-keys` (else
 `~/.cache/fux-keys`), not over its frame; that folder also keeps which notices you have seen and
 which tab each workspace showed before (for `C-b l`). It is tested in containers under bash,
-dash and busybox sh and gawk, mawk and busybox awk: `tools/picker/run`.
+bash 3.2 (macOS's sh), dash and busybox sh with gawk, mawk, nawk (macOS's awk) and busybox awk:
+`tools/picker/run`.
+
+Keys that moved, from the menu before the picker (a keys folder an older fux wrote keeps them
+until you remove it, below): `C-b S-c` is `C-b o`, `C-b k` is `C-b x k`, `C-b S-p` is `C-b [`
+(which now opens at the last command's prompt), and the `C-b w` workspaces menu is gone: `C-b s`
+lists them (was `w g`), the latest first (for `w h` and `w l`), and a name typed there that
+none has starts one (was `w n`).
 
 **The menu is a script too.** `"$(fux lib)"/menu FOLDER` is a plainer prefix, for a keys
 folder of your own: put `exec "$(fux lib)/menu" "$(readlink keys)/C-b.d"` in `keys/C-b`. The

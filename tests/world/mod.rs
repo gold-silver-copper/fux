@@ -1,9 +1,9 @@
 //! The closed world of FORMAT.md §2, for the tests of `panes.rs` and `carrier.rs`: every name fux writes
 //! is a row there, and in its own place. A session holds workspaces; a workspace panes; a pane the names of
 //! its row in §2's tree, and its `main/` and `alt/` those of theirs. The dot-names fux makes are the
-//! patterns §2 documents, each with what it holds: `.view.X/` (`ctl`, `cwd`, `N/` with its links),
-//! `.ui.X/` (a workspace), `.closed.X/` (`pane`), `.text.X` and `.pick.X` (files), `.F.new` (a name of
-//! that place, being written), and in CONFIG `lib/V/` and `lib/.V.X/` (the scripts). Any other dot-name
+//! patterns §2 documents, each with what it holds: `.view.X/` (`ctl`, `cwd`, `N/` with its links, and
+//! the picker's `.pick.X/` with them and `shown`), `.ui.X/` (a workspace), `.closed.X/` (`pane`), `.text.X`
+//! (a file), `.F.new` (a name of that place, being written), and in CONFIG `lib/V/` and `lib/.V.X/` (the scripts). Any other dot-name
 //! is a test's own scratch, and passed over: in a session and a workspace, and in a pane of a workspace
 //! unless the check is `strict`. A pane of `.ui.X/` or `.closed.X/` has no scratch of a test's.
 
@@ -14,6 +14,8 @@ const FORMAT: &str = include_str!("../../FORMAT.md");
 /// What a viewer's folder holds, and each of its scripts' folders `N/`, as §2's tree has them.
 const VIEW: [&str; 2] = ["ctl", "cwd"];
 const LINKS: [&str; 5] = ["pane", "workspace", "session", "keys", "ctl"];
+/// What the picker's folder for a key script, `.view.X/.pick.X/`, holds besides `LINKS`.
+const SHOWN: &str = "shown";
 
 /// The names of each place, from §2's tree.
 struct World {
@@ -36,12 +38,12 @@ pub fn closed_world(session: &Path, config: Option<&Path>, strict: bool) -> Vec<
             _ if made(&name, ".view.") => world.view(&path),
             _ if made(&name, ".ui.") => world.workspace(&path, true),
             _ if made(&name, ".closed.") => world.closed(&path),
-            _ if made(&name, ".text.") || made(&name, ".pick.") => {
+            _ if made(&name, ".text.") => {
                 if !path.is_file() {
                     world.stranger(&path, "a script's scratch that is no file");
                 }
             }
-            _ if [".view.", ".ui.", ".closed.", ".text.", ".pick."].iter().any(|dot| name.starts_with(dot)) => {
+            _ if [".view.", ".ui.", ".closed.", ".text."].iter().any(|dot| name.starts_with(dot)) => {
                 world.stranger(&path, "a dot-name of fux's that mkdtemp did not make");
             }
             _ => {}
@@ -80,8 +82,9 @@ impl World {
         let screen = tree.split("main/, alt/:").nth(1).and_then(|rest| rest.split('(').next()).ok_or("no main/")?;
         let lib = tree.split("lib/V/{").nth(1).and_then(|rest| rest.split('}').next()).ok_or("no lib/V/")?;
         let view = format!(".view.XXXXXX/{{{},N/{{{}}}}}", VIEW.join(","), LINKS.join(","));
+        let pick = format!(".view.XXXXXX/.pick.XXXXXX/{{{},{SHOWN}}}", LINKS.join(","));
         let patterns =
-            [view.as_str(), ".text.XXXXXX", ".pick.XXXXXX", ".closed.XXXXXX/pane/", "lib/.V.XXXXXX/", ".F.new"];
+            [view.as_str(), pick.as_str(), ".text.XXXXXX", ".closed.XXXXXX/pane/", "lib/.V.XXXXXX/", ".F.new"];
         if let Some(missing) = patterns.iter().find(|pattern| !tree.contains(**pattern)) {
             return Err(format!("the tree has no {missing}"));
         }
@@ -136,11 +139,14 @@ impl World {
         }
     }
 
-    /// `.view.X/`: `ctl`, `cwd` (and it being written), and the folders `N/` of its scripts, with their links.
+    /// `.view.X/`: `ctl`, `cwd` (and it being written), and the folders `N/` of its scripts, with their
+    /// links, and `.pick.X/` of a script the picker runs, with them and `shown`.
     fn view(&mut self, dir: &Path) {
         for (name, path) in entries(dir) {
-            if name.bytes().all(|b| b.is_ascii_digit()) && path.is_dir() {
-                for (link, path) in entries(&path).into_iter().filter(|(link, _)| !LINKS.contains(&link.as_str())) {
+            let pick = made(&name, ".pick.");
+            if (pick || name.bytes().all(|b| b.is_ascii_digit())) && path.is_dir() {
+                let known = |link: &str| LINKS.contains(&link) || (pick && link == SHOWN);
+                for (link, path) in entries(&path).into_iter().filter(|(link, _)| !known(link)) {
                     self.stranger(&path, &format!("a name {link} in a key script's folder"));
                 }
             } else if !VIEW.contains(&staged(&name).unwrap_or(&name)) {

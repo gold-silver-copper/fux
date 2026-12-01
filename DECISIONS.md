@@ -3423,6 +3423,23 @@ and its folders `fux3c`; those entries stand as written. D34 renamed it.
   going back to a tab that is writing at that moment draws it blank for one frame about once in
   80 (`Pane::read` keeps nothing of a first read taken mid-round): a fix of its own.
 
+- **D135. The picker trusts names, not what a row or a title says** (the review of D134, four
+  seats). A row's directory is made of the workspace's and the checked name, never read from the
+  row: a working directory with a tab in it shifted the fields, and `x y` closed whatever directory
+  the row then named. Titles, directories and states are made single lines of no control character
+  before they are written in a row, and what holds a title is printed with `printf '%s\n'`, never
+  `echo` (dash's and macOS's `echo` read `x\nquit` as two lines, the second a viewer command).
+  The tab order is `.go --tabs`, shared by `.go` and the picker: `stat` (`-c` on GNU and busybox,
+  `-f` on macOS) gives `run`'s mtime to the nanosecond, sorted, then the name; `ls -tr` reversed
+  the name of a tie, and busybox's `ls` counts whole seconds. What removes a workspace (C-d) asks
+  the lock (`lib/held`), as D4 has it, not the picker's display priority (an ended workspace with
+  a notice is ended; a hung-up pane still held runs); `x` closes each pane as `C-b x y` does before
+  the folder goes, never `rm -rf` under live holders, and of the workspace named when it asked. A
+  key run on a tab of another workspace tells the viewer that workspace first; its folder has a
+  link `shown`, the tab the viewer showed, which `C-b l` returns to (not the row chosen). The
+  sweep of stale `.ui.X` iterates the glob, not words of `find`, and the picker's answer is in its
+  `.ui.X`, so no other viewer's sweep takes it.
+
 ## The old fux3's bugs: which classes are gone
 
 From the seventy-odd reproductions in the notes of 2026-11-18.
