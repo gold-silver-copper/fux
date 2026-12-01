@@ -2246,7 +2246,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
 }
 
 /// Whether `frame` says only what `Term::frame` may: text, CUP, CHA, SGR, EL, ECH, a link (OSC 8), the input
-/// modes and their keypad's, synchronized output, autowrap off, the cursor's look, the kitty flags assigned.
+/// modes and their keypad's, synchronized output, the cursor's look, the kitty flags assigned: never autowrap.
 fn only_frames_say(frame: &str) -> bool {
     let mut rest = frame;
     while let Some(c) = rest.chars().next() {
@@ -2268,9 +2268,7 @@ fn only_frames_say(frame: &str) -> bool {
                     "H" => digits(params, ";"),
                     "G" | "K" | "X" => digits(params, ""),
                     "m" => digits(params, ";:"),
-                    "h" | "l" => {
-                        params.strip_prefix('?').is_some_and(|n| modes.contains(&n) || n == "7" && last == "l")
-                    }
+                    "h" | "l" => params.strip_prefix('?').is_some_and(|n| modes.contains(&n)),
                     "q" => params.strip_suffix(' ').is_some_and(|n| n.len() == 1 && digits(n, "")),
                     "u" => params.strip_prefix('=').and_then(|n| n.strip_suffix(";1")).is_some_and(|n| digits(n, "")),
                     _ => false,
@@ -2321,7 +2319,7 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             cell.text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
         })
     };
-    let (mut compared, mut skipped, mut quiet, mut apart) = (0, 0, 0, 0);
+    let (mut compared, mut skipped, mut quiet, mut apart, mut narrow) = (0, 0, 0, 0, 0);
     for round in 0..100 {
         let (cols, rows) = (1 + next(12), 1 + next(5));
         // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to: of `a`'s size,
@@ -2360,8 +2358,9 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             assert!(frame == again.frame(&mut sent_again, size), "round {round} step {step}");
             let said = String::from_utf8(frame).unwrap();
             assert!(only_frames_say(&said), "round {round} step {step}: {said:?}");
-            // Of a terminal of which nothing is known, autowrap is off before anything is printed.
-            assert!(!std::mem::take(&mut unknown) || said.starts_with("\x1b[?2026h\x1b[?7l"), "{said:?}");
+            // (`b`'s autowrap is on, and frames never turn it off: a row clipped to its width scrolls nothing,
+            // the first frame to a terminal narrower than the screen too.)
+            narrow += usize::from(std::mem::take(&mut unknown) && size.0 < a.screen.cols() && said.contains('H'));
             quiet += usize::from(said.is_empty());
             // (Cut anywhere, a frame is what it is whole.)
             let cut = said.len().min(next(said.len() + 1));
@@ -2373,13 +2372,17 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             compared += 1;
             apart += usize::from(size != (a.screen.cols(), a.screen.rows()));
             let what = String::from_utf8_lossy(&chunk);
+            assert!(b.screen.autowrap, "round {round} step {step}");
             assert_eq!(state(&a, size), state(&b, size), "round {round} step {step}: {what:?}, frame {said:?}");
         }
     }
-    eprintln!("compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}");
+    eprintln!(
+        "compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}, \
+        {narrow} first frames narrower"
+    );
     assert!(
-        compared > 10_000 && apart > 3_000 && skipped > 5_000 && quiet > 100,
-        "{compared} {apart} {skipped} {quiet}"
+        compared > 10_000 && apart > 3_000 && skipped > 5_000 && quiet > 100 && narrow > 100,
+        "{compared} {apart} {skipped} {quiet} {narrow}"
     );
 }
 

@@ -134,16 +134,13 @@ impl Term {
     /// what is outside the screen is erased. Nothing else is said, so nothing of the terminal's user is
     /// taken: no colour, title, tab stop, scroll region, character set, reset or scroll; nor anything the
     /// program asked of the terminal that is not the screen's (the bell, the clipboard, images). Of a
-    /// terminal of which nothing is known (`Frame::default()`) every row and mode is told, autowrap turned
-    /// off (7) before anything is printed, so that no row printed wider than here scrolls it. A `sent` of
-    /// another size, or of a screen of another height, is told as one of which nothing is known.
+    /// terminal of which nothing is known (`Frame::default()`) every row and mode is told. Autowrap is not
+    /// touched: no row is printed past the terminal's edge, so none scrolls it. A `sent` of another size, or of
+    /// a screen of another height, is told as one of which nothing is known.
     pub fn frame(&self, sent: &mut Frame, size: (usize, usize)) -> Vec<u8> {
         let (screen, mut out) = (&self.screen, String::new());
         let (grid, links, (cols, rows)) = (&screen.buffer().grid, &screen.links, size);
         let was = sent.0.take().filter(|was| was.size == size && was.rows.len() == grid.len());
-        if was.is_none() {
-            out.push_str("\x1b[?7l");
-        }
         let mut style = None;
         for (y, row) in grid.iter().enumerate().take(rows) {
             if was.as_ref().is_some_and(|was| was.rows.get(y).is_some_and(|old| same(old, &was.links, row, links))) {
