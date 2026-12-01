@@ -32,8 +32,6 @@ const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
 /// begun (or, in the kitty protocol, any escape sequence) waits for its end.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
-/// The most bytes of an answer about a colour after its `ESC ]`.
-const ANSWER_MAX: usize = 64;
 /// For how long after a key went to a pane its echo is looked for every millisecond.
 const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
@@ -118,15 +116,15 @@ struct View {
     /// The pane drawn last, and what is known of it.
     pane: (PathBuf, Pane, Option<Folder>),
     message: String,
-    /// The questions about the terminal's colours that wait for their answers.
+    /// The questions about the terminal's colours, asked one set at a time.
     asking: Probe,
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
     colours: Option<Colours>,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
     held: Option<Instant>,
-    /// The kitty protocol's flags last put in force on the terminal (each time asked back, `CSI ? u`), and
-    /// whether it said its keys come in that protocol's form (flag 1): then no key is a lone ESC or `ESC ]`.
-    flags: Option<u8>,
+    /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
+    /// out), and whether it said its keys come in that protocol's form (flag 1): no key is then a lone ESC.
+    flags: u8,
     kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
@@ -236,7 +234,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         workspace,
         asking: Probe::default(),
         held: None,
-        flags: None,
+        flags: 0,
         kitty: false,
         keys,
         tty,
@@ -546,7 +544,7 @@ impl View {
                     self.typed.extend_from_slice(if marked { raw } else { &[] });
                 }
                 ("mouse", report) => self.mouse(report, has.as_deref()),
-                // (It was asked last: its answer ends the wait for the one about mode 2027.)
+                // (It was asked last of a set of questions about colours: its answer ends that set.)
                 ("terminal", _) => self.probed(true),
                 // The window's own focus: for the pane shown, if it asked to be told.
                 ("focus", way) => {
@@ -596,9 +594,9 @@ impl View {
         }
     }
 
-    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15; C `rgb:R/G/B`,
-    /// `rgba:R/G/B/A` of which the alpha is passed over, or `#` hex) for the sets of questions that wait;
-    /// passes over anything else (its slot stays `-`), and any answer when none waits.
+    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15; C as `reply` takes it,
+    /// the alpha of `rgba:` passed over) for the set of questions out; passes over palette 16 to 255, and any
+    /// answer when no set is out.
     fn heard(&mut self, answer: &[u8]) {
         let text = String::from_utf8_lossy(answer);
         let (slot, value) = match text.split_once(';') {
@@ -1077,10 +1075,10 @@ impl View {
         (self.cursor, self.modes) = (cursor, modes);
         // The terminal is asked which flags of the kitty protocol it put in force: its answer comes after its
         // keys told the old way and before those told the new (one that knows none does not answer).
-        if self.flags != Some(keys) {
+        if self.flags != keys && (self.flags | keys) & 1 != 0 {
             self.write("\x1b[?u".into());
-            self.flags = Some(keys);
         }
+        self.flags = keys;
         Ok(true)
     }
 }
@@ -1166,64 +1164,45 @@ fn questions() -> String {
     format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[c")
 }
 
-/// The viewer's sets of questions about its terminal's colours that wait for the device attributes' answer,
-/// oldest first, each with when it was asked, what it heard and whether its deadline (`PROBE_WAIT`) passed;
-/// and whether the questions are to be asked again once none is before its deadline. A terminal answers in
-/// order, and each set ends with one device attributes' answer: so an answer is the oldest set's, and the
-/// device attributes' answer ends that one. A set past its deadline is told as far as it was answered, and
-/// waits on for its end until the set after it is past its own too: then it is lost, and that set has what
-/// came since it was asked. So two sets wait at most: one past its deadline, and one before it.
+/// The viewer's questions about its terminal's colours, one set out at most: when it was asked and what it heard;
+/// whether they are to be asked again once it is over; and whether they are asked no more. A set is over at the
+/// device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that missed it cannot
+/// tell where its answers end, so it is asked no more. An answer when no set is out is no set's.
 #[derive(Default)]
 pub(crate) struct Probe {
-    sets: Vec<(Instant, Colours, bool)>,
+    out: Option<(Instant, Colours)>,
     again: bool,
+    done: bool,
 }
 
 impl Probe {
-    /// Whether the questions are to be asked now: not while a set is before its deadline (then once more after).
+    /// Whether to ask now: not while a set is out (then once when it is over), nor once one missed its deadline.
     pub(crate) fn ask(&mut self, now: Instant) -> bool {
-        self.again = self.sets.last().is_some_and(|(.., past)| !past);
-        if !self.again {
-            self.sets.push((now, Colours::default(), false));
-        }
-        !self.again
+        self.again = self.out.is_some();
+        let ask = !self.again && !self.done;
+        self.out = self.out.or(ask.then(|| (now, Colours::default())));
+        ask
     }
 
-    /// Keeps a colour heard (0 the foreground, 1 the background, 2 + N palette N) for every set that waits:
-    /// it is the oldest one's, and once that one has ended what the one after it heard is forgotten.
+    /// Keeps a colour heard (0 the foreground, 1 the background, 2 + N palette N) for the set out.
     pub(crate) fn hear(&mut self, slot: usize, rgb: [u8; 3]) {
-        for (_, colours, _) in &mut self.sets {
-            let slot = match slot {
-                0 => Some(&mut colours.foreground),
-                1 => Some(&mut colours.background),
-                n => colours.palette.get_mut(n - 2),
-            };
-            if let Some(slot) = slot {
-                *slot = Some(rgb);
-            }
+        let Some((_, colours)) = &mut self.out else { return };
+        let slot = match slot {
+            0 => Some(&mut colours.foreground),
+            1 => Some(&mut colours.background),
+            n => colours.palette.get_mut(n - 2),
+        };
+        if let Some(slot) = slot {
+            *slot = Some(rgb);
         }
     }
 
-    /// A set is over when the device attributes' answer came (`answered`: the oldest that waits), or when
-    /// the newest is past its deadline at `now`: what it heard (the colours the terminal has now), and
-    /// whether the questions were asked again (`ask`).
+    /// The set out is over when the device attributes' answer came (`answered`) or at its deadline at `now`:
+    /// what it heard (the colours the terminal has now), and whether the questions were asked again.
     pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, bool)> {
-        let heard = if answered {
-            (!self.sets.is_empty()).then(|| self.sets.remove(0).1)?
-        } else {
-            let (since, heard, past) = self.sets.last_mut()?;
-            if *past || now.duration_since(*since) < PROBE_WAIT {
-                return None;
-            }
-            *past = true;
-            *heard
-        };
-        // (What the next set heard so far was the one that ended; one before the newest that is past its deadline is lost.)
-        match answered {
-            true => self.sets.iter_mut().for_each(|(_, colours, _)| *colours = Colours::default()),
-            false => drop(self.sets.drain(..self.sets.len() - 1)),
-        }
-        Some((heard, self.again && self.ask(now)))
+        let (_, heard) = self.out.filter(|(since, _)| answered || now.duration_since(*since) >= PROBE_WAIT)?;
+        (self.out, self.done) = (None, !answered);
+        Some((heard, std::mem::take(&mut self.again) && self.ask(now)))
     }
 }
 
@@ -1241,23 +1220,43 @@ pub(crate) enum Reply<'a> {
 /// The terminal's answer about a colour at the start of `bytes`. It is begun by `ESC ] 10;`, `11;` or
 /// `4;N;` (N 0 to 255); before that, what may still become such waits for more only while the terminal
 /// sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end
-/// however its bytes come, to its deadline (`late`: past it, it is dropped): any printable bytes, `ANSWER_MAX`
-/// at most after `ESC ]`, then BEL or ST (what they say is read afterwards). Any other byte ends it: what came
-/// before is dropped, and that byte and those after it are keys.
+/// however its bytes come, to its deadline (`late`: past it, it is dropped): `rgb:` and three parts of 1 to 4
+/// hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first
+/// byte that cannot go on with it ends it: what came before is dropped, and that byte and those after it are keys.
 pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
     let Some(text) = bytes.strip_prefix(b"\x1b]") else { return Reply::Key };
-    if let Err(maybe) = head(text) {
-        return if maybe && !whole { Reply::Maybe } else { Reply::Key };
-    }
-    let printable = text.iter().take(ANSWER_MAX).take_while(|b| (0x20..=0x7e).contains(*b)).count();
-    let (answer, at, room) = (text.get(..printable), 2 + printable, printable < ANSWER_MAX);
-    match (text.get(printable), text.get(printable + 1)) {
-        (Some(0x07), _) => Reply::Taken(at + 1, answer),
-        (Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
-        (Some(0x1b), None) | (None, _) if room && !late => Reply::Begun,
-        (Some(0x1b), None) | (None, _) if room => Reply::Taken(bytes.len(), None),
+    let start = match head(text) {
+        Ok(start) => start,
+        Err(maybe) => return if maybe && !whole { Reply::Maybe } else { Reply::Key },
+    };
+    let (fits, whole) = value(text.get(start..).unwrap_or_default());
+    let (answer, at) = (text.get(..start + fits), 2 + start + fits);
+    match (whole, bytes.get(at), bytes.get(at + 1)) {
+        (true, Some(0x07), _) => Reply::Taken(at + 1, answer),
+        (true, Some(0x1b), Some(b'\\')) => Reply::Taken(at + 2, answer),
+        (true, Some(0x1b), None) | (_, None, _) if !late => Reply::Begun,
+        (true, Some(0x1b), None) | (_, None, _) => Reply::Taken(bytes.len(), None),
         _ => Reply::Taken(at, None),
     }
+}
+
+/// How many bytes at the start of `text` are a colour's value as `reply` takes it, or its start; and if whole.
+fn value(text: &[u8]) -> (usize, bool) {
+    let forms: [(&[u8], usize, usize); 3] = [(b"rgba:", 4, 4), (b"rgb:", 3, 4), (b"#", 1, 12)];
+    let Some(&(form, parts, most)) = forms.iter().find(|(form, ..)| text.starts_with(form)) else {
+        return (text.iter().zip(b"rgba:").take_while(|(a, b)| a == b).count(), false);
+    };
+    let mut at = form.len();
+    for part in 1..=parts {
+        let digits = text.iter().skip(at).take(most).take_while(|b| b.is_ascii_hexdigit()).count();
+        at += digits;
+        match (digits, part == parts, text.get(at)) {
+            (1.., true, _) => return (at, most == 4 || digits % 3 == 0),
+            (1.., false, Some(b'/')) => at += 1,
+            _ => break,
+        }
+    }
+    (at, false)
 }
 
 /// The length of what begins an answer at the start of `text`; else whether it may yet.

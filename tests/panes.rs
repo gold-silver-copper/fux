@@ -2205,10 +2205,9 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
     let mut told =
         "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
     until("the pane is told the colours", || screen().contains(&told));
-    // What the terminal sends, each in one write unless parted (50 ms between): answers (whenever they come,
-    // however slowly, the first end theirs, whatever their printable bytes), answers cut short (a byte that is
-    // not printable is a key), an Escape just before an answer or a report, Alt-], 997 that is no theme and a
-    // burst of them.
+    // What the terminal sends, each in one write unless parted (300 ms between): answers (whenever they come,
+    // however slowly), answers cut short or malformed (the first byte that cannot go on with one, and those after
+    // it, are keys), an Escape just before an answer or a report, Alt-], 997 that is no theme and a burst of them.
     // Each key reaches the pane in order, and at once: not held for a probe (10 s), and no answer with it.
     let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
     let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
@@ -2219,7 +2218,10 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         (&["\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07"], "^G"),
         (&["\x1b]11;rgb:ffff/", "ffff/ffff\x1b\\a"], "a"),
         (&[&format!("{answer}\x1b"), "\\b"], "b"),
-        (&[&format!("{answer}k\x07m")], "m"),
+        (&[&format!("{answer}k\x07m")], "k^Gm"),
+        (&[answer, "q"], "q"),
+        (&["\x1b]11;rgb:fffff/0/0\x07"], "f/0/0^G"),
+        (&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07"], "junk^G"),
         (&[&format!("{answer}\x01n")], "^An"),
         (&["\x1b]11;rgba:0000/0000/0000/dddd\x1b\\r"], "r"),
         (&["\x1b]11;rgba:0000/", "0000/0000/dddd\x07s"], "s"),
@@ -2235,7 +2237,7 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         let at = Instant::now();
         for (i, part) in sent.iter().enumerate() {
             if i > 0 {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(300));
             }
             send(&view.join("in"), part);
         }
@@ -2320,45 +2322,55 @@ impl Fake {
 }
 
 #[test]
-fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_a_turn_after_its_deadline() {
-    // The pane's program shows what it reads, and is told of turns of the theme (2031).
-    let started = Instant::now();
-    let fake = Fake::new("dasilent", "stty raw -echo; printf '\\033[?2031h'; printf r''eady; exec cat -v");
+fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_no_more_after_its_deadline() {
+    // The pane's program is told of turns of the theme (2031), shows the first byte it reads, and asks its
+    // background once it reads a second.
+    let program = "stty raw -echo; printf '\\033[?2031h'; printf r''eady; dd bs=1 count=1 2>/dev/null | cat -v
+        dd bs=1 count=1 >/dev/null 2>&1; printf '\\033]11;?\\033\\\\'; exec cat -v";
+    let fake = Fake::new("dasilent", program);
     let asked = || fake.written().matches("\x1b]10;?").count();
     until("the viewer asks its terminal and the pane is ready", || asked() == 1 && fake.screen().contains("ready"));
+    let since = Instant::now();
     // A lone Escape reaches the pane at once, not at the probe's deadline.
-    let at = Instant::now();
     fake.send(&["\x1b"]);
     until("the Escape is shown", || fake.screen().contains("ready^["));
-    assert!(at.elapsed() < Duration::from_secs(5), "the Escape took {:?}", at.elapsed());
-    // The first set (A) is answered light, and no more; a turn while it waits is asked (B) once A's deadline
-    // is past, and A is told as far as it was answered.
+    assert!(since.elapsed() < Duration::from_secs(5), "the Escape took {:?}", since.elapsed());
+    // The set is answered light, and no more, and a turn comes while it is out. Past its deadline it is told as
+    // far as it was answered, and the terminal is asked no more: not the turn, nor its late answer (dark) and
+    // device attributes, nor a turn after.
     fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?997;1n"]);
-    until("the turn is asked", || asked() == 2);
-    assert!(started.elapsed() >= Duration::from_secs(10), "asked again after {:?}", started.elapsed());
-    // Then, in order: A's late answer (dark) and its device attributes, then B's (light) and its. A is told
-    // whole (a turn to dark), then B (a turn to light).
-    fake.send(&["\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c"]);
-    until("A is told whole", || fake.screen().contains("^[[?997;1n"));
-    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
-    until("B is told", || fake.screen().contains("^[[?997;2n"));
-    assert_eq!(fake.quit(), "ready^[^[[?997;1n^[[?997;2n");
+    until("the deadline is past", || since.elapsed() > Duration::from_millis(10_500));
+    fake.send(&["\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[?997;2nx"]);
+    until("the pane is told light", || fake.screen().ends_with("^[]11;rgb:ffff/ffff/ffff^[\\"));
+    // (No pane asked for the kitty protocol's flag 1: the terminal is not asked which flags it put in force.)
+    assert!(asked() == 1 && !fake.written().contains("\x1b[?u"));
+    assert_eq!(fake.quit(), "ready^[^[]11;rgb:ffff/ffff/ffff^[\\");
 }
 
 #[test]
 fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_however_slowly_they_come() {
     // The pane's program asks for keys in the kitty protocol's form (flag 1), which the viewer puts in force
     // on its terminal and asks back: from the terminal's answer on, no key of its is a lone ESC or `ESC ]`.
-    let fake = Fake::new("kittyslow", "stty raw -echo; printf '\\033[>1u'; printf r''eady; exec cat -v");
+    let program = "stty raw -echo; printf '\\033[>1u\\033[?2031h'; printf r''eady; exec cat -v";
+    let fake = Fake::new("kittyslow", program);
     let asked = || fake.written().split_once("\x1b[=1u").is_some_and(|(_, after)| after.contains("\x1b[?u"));
     until("the viewer puts flag 1 in force and asks", || asked() && fake.screen().contains("ready"));
-    // An answer's head parted from the rest by 50 ms is an answer still; an ESC before an ESC is Escape, and
-    // the device attributes' answer parted from its ESC is that answer.
-    fake.send(&["\x1b[?1u\x1b]11", ";rgb:ffff/ffff/ffff\x1b\\k"]);
+    // An answer parted anywhere (50 ms between) is an answer still (dark). One cut short, and one whose alpha is
+    // not hex, end at the first byte that cannot go on with them: that byte and those after it are keys.
+    fake.send(&["\x1b[?1u\x1b]11", ";rgb:0000/00", "00/0000\x1b", "\\k"]);
     until("k is shown", || fake.screen().contains("readyk"));
+    fake.send(&["\x1b]10;rgb:ffff/ffff/ffff", "q"]);
+    fake.send(&["\x1b]11;rgba:ffff/ffff/ffff/junk"]);
+    until("q and junk are shown", || fake.screen().contains("readykqjunk"));
+    // An ESC before an ESC is Escape, and the device attributes' answer parted from its ESC is that answer: it
+    // ends the set (dark). A turn asks once more; its answer (light) is told the pane as a turn.
     fake.send(&["\x1b\x1b", "[?62;22ce"]);
-    until("e is shown", || fake.screen().contains("readyk^[e"));
-    assert_eq!(fake.quit(), "readyk^[e");
+    until("e is shown", || fake.screen().contains("readykqjunk^[e"));
+    fake.send(&["\x1b[?997;2n"]);
+    until("the turn is asked", || fake.written().matches("\x1b]10;?").count() == 2);
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
+    until("the pane is told light", || fake.screen().contains("^[[?997;2n"));
+    assert_eq!(fake.quit(), "readykqjunk^[e^[[?997;2n");
 }
 
 #[test]

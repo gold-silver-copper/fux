@@ -26,79 +26,70 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     use crate::view::{Probe, Reply, reply};
     use std::time::{Duration, Instant};
     let (t0, s) = (Instant::now(), Duration::from_secs);
-    // Fifty turns while one set waits: asked once more when its deadline is past, and no more. A device
-    // attributes' answer ends the oldest set; one with no set waiting ends none.
-    let mut probe = Probe::default();
-    assert!(probe.ask(t0));
-    assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
-    assert!(probe.over(false, t0 + s(9)).is_none());
-    assert!(probe.over(false, t0 + s(10)).is_some_and(|(_, again)| again));
-    assert!(probe.over(false, t0 + s(11)).is_none());
-    assert!(probe.over(true, t0 + s(11)).is_some_and(|(_, again)| !again));
-    assert!(probe.over(true, t0 + s(11)).is_some_and(|(_, again)| !again));
-    assert!(probe.over(true, t0 + s(11)).is_none());
-    // A set A past its deadline while a turn waits: B is asked. What comes is in order: A's late answers and
-    // its device attributes' answer (palette 2 too), then B's (light, and no palette 1 or 2). A is told as far
-    // as it was answered, then whole, then B is told: B's own, with `-` for palette 1 and 2 that A had.
-    let ([dark, late, light], p1) = ([[0x10; 3], [0x20; 3], [0xf0; 3]], [0xcc, 4, 4]);
-    let told = |background: [u8; 3], palette1: Option<[u8; 3]>| {
-        let mut colours = Colours { background: Some(background), ..Colours::default() };
+    let ([dark, light], p1) = ([[0x10; 3], [0xf0; 3]], [0xcc, 4, 4]);
+    let told = |background: Option<[u8; 3]>, palette1: Option<[u8; 3]>| {
+        let mut colours = Colours { background, ..Colours::default() };
         colours.palette[1] = palette1;
         colours
     };
-    let (mut probe, mut late_only) = (Probe::default(), Colours::default());
-    late_only.background = Some(late);
-    probe.ask(t0);
+    // One set out at most: fifty turns while it is out ask once more, at its device attributes' answer, which
+    // tells what it heard; the set asked then hears only its own. A device attributes' answer with none out
+    // ends nothing, and an answer then is no set's.
+    let mut probe = Probe::default();
+    assert!(probe.ask(t0));
     probe.hear(1, dark);
     probe.hear(3, p1);
+    assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
+    assert!(probe.over(false, t0 + s(9)).is_none());
+    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), true)));
+    probe.hear(1, light);
+    assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), false)));
+    assert!(probe.over(true, t0 + s(10)).is_none());
+    probe.hear(1, dark);
+    assert!(probe.ask(t0 + s(11)));
+    assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), false)));
+    // Past its deadline a set is told as far as it was answered, and the questions are asked no more: not the
+    // turn that waited, nor a later one; its late answers and device attributes' answer are no set's.
+    let mut probe = Probe::default();
+    probe.ask(t0);
+    probe.hear(1, dark);
     assert!(!probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, Some(p1)), true)));
-    probe.hear(1, late);
-    probe.hear(4, p1);
-    let mut whole = told(late, Some(p1));
-    whole.palette[2] = Some(p1);
-    assert_eq!(probe.over(true, t0 + s(11)), Some((whole, false)));
+    assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), false)));
     probe.hear(1, light);
-    assert_eq!(probe.over(true, t0 + s(12)), Some((told(light, None), false)));
-    // The same with A's device attributes' answer before any of B's answers (A heard all it hears in time).
-    let mut probe = Probe::default();
-    probe.ask(t0);
-    probe.hear(1, dark);
-    probe.ask(t0 + s(1));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, None), true)));
-    assert_eq!(probe.over(true, t0 + s(11)), Some((told(dark, None), false)));
-    probe.hear(1, light);
-    assert_eq!(probe.over(true, t0 + s(12)), Some((told(light, None), false)));
-    // A terminal that never answers the device attributes: A is lost at B's deadline, and B has what came
-    // since B was asked.
-    let mut probe = Probe::default();
-    probe.ask(t0);
-    probe.hear(1, dark);
-    probe.ask(t0 + s(1));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(dark, None), true)));
-    probe.hear(1, late);
-    probe.ask(t0 + s(11));
-    assert_eq!(probe.over(false, t0 + s(20)), Some((late_only, true)));
+    assert!(probe.over(true, t0 + s(11)).is_none());
+    assert!(!probe.ask(t0 + s(12)));
+    assert!(probe.over(true, t0 + s(30)).is_none() && probe.over(false, t0 + s(30)).is_none());
+    // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
+    // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
     let with = |more: &[u8]| [&answer[..], more].concat();
-    let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd";
+    let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\";
+    let taken = |bytes: &'static [u8], more: &[u8]| {
+        (bytes.to_vec(), false, false, Reply::Taken(bytes.len(), Some(&bytes[2..bytes.len() - more.len()])))
+    };
     for (bytes, whole, late, is) in [
-        // Whole, BEL or ST, the first end theirs, whatever its printable bytes say: `#`, urxvt's `rgba:`, junk.
-        (with(b"\x1b\\x\x07"), false, false, Reply::Taken(25, Some(&answer[2..]))),
-        (b"\x1b]10;#fff\x07".to_vec(), false, false, Reply::Taken(10, Some(&b"10;#fff"[..]))),
-        (b"\x1b]4;255;rgb:0/0/0\x07".to_vec(), false, false, Reply::Taken(18, Some(&b"4;255;rgb:0/0/0"[..]))),
-        ([&rgba[..], b"\x1b\\q"].concat(), false, false, Reply::Taken(31, Some(&rgba[2..]))),
-        (with(b"k\x07m"), false, false, Reply::Taken(25, Some(&b"11;rgb:ffff/ffff/ffffk"[..]))),
-        // Begun, it waits for its end whatever the time between its bytes, the end's ESC alone too, to its deadline.
+        taken(b"\x1b]11;rgb:ffff/ffff/ffff\x07", b"\x07"),
+        taken(b"\x1b]10;rgb:f/0f/abc\x1b\\", b"\x1b\\"),
+        taken(b"\x1b]10;#fff\x07", b"\x07"),
+        taken(b"\x1b]10;#ffffff000000\x07", b"\x07"),
+        taken(b"\x1b]4;255;rgb:0/0/0\x07", b"\x07"),
+        taken(b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\", b"\x1b\\"),
+        (with(b"\x1b\\q"), false, false, Reply::Taken(25, Some(&answer[2..]))),
+        // Begun, it waits for its end whatever the time between its bytes, to its deadline.
         (b"\x1b]11;".to_vec(), true, false, Reply::Begun),
-        (rgba[..20].to_vec(), true, false, Reply::Begun),
         (with(b"\x1b"), true, false, Reply::Begun),
         (with(b"\x1b"), true, true, Reply::Taken(24, None)),
-        // Any other byte, and those after, are keys: a control byte, another ESC, more than 64 bytes.
+        // The first byte that cannot go on with it ends it: it and those after it are keys. A key after a
+        // reply cut short; another ESC; a control byte; a 5th digit; a 4th part; a bad alpha; a value not whole.
+        (with(b"q"), true, false, Reply::Taken(23, None)),
+        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Reply::Taken(16, None)),
         (with(b"\x01\x07"), false, false, Reply::Taken(23, None)),
-        (with(b"a\x1b[?62;22c"), false, false, Reply::Taken(24, None)),
-        (with(b"\x1b[A"), false, false, Reply::Taken(23, None)),
-        ([&answer[..], &[b'f'; 60]].concat(), true, false, Reply::Taken(66, None)),
+        (b"\x1b]11;rgb:fffff/0/0\x07".to_vec(), false, false, Reply::Taken(13, None)),
+        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Reply::Taken(14, None)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Reply::Taken(25, None)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Reply::Taken(24, None)),
+        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Reply::Taken(10, None)),
+        (b"\x1b]11;rgbx".to_vec(), false, false, Reply::Taken(8, None)),
         // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
         (b"\x1b]4;25".to_vec(), false, false, Reply::Maybe),
         (b"\x1b]4;25".to_vec(), true, false, Reply::Key),
@@ -108,6 +99,10 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         (b"\x1b".to_vec(), false, false, Reply::Key),
     ] {
         assert_eq!(reply(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
+    }
+    // Cut anywhere after its head, a whole one waits for the rest (the kitty protocol's keys: no quiet ends it).
+    for cut in 5..rgba.len() {
+        assert_eq!(reply(&rgba[..cut], true, false), Reply::Begun, "{cut}");
     }
 }
 

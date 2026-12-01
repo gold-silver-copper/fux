@@ -337,14 +337,13 @@ The pane has one set of colours for its main and its alternate screen: the
 is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
 program did not set is the outer terminal's. A viewer asks its terminal at its start for the
 default foreground and background and palette 0 to 15, then the device attributes (`CSI c`),
-whose answer ends the set (after 10 seconds it is told as far as it was answered, and its end is
-still waited for); it asks the same again when the terminal says its theme turned (mode 2031,
-which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other), one set at a time (a turn
-while one waits is asked once it is over or past its 10 seconds). A terminal answers in order, so
-an answer is the oldest set's that waits, and a device attributes' answer ends that set: a set
-past its 10 seconds whose answers come late is told whole when they end, and the set asked after
-it then hears only its own. (One still unended when the set after it is past its 10 seconds too
-is given up: that set has what came since it was asked.) Once the first set is over, it tells
+whose answer ends the set; it asks the same again when the terminal says its theme turned (mode
+2031, which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other). One set is out at most:
+the next is asked only once the device attributes' answer to this one came, and turns meanwhile
+ask it once. If that answer does not come in 10 seconds, the set is told as far as it was
+answered (`-` for the rest) and the terminal is asked no more while the viewer runs: one that
+cannot say where its answers end cannot have later ones told apart. An answer that comes when no
+set is out is taken and not used. Once the first set is over, it tells
 the pane it shows with `colours` on its `ctl` what the last set over was answered, when it shows
 it and again when a set gives others;
 `-` for each that set was not answered, so a pane shown on a terminal that answered none is told
@@ -352,17 +351,17 @@ no colour, whatever another viewer or an earlier set told it before. As with the
 viewer to show a pane is the one it hears. A pane no viewer showed yet, or one shown on a
 terminal that answers none, is told nothing (palette 16 to 255: xterm's), and a program that
 waits for an answer with `CSI c` after its question goes on. An answer is begun by
-`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255), and is any printable bytes (64 at most after `ESC ]`)
-up to BEL or `ESC \`. Its own bytes are never keys: it waits for its end however slowly they
-come, for 10 seconds at most, and is then dropped. What it says is read after: `rgb:` and three
-parts of hex digits, `rgba:` and four (urxvt's, with a translucent background: the alpha is
-passed over), or `#` and hex digits; any other is no colour (`-`). Any other byte (a control
-byte, an ESC but that of `ESC \`) ends it: what came before is dropped, and that byte and what
-follows are keys. One that comes when no set waits is taken and not used. An ESC that comes just
+`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255), and is then `rgb:` and three parts of 1 to 4 hex
+digits parted by `/`, `rgba:` and four such (urxvt's, with a translucent background: the alpha is
+passed over), or `#` and 3, 6, 9 or 12 hex digits; then BEL or `ESC \`. While its bytes so far
+can still be one, it waits for the rest however slowly they come, for 10 seconds at most, and is
+then dropped. The first byte that cannot go on with it ends it: what came before is dropped, and
+that byte and what follows are keys (so a `q` typed after an answer cut short is a `q`). An ESC that comes just
 before an answer or the terminal's report (the device attributes, 997, a mode, the kitty flags,
 focus, the mouse) is the Escape key. How long the rest waits depends on how the terminal tells
 keys. While the pane shown asked for the kitty keyboard protocol's flag 1, the viewer puts it in
-force on its terminal and asks back (`CSI ? u`); from the terminal's answer on, Escape and Alt-]
+force on its terminal and asks back (`CSI ? u`, only when flag 1 is put in force or taken away: a
+terminal never asked never sees it); from the terminal's answer on, Escape and Alt-]
 are escape codes of their own and no key is a lone ESC or `ESC ]`, so whatever begins with ESC
 waits for its end by what it says alone (10 seconds at most): so in a terminal that takes the
 protocol (kitty, foot, Ghostty, Alacritty, among others) with a program that asks (an editor,
