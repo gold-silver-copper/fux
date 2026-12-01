@@ -393,6 +393,8 @@ pub struct Out {
     pub cwd: Option<(String, String)>,
     /// What the program wanted noticed last (empty for the bell).
     pub notice: Option<String>,
+    /// Whether the program rang the bell, whatever it wanted noticed after.
+    pub bell: bool,
 }
 
 /// The character printed last, until its cell is moved or written: where the cursor was left, and
@@ -927,8 +929,8 @@ impl Term {
         let all = self.waits() >= over;
         let mut out = Out { reply, refused, rows, ..if all { std::mem::take(&mut self.out) } else { Out::default() } };
         if all && over > 0 {
-            (self.out.clipboard, self.out.cwd, self.out.notice) =
-                (out.clipboard.take(), out.cwd.take(), out.notice.take());
+            (self.out.clipboard, self.out.cwd, self.out.notice, self.out.bell) =
+                (out.clipboard.take(), out.cwd.take(), out.notice.take(), std::mem::take(&mut out.bell));
         }
         out
     }
@@ -1803,7 +1805,10 @@ impl Term {
     fn control(&mut self, byte: u8) {
         self.interrupt();
         match byte {
-            0x07 => self.notice(""),
+            0x07 => {
+                self.out.bell = true;
+                self.notice("");
+            }
             0x08 => self.move_to_col(self.screen.cursor.col.saturating_sub(1)),
             0x09 => self.tab(1, false),
             0x0a..=0x0c => self.linefeed(false),

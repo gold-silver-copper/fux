@@ -257,7 +257,11 @@ fn a_program_says_where_it_is_what_to_notice_and_how_it_draws() {
     term.feed(b"\x1b]9;4;1;50\x07\x1b]9;9;/tmp\x07\x1b]99;;hi\x07\x1b]777;notify;make;all\x07");
     assert_eq!(term.peek().notice, None);
     term.feed(b"\x1b]9;hello\x07\x1b]9;make: all\x01 built\x1b\\");
-    assert_eq!((term.take(0).notice.as_deref(), term.plain().as_str()), (Some("make: all built"), "\n\n"));
+    let out = term.take(0);
+    assert_eq!((out.notice.as_deref(), out.bell, term.plain().as_str()), (Some("make: all built"), false, "\n\n"));
+    // The bell is told rung, whatever is noticed after it.
+    term.feed(b"\x07\x1b]9;after\x07");
+    assert!(term.take(0).bell && !term.take(0).bell);
     // That it wants to be told when its pane gains the keys is a word among the modes; that it
     // is in the middle of drawing is the holder's to know. Both are told when asked.
     term.feed(b"\x1b[?1004h\x1b[?2026h\x1b[?1004$p\x1b[?2026$p");
@@ -2286,21 +2290,30 @@ fn only_frames_say(frame: &str) -> bool {
 fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
     let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
     let mut next = numbers(9);
-    // What a frame tells: the shown screen's cells (a cluster a terminal not joining it draws past the row's
-    // end, by its first), the cursor's place and looks, the input modes with the keyboard flags.
-    let state = |term: &Term| {
+    // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a cluster
+    // a terminal not joining it draws past the edge, by its first; a wide character the edge cuts, as a blank),
+    // blanks outside the screen, the cursor's place on it and its looks, the input modes with the keyboard flags.
+    let blank = Term::new(1, 1).screen.cell_at(0, 0).map(|c| (c.text.to_string(), c.width, c.style, None)).unwrap();
+    let state = |term: &Term, (cols, rows): (usize, usize)| {
         let screen = &term.screen;
-        let (rows, cols) = (screen.rows(), screen.cols());
+        let edge = cols.min(screen.cols());
         let cells: Vec<Vec<_>> = (0..rows)
             .map(|y| {
-                let row = (0..cols).filter_map(|x| screen.cell_at(y, x).map(|c| (x, c)));
-                row.map(|(x, c)| (told(c.text, cols - x).to_string(), c.width, c.style, c.link.map(String::from)))
-                    .collect()
+                let cell = |x: usize| match screen.cell_at(y, x) {
+                    Some(c) if x < edge && (c.width != Width::Two || x + 1 < edge) => {
+                        (told(c.text, edge - x).to_string(), c.width, c.style, c.link.map(String::from))
+                    }
+                    _ => blank.clone(),
+                };
+                (0..cols).map(cell).collect()
             })
             .collect();
-        let cursor = (screen.cursor.row.min(rows - 1), screen.cursor.col.min(cols - 1));
+        let last = |n: usize| n.saturating_sub(1);
+        let cursor = (screen.cursor.row.min(last(rows.min(screen.rows()))), screen.cursor.col.min(last(edge)));
         (cells, cursor, screen.modes(), screen.cursor_shown, screen.cursor_shape)
     };
+    // (Not compared: a screen with a character whose parts are not one printed anew, as one between them was
+    // dropped; a frame prints it anew, as a replay does, whose test has such screens.)
     let anew = |term: &Term| {
         let grid = &term.screen.buffer().grid;
         grid.iter().flat_map(|row| row.iter()).all(|cell| {
@@ -2308,31 +2321,47 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             cell.text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
         })
     };
-    let (mut compared, mut skipped, mut quiet) = (0, 0, 0);
+    let (mut compared, mut skipped, mut quiet, mut apart) = (0, 0, 0, 0);
     for round in 0..100 {
         let (cols, rows) = (1 + next(12), 1 + next(5));
-        // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to.
-        let [mut a, mut again, mut b] = [0; 3].map(|_| Term::new(cols, rows));
-        let (mut sent, mut sent_again) = (Frame::default(), Frame::default());
+        // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to: of `a`'s size,
+        // or, one round in two, of its own, which changes apart from `a`'s.
+        let own = round % 2 == 1;
+        let mut size = if own { (1 + next(12), 1 + next(5)) } else { (cols, rows) };
+        let [mut a, mut again] = [0; 2].map(|_| Term::new(cols, rows));
+        let mut b = Term::new(size.0, size.1);
+        let (mut sent, mut sent_again, mut unknown) = (Frame::default(), Frame::default(), true);
         for step in 0..200 {
             let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
+            let height = a.screen.rows();
             a.feed(&chunk);
             again.feed(&chunk);
             if next(25) == 0 {
                 let (cols, rows) = (1 + next(12), 1 + next(5));
-                for term in [&mut a, &mut again, &mut b] {
+                for term in [&mut a, &mut again] {
                     term.resize(cols, rows);
                 }
+                size = if own { size } else { (cols, rows) };
             }
+            if own && next(25) == 0 {
+                size = (1 + next(12), 1 + next(5));
+            }
+            if (b.screen.cols(), b.screen.rows()) != size {
+                b.resize(size.0, size.1);
+                unknown = true;
+            }
+            unknown |= a.screen.rows() != height;
             // (Frames skipped, as for a terminal that takes them slower than they come.)
             if next(3) == 0 {
                 skipped += 1;
                 continue;
             }
-            let frame = a.frame(&mut sent);
-            assert!(frame == again.frame(&mut sent_again), "round {round} step {step}");
+            let frame = a.frame(&mut sent, size);
+            assert!(frame == again.frame(&mut sent_again, size), "round {round} step {step}");
             let said = String::from_utf8(frame).unwrap();
             assert!(only_frames_say(&said), "round {round} step {step}: {said:?}");
+            // Of a terminal of which nothing is known, autowrap is off before anything is printed.
+            assert!(!std::mem::take(&mut unknown) || said.starts_with("\x1b[?2026h\x1b[?7l"), "{said:?}");
             quiet += usize::from(said.is_empty());
             // (Cut anywhere, a frame is what it is whole.)
             let cut = said.len().min(next(said.len() + 1));
@@ -2342,12 +2371,16 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
                 continue;
             }
             compared += 1;
+            apart += usize::from(size != (a.screen.cols(), a.screen.rows()));
             let what = String::from_utf8_lossy(&chunk);
-            assert_eq!(state(&a), state(&b), "round {round} step {step}: {what:?}, frame {said:?}");
+            assert_eq!(state(&a, size), state(&b, size), "round {round} step {step}: {what:?}, frame {said:?}");
         }
     }
-    eprintln!("compared {compared}, skipped {skipped}, nothing to say {quiet}");
-    assert!(compared > 10_000 && skipped > 5_000 && quiet > 100, "{compared} {skipped} {quiet}");
+    eprintln!("compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}");
+    assert!(
+        compared > 10_000 && apart > 3_000 && skipped > 5_000 && quiet > 100,
+        "{compared} {apart} {skipped} {quiet}"
+    );
 }
 
 #[test]

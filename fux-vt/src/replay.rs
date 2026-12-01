@@ -122,24 +122,30 @@ impl Term {
         out.into_bytes()
     }
 
-    /// The bytes that bring a terminal shown `sent` (what the last of these said, then made what this one
-    /// says now) to show the screen shown here: the rows that differ, the cursor, its shape and whether it
-    /// is shown, the input modes (`Modes`: the keypad by `ESC =` and `ESC >`, the keyboard flags assigned to
-    /// the entry on top of the stack, which its holder pushed for this), all at once (synchronized
-    /// output); none, if nothing differs. A row is printed from its first column, as `replay` prints one
-    /// (its CHA, its U+200B, its links each ended at the row's end, a cluster a terminal not joining it draws
-    /// past the row's end as its first character), and erased past its last cell in the default pen (EL).
-    /// Nothing else is said, so nothing of the terminal's user is taken: no colour, title, tab stop, scroll
-    /// region, character set, reset or scroll; nor anything the program asked of the terminal that is not
-    /// the screen's (the bell, the clipboard, images). Of a terminal of which nothing is known
-    /// (`Frame::default()`) every row and mode is told, and autowrap turned off (7), so that no row
-    /// printed wider than here scrolls it. A `sent` of another size is told every row.
-    pub fn frame(&self, sent: &mut Frame) -> Vec<u8> {
+    /// The bytes that bring a terminal of `size` (columns, rows) shown `sent` (what the last of these said,
+    /// then made what this one says now) to show the screen shown here: the rows that differ, the cursor, its
+    /// shape and whether it is shown, the input modes (`Modes`: the keypad by `ESC =` and `ESC >`, the
+    /// keyboard flags assigned to the entry on top of the stack, which its holder pushed for this), all at
+    /// once (synchronized output); none, if nothing differs. A row is printed from its first column, as
+    /// `replay` prints one (its CHA, its U+200B, its links each ended at the row's end, a cluster a terminal
+    /// not joining it draws past the row's end as its first character), and erased past its last cell to the
+    /// terminal's edge in the default pen (EL). A terminal smaller than the screen is told the part of it that
+    /// it has room for (a wide character the edge cuts is not told), the cursor kept on it; on a larger one,
+    /// what is outside the screen is erased. Nothing else is said, so nothing of the terminal's user is
+    /// taken: no colour, title, tab stop, scroll region, character set, reset or scroll; nor anything the
+    /// program asked of the terminal that is not the screen's (the bell, the clipboard, images). Of a
+    /// terminal of which nothing is known (`Frame::default()`) every row and mode is told, autowrap turned
+    /// off (7) before anything is printed, so that no row printed wider than here scrolls it. A `sent` of
+    /// another size, or of a screen of another height, is told as one of which nothing is known.
+    pub fn frame(&self, sent: &mut Frame, size: (usize, usize)) -> Vec<u8> {
         let (screen, mut out) = (&self.screen, String::new());
-        let (grid, links) = (&screen.buffer().grid, &screen.links);
-        let was = sent.0.take().filter(|was| was.rows.len() == grid.len());
+        let (grid, links, (cols, rows)) = (&screen.buffer().grid, &screen.links, size);
+        let was = sent.0.take().filter(|was| was.size == size && was.rows.len() == grid.len());
+        if was.is_none() {
+            out.push_str("\x1b[?7l");
+        }
         let mut style = None;
-        for (y, row) in grid.iter().enumerate() {
+        for (y, row) in grid.iter().enumerate().take(rows) {
             if was.as_ref().is_some_and(|was| was.rows.get(y).is_some_and(|old| same(old, &was.links, row, links))) {
                 continue;
             }
@@ -147,19 +153,26 @@ impl Term {
                 out.push_str("\x1b[m");
                 Style::default()
             });
-            let (end, mut joiner) = (used(row), Joiner::default());
+            // (The cells it has room for: not a wide character's first half, its second cut off.)
+            let end = used(row).min(cols);
+            let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
-            let odd = print(row, end, &mut joiner, style, links, &mut out);
-            if end < row.cells().len() {
+            let odd = print(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
+            if end < cols {
                 pen(style, Style::default(), &mut out);
                 let _ = write!(out, "{}\x1b[K", if odd { format!("\x1b[{}G", end + 1) } else { String::new() });
             }
         }
+        for y in (grid.len()..rows).filter(|_| was.is_none()) {
+            let style = style.get_or_insert_with(|| {
+                out.push_str("\x1b[m");
+                Style::default()
+            });
+            pen(style, Style::default(), &mut out);
+            let _ = write!(out, "\x1b[{};1H\x1b[K", y + 1);
+        }
         let mut modes = screen.modes();
         let mut old = was.as_ref().map(|was| was.modes);
-        if was.is_none() {
-            out.push_str("\x1b[?7l");
-        }
         let olds = old.as_mut().map(|old| old.switches().map(|(.., on)| *on));
         for (i, (mode, _, on)) in modes.switches().into_iter().enumerate() {
             if olds.and_then(|olds| olds.get(i).copied()) != Some(*on) {
@@ -187,15 +200,23 @@ impl Term {
             let _ = write!(out, "\x1b[{} q", look.1.number());
         }
         let last = |n: usize| n.saturating_sub(1);
-        let cursor = (screen.cursor.row.min(last(grid.len())), screen.cursor.col.min(last(grid.cols())));
+        let (high, wide) = (last(grid.len().min(rows)), last(grid.cols().min(cols)));
+        let cursor = (screen.cursor.row.min(high), screen.cursor.col.min(wide));
         if style.is_some() || was.as_ref().map(|was| was.cursor) != Some(cursor) {
             let _ = write!(out, "\x1b[{};{}H", cursor.0 + 1, cursor.1 + 1);
         }
-        let mut kept = BTreeMap::new();
-        for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.style.link != 0) {
-            kept.entry(cell.style.link).or_insert_with(|| links.get(cell.style.link).map(Box::from));
-        }
-        sent.0 = Some(Sent { rows: grid.to_vec(), links: kept, cursor, look, modes });
+        // (The rows as they were sent, if none was printed.)
+        let (rows, links) = match was.filter(|_| style.is_none()) {
+            Some(was) => (was.rows, was.links),
+            None => {
+                let mut kept = BTreeMap::new();
+                for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.style.link != 0) {
+                    kept.entry(cell.style.link).or_insert_with(|| links.get(cell.style.link).map(Box::from));
+                }
+                (grid.to_vec(), kept)
+            }
+        };
+        sent.0 = Some(Sent { rows, links, size, cursor, look, modes });
         match out.is_empty() {
             true => Vec::new(),
             false => format!("\x1b[?2026h{out}\x1b[?2026l").into_bytes(),
@@ -216,11 +237,13 @@ impl Term {
 #[derive(Clone, Default)]
 pub struct Frame(Option<Sent>);
 
-/// The rows, with the targets of their links, the cursor's place, whether it is shown and its shape, and the modes.
+/// The rows, with the targets of their links, the terminal's size, the cursor's place, whether it is shown and its
+/// shape, and the modes.
 #[derive(Clone)]
 struct Sent {
     rows: Vec<Row>,
     links: BTreeMap<u16, Option<Box<str>>>,
+    size: (usize, usize),
     cursor: (usize, usize),
     look: (bool, CursorShape),
     modes: Modes,
@@ -255,7 +278,10 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, 
         let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(row) };
         // (Wrapped into, a row has a character at least.)
         let end = used.max(usize::from(wrapped));
-        if print(row, end, &mut joiner, &mut style, links, out) && !goes_on && end < row.cells().len() {
+        if print(row, end, row.cells().len(), &mut joiner, &mut style, links, out)
+            && !goes_on
+            && end < row.cells().len()
+        {
             pen(&mut style, Style::default(), out);
             let _ = write!(out, "\x1b[{}G\x1b[K", end + 1);
         }
@@ -279,11 +305,20 @@ fn pen(style: &mut Style, to: Style, out: &mut String) {
     }
 }
 
-/// Prints the cells of `row` before column `end`, from where the cursor is, in their pens and links: after a
-/// cell that is not one ASCII character the next is put by its column (CHA), and U+200B keeps apart two
-/// characters that would read as one where they are kept as one (`joiner` has those printed before). Whether
-/// the last is not one ASCII character.
-fn print(row: &Row, end: usize, joiner: &mut Joiner, style: &mut Style, links: &Links, out: &mut String) -> bool {
+/// Prints the cells of `row` before column `end`, from where the cursor is, in their pens and links, the row's
+/// edge (where a cluster drawn past it is told by its first character) at column `edge`: after a cell that is
+/// not one ASCII character the next is put by its column (CHA), and U+200B keeps apart two characters that
+/// would read as one where they are kept as one (`joiner` has those printed before). Whether the last is not
+/// one ASCII character.
+fn print(
+    row: &Row,
+    end: usize,
+    edge: usize,
+    joiner: &mut Joiner,
+    style: &mut Style,
+    links: &Links,
+    out: &mut String,
+) -> bool {
     let (mut odd, mut link) = (false, 0);
     for (x, cell) in row.cells().iter().enumerate().take(end).filter(|(_, cell)| !cell.is_tail()) {
         if std::mem::take(&mut odd) {
@@ -293,7 +328,7 @@ fn print(row: &Row, end: usize, joiner: &mut Joiner, style: &mut Style, links: &
             links.tell(link, out);
         }
         pen(style, cell.style, out);
-        let text = told(row.str(cell), row.cells().len().saturating_sub(x));
+        let text = told(row.str(cell), edge.saturating_sub(x));
         let mut chars = text.chars();
         if chars.next().is_some_and(|first| joiner.joins(first)) {
             (*joiner, chars) = (Joiner::default(), text.chars());
