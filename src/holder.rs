@@ -400,11 +400,16 @@ impl Holder {
                 _ => return Err("kill takes one SIGNAL, a number, or none".into()),
             },
             Some("resize") => {
-                // (With the size of a cell in pixels of the viewer's terminal, when it knows it: else none is known.)
-                let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
+                // (With the size of a cell in pixels of the viewer's terminal, when it knows it: else none is known.
+                // A number is its digits, with no sign or 0 before them. A cell is cut to what the pty's size in pixels
+                // holds, so that what a program is told agrees everywhere.)
+                let number = |word: &str| if word.starts_with(['+', '0']) { 0 } else { word.parse().unwrap_or(0) };
+                let numbers: Vec<u16> = words.map(number).collect();
                 let (cols, rows, cell) = match numbers[..] {
                     [cols @ 1..=500, rows @ 1..=500] => (cols, rows, None),
-                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=u16::MAX, h @ 1..=u16::MAX] => (cols, rows, Some((w, h))),
+                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=u16::MAX, h @ 1..=u16::MAX] => {
+                        (cols, rows, Some((w.min(u16::MAX / cols), h.min(u16::MAX / rows))))
+                    }
                     _ => {
                         return Err(
                             "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none"

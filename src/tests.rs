@@ -32,29 +32,32 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         colours.palette[1] = palette1;
         colours
     };
-    // One set out at most: fifty turns while it is out ask once more, at its device attributes' answer, which
-    // tells what it heard; the set asked then hears only its own. A device attributes' answer with none out
-    // ends nothing, and an answer then is no set's.
+    // One set out at most: fifty turns (or changes of the terminal's size) while it is out ask once more, at its
+    // device attributes' answer, which tells what it heard (the colours, the cell); the set asked then hears only
+    // its own, and a cell it was not told is none. A device attributes' answer with none out ends nothing, and an
+    // answer then is no set's.
     let mut probe = Probe::default();
     assert!(probe.ask(t0));
     probe.hear(1, dark);
     probe.hear(3, p1);
+    probe.hear_cell((9, 20));
     assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
     assert!(probe.over(false, t0 + s(9)).is_none());
-    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), true)));
+    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some((9, 20)), true)));
     probe.hear(1, light);
-    assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), false)));
+    assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), None, false)));
     assert!(probe.over(true, t0 + s(10)).is_none());
     probe.hear(1, dark);
+    probe.hear_cell((9, 20));
     assert!(probe.ask(t0 + s(11)));
-    assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), false)));
+    assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), None, false)));
     // Past its deadline a set is told as far as it was answered, and the questions are asked no more: not the
     // turn that waited, nor a later one; its late answers and device attributes' answer are no set's.
     let mut probe = Probe::default();
     probe.ask(t0);
     probe.hear(1, dark);
     assert!(!probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), false)));
+    assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), None, false)));
     probe.hear(1, light);
     assert!(probe.over(true, t0 + s(11)).is_none());
     assert!(!probe.ask(t0 + s(12)));
@@ -104,6 +107,36 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     // Cut anywhere after its head, a whole one waits for the rest (the kitty protocol's keys: no quiet ends it).
     for cut in 5..rgba.len() {
         assert_eq!(reply(&rgba[..cut], true, false), Reply::Begun, "{cut}");
+    }
+    // The answer about the cell (`CSI 16 t`): begun by `ESC [ 6 ; H ;`, then W and `t`, H and W 1 to 65535 with
+    // no 0 before them. Cut anywhere before its head, it waits only for more at once (else it is keys: Ctrl-PgDn
+    // begins so), after it for the rest.
+    let cell = b"\x1b[6;20;9t";
+    for cut in 2..cell.len() {
+        let (soon, quiet) = if cut < 7 { (Reply::Maybe, Reply::Key) } else { (Reply::Begun, Reply::Begun) };
+        assert_eq!((reply(&cell[..cut], false, false), reply(&cell[..cut], true, false)), (soon, quiet), "{cut}");
+    }
+    let cut = |bytes: &'static [u8], at| (bytes, false, Reply::Taken(at, None));
+    for (bytes, late, is) in [
+        (&b"\x1b[6;20;9t"[..], false, Reply::Taken(9, Some(&b"6;20;9"[..]))),
+        (b"\x1b[6;65535;1tq", false, Reply::Taken(12, Some(b"6;65535;1"))),
+        // Cut short, and a key after it (that key and those after it are keys), or its deadline.
+        cut(b"\x1b[6;20;9q", 8),
+        cut(b"\x1b[6;20;\r", 7),
+        (b"\x1b[6;20;9", true, Reply::Taken(8, None)),
+        // Junk: a 0 before a number, a number past 65535, a fourth number.
+        cut(b"\x1b[6;20;09t", 7),
+        cut(b"\x1b[6;20;65536t", 11),
+        cut(b"\x1b[6;20;9;1t", 8),
+        // No answer: keys (Ctrl-PgDn, PgDn, Up), and heads that are none.
+        (b"\x1b[6;5~", false, Reply::Key),
+        (b"\x1b[6~", false, Reply::Key),
+        (b"\x1b[A", false, Reply::Key),
+        (b"\x1b[6;0;9t", false, Reply::Key),
+        (b"\x1b[6;+2;9t", false, Reply::Key),
+        (b"\x1b[4;20;9t", false, Reply::Key),
+    ] {
+        assert_eq!(reply(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
     }
 }
 

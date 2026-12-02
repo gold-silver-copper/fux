@@ -2130,7 +2130,8 @@ fn a_program_that_writes_its_cwd_as_soon_as_it_runs_keeps_it() {
 #[test]
 fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it_printed_nothing() {
     // It sets mode 2048, takes the size that answers that (80x24, in pixels 0 and 0: no cell is known), says on a
-    // FIFO that it waits, and then reads the next reports, printing nothing: the size of a cell `ctl` told, then none.
+    // FIFO that it waits, and then reads the next reports, printing nothing: the size of a cell `ctl` told, then none,
+    // then the largest.
     let session = Session::new("inband");
     let ready = session.root().join("ready");
     assert!(Command::new("mkfifo").arg(&ready).ended().success());
@@ -2146,13 +2147,14 @@ fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it
     let waits = format!(
         "stty raw -echo; printf '\\033[?2048h'; {}; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; {}",
         reads(&[(24, 80, 0, 0)]),
-        reads(&[(12, 40, 9, 21), (10, 30, 0, 0)]),
+        reads(&[(12, 40, 9, 21), (10, 30, 0, 0), (500, 500, 131, 131)]),
     );
     let pane = session.start("p", &["sh", "-c", &waits, "sh", ready.to_str().unwrap()]);
     // (Opening the FIFO waits for the program to open it.)
     fs::read(&ready).unwrap();
-    // (A resize with no cell says none is known any more.)
-    send(&pane.join("ctl"), "resize 40 12 9 21\nresize 30 10\n");
+    // (A resize with no cell says none is known any more; one with a sign or a 0 before a number is refused; a cell
+    // is cut to what the pty's pixels hold, 65535 each way.)
+    send(&pane.join("ctl"), "resize 40 12 9 21\nresize 30 10 +9 021\nresize 30 10\nresize 500 500 65535 65535\n");
     let waited = session.fux().arg("wait").arg(&pane).run();
     assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
 }
@@ -2274,12 +2276,18 @@ struct Fake {
 }
 
 impl Fake {
-    fn new(name: &str, program: &str, (xpixel, ypixel): (u16, u16)) -> Fake {
+    fn new(name: &str, program: &str, pixels: (u16, u16)) -> Fake {
+        Fake::after(name, program, pixels, |_| {})
+    }
+
+    /// The same, with something done to the pane before the viewer starts.
+    fn after(name: &str, program: &str, (xpixel, ypixel): (u16, u16), before: impl FnOnce(&Session)) -> Fake {
         use std::os::fd::AsFd;
         let inner = Session::new(name);
         let keys = inner.0.join(".keys");
         fs::create_dir_all(&keys).unwrap();
         inner.start("one", &["sh", "-c", program]);
+        before(&inner);
         let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel, ypixel }).unwrap();
         let args = viewer(&inner, &keys);
         let mut command = inner.command(&args[0]);
@@ -2330,28 +2338,45 @@ impl Fake {
 }
 
 #[test]
-fn a_pane_is_told_the_pixels_of_its_viewers_terminal_and_none_when_it_says_none() {
+fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers_none() {
     // The pane's program shows its size in-band (mode 2048) as it changes, and its pty's size (rows, columns,
     // pixels wide and high) when `w` is typed.
     let program = r#"stty raw -echo; printf '\033[?2048h'; while c=$(dd bs=1 count=1 2>/dev/null); do case $c in
         w) perl -e '$c = $^O eq "darwin" ? 0x40087468 : 0x5413; ioctl(STDIN, $c, $w = "\0" x 8) or die;
             print "=", join(",", unpack "S4", $w), "."';; *) printf %s "$c" | cat -v;; esac; done"#;
-    // A window of 720x480 pixels in 80x24 cells has a cell of 9x20; one of 0 says none, and so is one of fewer
-    // pixels than cells.
-    for (i, (pixels, report, winsize)) in [
-        ((725, 487), "^[[48;24;80;480;720t", "=24,80,720,480."),
-        ((0, 0), "^[[48;24;80;0;0t", "=24,80,0,0."),
-        ((70, 480), "^[[48;24;80;0;0t", "=24,80,0,0."),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let fake = Fake::new(&format!("pixels{i}"), program, pixels);
-        until("the size is told", || fake.screen().ends_with(report));
+    let shown = |fake: &Fake, report: &str, winsize: &str| {
+        until(&format!("the size is told: {report}"), || fake.screen().ends_with(report));
         fake.send(&["w"]);
-        until("the pty's size is shown", || fake.screen().ends_with(winsize));
-        assert!(fake.quit().ends_with(&format!("{report}{winsize}")), "{pixels:?}");
-    }
+        until(&format!("the pty's size is shown: {winsize}"), || fake.screen().ends_with(winsize));
+    };
+    // The terminal says its cell is 9x20 (`CSI 16 t`, before its device attributes), whatever the pixels its
+    // window has (725x487): the pane is told the cell by the size. Its font changes (its pixels do, its cells do
+    // not): it is asked again, once, and the pane is told the cell it says then.
+    let fake = Fake::new("cell", program, (725, 487));
+    let asked = || fake.written().matches("\x1b[16t\x1b[c").count();
+    until("the viewer asks", || asked() == 1);
+    fake.send(&["\x1b[6;20;9t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 24, cols: 80, xpixel: 885, ypixel: 530 }).unwrap();
+    until("the viewer asks again", || asked() == 2);
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;528;880t", "=24,80,880,528.");
+    assert_eq!(asked(), 2);
+    assert!(fake.quit().ends_with("=24,80,880,528."));
+    // A terminal that answers no cell (only its device attributes), whatever pixels its window has: none.
+    let fake = Fake::new("nocell", program, (725, 487));
+    until("the viewer asks", || fake.written().contains("\x1b[16t\x1b[c"));
+    fake.send(&["\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;0;0t", "=24,80,0,0.");
+    assert!(fake.quit().ends_with("^[[48;24;80;0;0t=24,80,0,0."));
+    // A pane of the viewer's size that has another's cell is told the viewer's, none: it has none then.
+    let fake = Fake::after("handoff", program, (725, 487), |session| {
+        send(&session.0.join("main/one/ctl"), "resize 80 24 9 20\n");
+        let screen = || read(&session.0.join("main/one/shown/screen")).replace('\n', "");
+        until("the cell is told", || screen().ends_with("^[[48;24;80;480;720t"));
+    });
+    shown(&fake, "^[[48;24;80;480;720t^[[48;24;80;0;0t", "=24,80,0,0.");
+    fake.quit();
 }
 
 #[test]

@@ -336,10 +336,11 @@ The pane has one set of colours for its main and its alternate screen: the
 256 palette numbers and these two, no more. The cursor's colour (OSC 12)
 is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
 program did not set is the outer terminal's. A viewer asks its terminal at its start for the
-default foreground and background and palette 0 to 15, then the device attributes (`CSI c`),
-whose answer ends the set; it asks the same again when the terminal says its theme turned (mode
+default foreground and background, palette 0 to 15 and its cell in pixels (`CSI 16 t`), then the
+device attributes (`CSI c`), whose answer ends the set (a cell not answered by then is none); it asks
+the same again when the terminal's size changes (above), and when the terminal says its theme turned (mode
 2031, which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other). One set is out at most:
-the next is asked only once the device attributes' answer to this one came, and turns meanwhile
+the next is asked only once the device attributes' answer to this one came, and turns or changes of size meanwhile
 ask it once. If that answer does not come in 10 seconds, the set is told as far as it was
 answered (`-` for the rest) and the terminal is asked no more while the viewer runs: one that
 cannot say where its answers end cannot have later ones told apart. An answer that comes when no
@@ -357,7 +358,9 @@ passed over), or `#` and 3, 6, 9 or 12 hex digits; then BEL or `ESC \`. While it
 can still be one, it waits for the rest however slowly they come, for 10 seconds at most, and is
 then dropped (an ESC after a whole value, held as the start of `ESC \`, is then the Escape key). The first
 byte that cannot go on with it ends it: what came before is dropped, and that byte and what follows
-are keys. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
+are keys. The answer about the cell, `ESC [ 6 ; H ; W t` (H and W 1 to 65535, with no 0 before them),
+goes the same way once `ESC [ 6 ; H ;` came; before that, what may still become one (Ctrl-PgDn begins so) waits
+only for more at once. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
 dropped the same way, at the first byte that cannot go on with it (so an Enter typed inside it
 reaches the pane at once), else after 10 seconds; no byte of it reaches the pane. As the bytes of
 an answer and typed keys can look alike, an answer or report that lost bytes has a limit both
@@ -434,16 +437,22 @@ lives: `flock -n "$D/main/build" true` fails while it does (Linux), and
 pane's name (above) and that have a valid `run`, in birth order (the time of `run`), then by
 name. It shows one of them at a time on the whole terminal, and asks that pane, through its
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
-changes or another pane is shown; a hidden pane keeps its size. When the terminal says how many
-pixels its window has (both of the pixel sizes `TIOCGWINSZ` gives are not 0), the viewer adds the
-size of a cell (`resize COLS ROWS CELLW CELLH`, the pixels divided by the cells), and asks so also
-of a pane that has the size already; it asks the terminal nothing for it. A pane's program is told
+changes or another pane is shown; a hidden pane keeps its size. When the terminal answered what
+its cell is in pixels (`CSI 16 t`, asked with its colours, below), the viewer adds it
+(`resize COLS ROWS CELLW CELLH`), and asks so also of a pane that has the size already, as it asks
+a viewer that knows no cell's size of a pane that has another's cell. It asks the terminal again
+whenever the terminal's size (`TIOCGWINSZ`, its cells or its pixels) changes, as a change of its
+font does: until the answer comes, a pane is told the cell the terminal said last, and a viewer
+that has just started tells a pane its size first, with no cell. A terminal whose size stays the same
+when its font changes (xterm keeps the pixels it says while its cells stay the same) is asked at its next
+change of size. A pane's program is told
 pixels from that cell only, and none are ever guessed: the pty's size in pixels (`TIOCGWINSZ`), the
 size in-band (mode 2048) and the answers to `CSI 14 t` (the screen, `CSI 4 ; H ; W t`) and `CSI 16 t`
-(a cell, `CSI 6 ; H ; W t`). Where no cell is known (a pane no viewer that knows one showed, or
-shown last by one whose terminal says 0 pixels, as under `script`), the pty's pixels and those of
-mode 2048 are 0, and `CSI 14 t` and `16 t` are not answered, as xterm answers none it does not
-allow. There is no setting for it: the pixels are the terminal's own or none. When it shows a pane, once its
+(a cell, `CSI 6 ; H ; W t`), cut so that the pixels of the whole pane are at most 65535 each way.
+Where no cell is known (a pane no viewer that knows one showed, or shown last by one whose terminal
+did not answer `CSI 16 t`), the pty's pixels and those of mode 2048 are 0, and `CSI 14 t` and `16 t`
+are not answered, as xterm answers none it does not allow. There is no setting for it: the pixels
+are the terminal's own or none. When it shows a pane, once its
 first set of questions about its terminal's colours is over, and whenever a later set gives others, it tells the pane those colours (`colours`, `-` for each that set was not answered). Which tab has the focus is
 the viewer's own: two viewers of one workspace choose apart, and the last of them to ask
 sets a pane's size (and its cell in pixels, or none). A viewer starts on the first tab. A new pane is not shown until a script
