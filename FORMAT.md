@@ -169,7 +169,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - `lib/` holds only `here text close held menu`, in `lib/V`.
 - The dot-name rule is worded with no exception. That is possible because the holder's `.F.new` files are not facts.
 - **FORMAT 3:** `screen.styled` carries the links (OSC 8) a program printed, row by row (§2); `screen`, `lines` and `history` stay plain. A FORMAT 2 reader would show their markup as text, so the number was raised.
-- **FORMAT 3, revised:** `resize` takes the viewer's terminal's cell in pixels after the size, as the terminal answered `CSI 16 t`; a `resize` without it clears it. A program is told pixels (its pty's, mode 2048's, `CSI 14 t` and `16 t`) from that cell only, never a guessed one. The number is not raised: no folder file changed (an older holder refuses the four-number form).
+- **FORMAT 3, revised:** `resize` takes the viewer's terminal's cell in pixels after the size, as the terminal answered `CSI 16 t`; a `resize` without it clears it. A program is told pixels (its pty's, mode 2048's, `CSI 14 t` and `16 t`) from that cell only, never a guessed one. The number is not raised: no folder file changed (an older holder refuses the four-number form, and a viewer does not ask again: a pane under it keeps its size until it is restarted).
 
 **Chosen** (where decisions-v2 left a detail open):
 - **Layout:**

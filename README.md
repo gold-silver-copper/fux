@@ -359,8 +359,10 @@ can still be one, it waits for the rest however slowly they come, for 10 seconds
 then dropped (an ESC after a whole value, held as the start of `ESC \`, is then the Escape key). The first
 byte that cannot go on with it ends it: what came before is dropped, and that byte and what follows
 are keys. The answer about the cell, `ESC [ 6 ; H ; W t` (H and W 1 to 65535, with no 0 before them),
-goes the same way once `ESC [ 6 ; H ;` came; before that, what may still become one (Ctrl-PgDn begins so) waits
-only for more at once. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
+goes the same way once `ESC [ 6 ; H ;` came (so of `ESC [ 6 ; 20 ; 09 t` the `09t` is keys); before that,
+what may still become one is keys after a moment (Ctrl-PgDn, `ESC [ 6 ; 5 ~`, begins so), and the keys wait
+for the end of an `ESC [` sequence however long it takes, so an answer cut there and its rest are joined and
+taken, not typed. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
 dropped the same way, at the first byte that cannot go on with it (so an Enter typed inside it
 reaches the pane at once), else after 10 seconds; no byte of it reaches the pane. As the bytes of
 an answer and typed keys can look alike, an answer or report that lost bytes has a limit both
@@ -439,11 +441,13 @@ name. It shows one of them at a time on the whole terminal, and asks that pane, 
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
 changes or another pane is shown; a hidden pane keeps its size. When the terminal answered what
 its cell is in pixels (`CSI 16 t`, asked with its colours, below), the viewer adds it
-(`resize COLS ROWS CELLW CELLH`), and asks so also of a pane that has the size already, as it asks
-a viewer that knows no cell's size of a pane that has another's cell. It asks the terminal again
-whenever the terminal's size (`TIOCGWINSZ`, its cells or its pixels) changes, as a change of its
-font does: until the answer comes, a pane is told the cell the terminal said last, and a viewer
-that has just started tells a pane its size first, with no cell. A terminal whose size stays the same
+(`resize COLS ROWS CELLW CELLH`), and asks so also of a pane that has the size already; a viewer
+that knows no cell sends the two numbers alone also to a pane of its size, which may have another's cell.
+It asks the terminal again whenever the terminal's size (`TIOCGWINSZ`, its cells or its pixels) changes,
+as a change of its font does, and forgets the cell at once: from the change until the terminal answers a
+set asked after it, a pane is told its new size with no cell (0 pixels; an answer to a set asked before the
+change is not used), and a viewer that has just started tells a pane its size first, with no cell. A
+terminal that is asked no more (below) has no cell after a change of its size. A terminal whose size stays the same
 when its font changes (xterm keeps the pixels it says while its cells stay the same) is asked at its next
 change of size. A pane's program is told
 pixels from that cell only, and none are ever guessed: the pty's size in pixels (`TIOCGWINSZ`), the

@@ -127,10 +127,13 @@ struct View {
     asking: Probe,
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
     colours: Option<Colours>,
-    /// The terminal's cell in pixels (width, height), as it answered `CSI 16 t` in the last set over, if it did;
-    /// and its size (`TIOCGWINSZ`) when it was last asked: when that is another, the cell may be (its font).
+    /// The terminal's cell in pixels (width, height), as it answered `CSI 16 t` in the last set over, if it did and
+    /// that set was asked at the size (`TIOCGWINSZ`) it has now; its size when last seen (when that is another, the
+    /// cell may be: its font, so it is none until a set asked at the new size is over); and the size the set out was
+    /// asked at.
     cell: Option<Cell>,
     asked_at: Winsize,
+    asked_for: Winsize,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
     held: Option<Instant>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
@@ -246,6 +249,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         asking: Probe::default(),
         cell: None,
         asked_at: size,
+        asked_for: size,
         held: None,
         flags: 0,
         kitty: false,
@@ -598,11 +602,7 @@ impl View {
                 // The kitty protocol's flags in force on the terminal: from here on its keys come so.
                 ("keys", flags) => self.kitty = flags.parse::<u8>().is_ok_and(|flags| flags & 1 != 0),
                 // The terminal's theme turned dark (1) or light (2), mode 2031: its colours are asked again.
-                ("theme", "?997;1" | "?997;2") => {
-                    if self.asking.ask(Instant::now()) {
-                        self.write(questions());
-                    }
-                }
+                ("theme", "?997;1" | "?997;2") => self.ask(),
                 ("theme", _) => {}
                 // (Any other report, or one cut short that a key ended, is no key either.)
                 _ if raw.starts_with(b"\x1b[?") || raw.starts_with(b"\x1b[<") => {}
@@ -618,12 +618,22 @@ impl View {
 
     /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
     /// at its deadline: its answers are the terminal's colours and cell, and a set asked meanwhile is asked now.
+    /// (A cell heard in a set asked at another size than the terminal has now is not its cell now.)
     fn probed(&mut self, answered: bool) {
         if let Some((colours, cell, again)) = self.asking.over(answered, Instant::now()) {
-            (self.colours, self.cell) = (Some(colours), cell);
+            (self.colours, self.cell) = (Some(colours), cell.filter(|_| self.asked_for == self.asked_at));
             if again {
+                self.asked_for = self.asked_at;
                 self.write(questions());
             }
+        }
+    }
+
+    /// Asks the terminal its questions, at the size it was last seen to have: now, or once the set out is over.
+    fn ask(&mut self) {
+        if self.asking.ask(Instant::now()) {
+            self.asked_for = self.asked_at;
+            self.write(questions());
         }
     }
 
@@ -882,12 +892,11 @@ impl View {
         }
         let mut size = sys::winsize(&self.tty)?;
         // The terminal's cell may be another when its size is (its font changed: its pixels, or its cells, are
-        // others): it is asked again, as at a turn of its theme (the pane is told the cell it last said meanwhile).
+        // others): it is none at once, so that the pane is told the new size with none, and asked again, as at a
+        // turn of its theme (not of a terminal that missed a set's deadline: its cell is none for good then).
         if size != self.asked_at {
-            self.asked_at = size;
-            if self.asking.ask(Instant::now()) {
-                self.write(questions());
-            }
+            (self.asked_at, self.cell) = (size, None);
+            self.ask();
         }
         let cell = self.cell;
         // A terminal larger than the largest pane is drawn in its top left corner.
@@ -1240,7 +1249,7 @@ fn questions() -> String {
 /// The viewer's questions about its terminal's colours and cell, one set out at most: when it was asked and what it
 /// heard; whether they are to be asked again once it is over; and whether they are asked no more. A set is over at
 /// the device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that missed it cannot
-/// tell where its answers end, so it is asked no more. An answer when no set is out is no set's.
+/// tell where its answers (colours and cell) end, so it is asked no more. An answer when no set is out is no set's.
 #[derive(Default)]
 pub(crate) struct Probe {
     out: Option<(Instant, Colours, Option<Cell>)>,
@@ -1351,8 +1360,10 @@ fn value(text: &[u8]) -> (usize, bool) {
 fn number(text: &[u8]) -> usize {
     let mut value = 0u32;
     let digits = text.iter().take_while(|b| {
-        value = value * 10 + u32::from(b.wrapping_sub(b'0'));
-        b.is_ascii_digit() && value <= 65535 && value > 0
+        b.is_ascii_digit() && {
+            value = value * 10 + u32::from(**b - b'0');
+            (1..=65535).contains(&value)
+        }
     });
     digits.count()
 }

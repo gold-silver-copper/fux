@@ -110,7 +110,8 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     }
     // The answer about the cell (`CSI 16 t`): begun by `ESC [ 6 ; H ;`, then W and `t`, H and W 1 to 65535 with
     // no 0 before them. Cut anywhere before its head, it waits only for more at once (else it is keys: Ctrl-PgDn
-    // begins so), after it for the rest.
+    // begins so; the key reader then waits for the end of the `ESC [` sequence, so a cut answer is not typed), after
+    // it for the rest.
     let cell = b"\x1b[6;20;9t";
     for cut in 2..cell.len() {
         let (soon, quiet) = if cut < 7 { (Reply::Maybe, Reply::Key) } else { (Reply::Begun, Reply::Begun) };

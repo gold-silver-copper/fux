@@ -2154,7 +2154,10 @@ fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it
     fs::read(&ready).unwrap();
     // (A resize with no cell says none is known any more; one with a sign or a 0 before a number is refused; a cell
     // is cut to what the pty's pixels hold, 65535 each way.)
-    send(&pane.join("ctl"), "resize 40 12 9 21\nresize 30 10 +9 021\nresize 30 10\nresize 500 500 65535 65535\n");
+    send(
+        &pane.join("ctl"),
+        "resize 40 12 9 21\nresize 30 10 +9 21\nresize 30 10 9 021\nresize 30 10\nresize 500 500 65535 65535\n",
+    );
     let waited = session.fux().arg("wait").arg(&pane).run();
     assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
 }
@@ -2339,6 +2342,7 @@ impl Fake {
 
 #[test]
 fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers_none() {
+    let asked_of = |fake: &Fake| fake.written().matches("\x1b[16t\x1b[c").count();
     // The pane's program shows its size in-band (mode 2048) as it changes, and its pty's size (rows, columns,
     // pixels wide and high) when `w` is typed.
     let program = r#"stty raw -echo; printf '\033[?2048h'; while c=$(dd bs=1 count=1 2>/dev/null); do case $c in
@@ -2353,16 +2357,46 @@ fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers
     // window has (725x487): the pane is told the cell by the size. Its font changes (its pixels do, its cells do
     // not): it is asked again, once, and the pane is told the cell it says then.
     let fake = Fake::new("cell", program, (725, 487));
-    let asked = || fake.written().matches("\x1b[16t\x1b[c").count();
+    let asked = || asked_of(&fake);
     until("the viewer asks", || asked() == 1);
     fake.send(&["\x1b[6;20;9t\x1b[?62;22c"]);
     shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");
     fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 24, cols: 80, xpixel: 885, ypixel: 530 }).unwrap();
     until("the viewer asks again", || asked() == 2);
+    // (Until it answers, the pane has no cell: not the old one with the new size.)
+    shown(&fake, "^[[48;24;80;0;0t", "=24,80,0,0.");
     fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
     shown(&fake, "^[[48;24;80;528;880t", "=24,80,880,528.");
     assert_eq!(asked(), 2);
-    assert!(fake.quit().ends_with("=24,80,880,528."));
+    // Its size changes, and again while the set asked then is out: that set's cell (13x30) is of a size the
+    // terminal no longer has, and is not told; the pane has none until the set asked at the last size is answered.
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 26, cols: 90, xpixel: 995, ypixel: 575 }).unwrap();
+    until("the viewer asks at 90x26", || asked() == 3);
+    shown(&fake, "^[[48;26;90;0;0t", "=26,90,0,0.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 28, cols: 100, xpixel: 1105, ypixel: 620 }).unwrap();
+    until("the pane is told 100x28", || fake.screen().ends_with("^[[48;28;100;0;0t"));
+    fake.send(&["\x1b[6;30;13t\x1b[?62;22c"]);
+    until("the viewer asks at 100x28", || asked() == 4);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;28;100;616;1100t", "=28,100,1100,616.");
+    let told = "=24,80,720,480.^[[48;24;80;0;0t=24,80,0,0.^[[48;24;80;528;880t=24,80,880,528.^[[48;26;90;0;0t\
+        =26,90,0,0.^[[48;28;100;0;0t^[[48;28;100;616;1100t=28,100,1100,616.";
+    assert!(fake.quit().ends_with(told));
+    // Keys in the old form: an answer about the cell cut before its second `;` waits for its rest however long the
+    // pause (none of it is keys), and Ctrl-PgDn during a set, which begins as one, reaches the pane whole.
+    let fake = Fake::new("cellsplit", program, (725, 487));
+    until("the viewer asks", || asked_of(&fake) == 1);
+    fake.send(&["\x1b[6;20"]);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&[";9t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 24, cols: 80, xpixel: 885, ypixel: 530 }).unwrap();
+    until("the viewer asks again", || asked_of(&fake) == 2);
+    fake.send(&["\x1b[6;5~"]);
+    until("Ctrl-PgDn is shown", || fake.screen().ends_with("^[[6;5~"));
+    fake.send(&["\x1b[?62;22c"]);
+    assert!(fake.quit().ends_with("^[[48;24;80;480;720t=24,80,720,480.^[[48;24;80;0;0t^[[6;5~"));
     // A terminal that answers no cell (only its device attributes), whatever pixels its window has: none.
     let fake = Fake::new("nocell", program, (725, 487));
     until("the viewer asks", || fake.written().contains("\x1b[16t\x1b[c"));
