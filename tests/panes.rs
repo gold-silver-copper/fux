@@ -2380,8 +2380,22 @@ fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers
     std::thread::sleep(Duration::from_millis(300));
     fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
     shown(&fake, "^[[48;28;100;616;1100t", "=28,100,1100,616.");
+    // A set asked at a size (a turn of the theme asks one), out as the size goes and comes back: its cell may be of
+    // the size between (13x30), and is not told; the set asked after is.
+    fake.send(&["\x1b[?997;2n"]);
+    until("the viewer asks at the turn", || asked() == 5);
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 30, cols: 110, xpixel: 1215, ypixel: 665 }).unwrap();
+    until("the pane is told 110x30", || fake.screen().ends_with("^[[48;30;110;0;0t"));
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 28, cols: 100, xpixel: 1105, ypixel: 620 }).unwrap();
+    until("the pane is told 100x28 again", || fake.screen().ends_with("^[[48;28;100;0;0t"));
+    fake.send(&["\x1b[6;30;13t\x1b[?62;22c"]);
+    until("the viewer asks after the change", || asked() == 6);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;28;100;0;0t^[[48;28;100;616;1100t", "=28,100,1100,616.");
     let told = "=24,80,720,480.^[[48;24;80;0;0t=24,80,0,0.^[[48;24;80;528;880t=24,80,880,528.^[[48;26;90;0;0t\
-        =26,90,0,0.^[[48;28;100;0;0t^[[48;28;100;616;1100t=28,100,1100,616.";
+        =26,90,0,0.^[[48;28;100;0;0t^[[48;28;100;616;1100t=28,100,1100,616.^[[48;30;110;0;0t^[[48;28;100;0;0t\
+        ^[[48;28;100;616;1100t=28,100,1100,616.";
     assert!(fake.quit().ends_with(told));
     // Keys in the old form: an answer about the cell cut before its second `;` waits for its rest however long the
     // pause (none of it is keys), and Ctrl-PgDn during a set, which begins as one, reaches the pane whole.

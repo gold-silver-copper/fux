@@ -128,12 +128,12 @@ struct View {
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
     colours: Option<Colours>,
     /// The terminal's cell in pixels (width, height), as it answered `CSI 16 t` in the last set over, if it did and
-    /// that set was asked at the size (`TIOCGWINSZ`) it has now; its size when last seen (when that is another, the
-    /// cell may be: its font, so it is none until a set asked at the new size is over); and the size the set out was
-    /// asked at.
+    /// no change of the terminal's size was seen since that set was asked; its size when last seen (when that is
+    /// another, the cell may be: its font, so it is none until a set asked after the change is over); and whether
+    /// the set out was asked after the last change seen (`fresh`).
     cell: Option<Cell>,
     asked_at: Winsize,
-    asked_for: Winsize,
+    fresh: bool,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
     held: Option<Instant>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
@@ -249,7 +249,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         asking: Probe::default(),
         cell: None,
         asked_at: size,
-        asked_for: size,
+        fresh: true,
         held: None,
         flags: 0,
         kitty: false,
@@ -618,12 +618,13 @@ impl View {
 
     /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
     /// at its deadline: its answers are the terminal's colours and cell, and a set asked meanwhile is asked now.
-    /// (A cell heard in a set asked at another size than the terminal has now is not its cell now.)
+    /// (A cell heard in a set asked before the terminal's size last changed is not its cell now, even if the size
+    /// has come back: its font may have changed in between.)
     fn probed(&mut self, answered: bool) {
         if let Some((colours, cell, again)) = self.asking.over(answered, Instant::now()) {
-            (self.colours, self.cell) = (Some(colours), cell.filter(|_| self.asked_for == self.asked_at));
+            (self.colours, self.cell) = (Some(colours), cell.filter(|_| self.fresh));
             if again {
-                self.asked_for = self.asked_at;
+                self.fresh = true;
                 self.write(questions());
             }
         }
@@ -632,7 +633,7 @@ impl View {
     /// Asks the terminal its questions, at the size it was last seen to have: now, or once the set out is over.
     fn ask(&mut self) {
         if self.asking.ask(Instant::now()) {
-            self.asked_for = self.asked_at;
+            self.fresh = true;
             self.write(questions());
         }
     }
@@ -895,7 +896,7 @@ impl View {
         // others): it is none at once, so that the pane is told the new size with none, and asked again, as at a
         // turn of its theme (not of a terminal that missed a set's deadline: its cell is none for good then).
         if size != self.asked_at {
-            (self.asked_at, self.cell) = (size, None);
+            (self.asked_at, self.cell, self.fresh) = (size, None, false);
             self.ask();
         }
         let cell = self.cell;
