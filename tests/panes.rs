@@ -1177,6 +1177,67 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
 }
 
 #[test]
+fn state_is_tried_after_the_rest_of_the_last_round() {
+    // `state` comes after the rest of its round: free, it is the last name put in place before `generation`
+    // (Linux: inotify); with a folder in its place, all else the program ended on is written still. With
+    // `title` blocked too, the last round's line in `log` says both, and neither is a final word.
+    let session = Session::new("last");
+    let body = "read x; printf '\\033]0;end\\033\\\\main\\n\\033[?1049halt\\n\\007'; exit 3";
+    #[cfg(target_os = "linux")]
+    {
+        let pane = session.start("p0", &["sh", "-c", body]);
+        let arrivals = arrivals(&[pane.clone(), pane.join("main")]);
+        send(&pane.join("in"), "\n");
+        assert!(String::from_utf8_lossy(&session.fux().arg("wait").arg(&pane).run().stdout).contains("exited 3"));
+        let names: Vec<String> = arrivals().into_iter().filter(|name| !name.starts_with('.')).collect();
+        assert!(names.ends_with(&["state".into(), "generation".into()]), "{names:?}");
+    }
+    for blocked in [1, 2] {
+        let pane = session.start(&format!("p{blocked}"), &["sh", "-c", body]);
+        ["state", "title"].iter().take(blocked).for_each(|name| fs::create_dir(pane.join(name)).unwrap());
+        send(&pane.join("in"), "\n");
+        let waited = session.fux().arg("wait").arg(&pane).run();
+        assert!(String::from_utf8_lossy(&waited.stdout).contains("state lost"));
+        let log = read(&pane.join("log"));
+        let last = log.lines().last().unwrap_or_default();
+        assert!(last.contains("last screen") && last.matches("os error").count() == blocked, "{log}");
+        let shown = fs::read_link(pane.join("shown")).unwrap_or_default();
+        let has = |file: &str, line: &str| read(&pane.join(file)).lines().any(|row| row == line);
+        let ended = shown == Path::new("alt") && has("alt/screen", "alt") && has("main/screen", "main");
+        assert!(blocked > 1 || ended && fact(&pane, "title") == "end" && fact(&pane, "notice") == "1", "{log}");
+    }
+}
+
+/// The names made or renamed into `dirs`, in order, from now until the reader it gives is called.
+#[cfg(target_os = "linux")]
+fn arrivals(dirs: &[PathBuf]) -> impl FnOnce() -> Vec<String> + use<> {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn inotify_init1(flags: i32) -> i32;
+        fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+    }
+    // No flags: their values differ between architectures. The read comes after `fux wait`, when events are queued.
+    let fd = unsafe { inotify_init1(0) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let mut events = fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    for dir in dirs {
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        assert!(unsafe { inotify_add_watch(fd, path.as_ptr(), 0x80 | 0x100) } >= 0); // IN_MOVED_TO | IN_CREATE
+    }
+    move || {
+        // One read takes all that is queued: wd, mask, cookie, len (4 bytes each), the name NUL-padded.
+        let (mut names, mut buffer, mut at) = (Vec::new(), vec![0; 1 << 20], 0);
+        let n = events.read(&mut buffer).unwrap();
+        while let Some(len) = buffer.get(at + 12..at + 16).filter(|_| at < n) {
+            let len = u32::from_ne_bytes(len.try_into().unwrap()) as usize;
+            names.push(String::from_utf8_lossy(&buffer[at + 16..at + 16 + len]).trim_end_matches('\0').into());
+            at += 16 + len;
+        }
+        names
+    }
+}
+
+#[test]
 fn what_is_written_to_in_after_a_kill_goes_nowhere_and_its_writer_does_not_wait() {
     // A program that ignores the hangup lives on with no terminal. What is then written to `in`
     // is read and dropped: more than a FIFO holds is written at once, by a process of its own.
