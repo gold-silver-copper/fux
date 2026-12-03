@@ -597,12 +597,8 @@ enum Which {
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
-    /// The size of a cell in pixels of the terminal the screen is shown on, if that is known: a program is told
-    /// pixels only from it (none of them while it is `None`). The size in-band (mode 2048) tells it at the next
-    /// `Term::resize`.
-    pub cell: Option<CellPx>,
-    /// The cell at the last `Term::resize`.
-    resized: Option<CellPx>,
+    /// The size of a cell in pixels of the terminal the screen is shown on, as last told to `Term::resize`.
+    cell: Option<CellPx>,
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
     /// Whether the background was dark or light when last known, kept while none is.
@@ -614,8 +610,8 @@ pub struct Told {
 
 impl Default for Told {
     fn default() -> Self {
-        let (name, cell, resized, colours, theme) = Default::default();
-        Told { name, cell, resized, colours, theme, history_max: HISTORY_PENDING_MAX, keep_rows: false }
+        let (name, cell, colours, theme) = Default::default();
+        Told { name, cell, colours, theme, history_max: HISTORY_PENDING_MAX, keep_rows: false }
     }
 }
 
@@ -1511,16 +1507,15 @@ impl Term {
         (0..self.screen.rows()).for_each(|row| self.grid().fill(row, 0..cols, cell));
     }
 
-    /// Takes a new size (the nearest a terminal may have, as `new`). The main screen's
-    /// text is wrapped anew: a line that was wrapped is one line again, and
-    /// rows that no longer fit go to history from the top. The alternate
-    /// screen is cut or padded where it is, and none of it goes to history.
-    pub fn resize(&mut self, cols: usize, rows: usize) {
+    /// Takes a new size (the nearest a terminal may have, as `new`) and its cell in pixels if known (`None` clears
+    /// it). The main screen's text is wrapped anew: a line that was wrapped is one line again, and rows that no
+    /// longer fit go to history from the top. The alternate screen is cut or padded where it is, and none of it goes
+    /// to history.
+    pub fn resize(&mut self, cols: usize, rows: usize, cell: Option<CellPx>) {
         let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
         let was = self.screen.cols();
         // (Another cell at the same size is another size in pixels: told in-band, nothing else changes.)
-        let new_cell = self.told.resized != self.told.cell;
-        self.told.resized = self.told.cell;
+        let new_cell = std::mem::replace(&mut self.told.cell, cell) != cell;
         if (cols, rows) == (was, self.screen.rows()) {
             if new_cell && self.screen.report_size {
                 self.report_size();

@@ -63,24 +63,22 @@ struct From {
 /// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
 /// screen, read from the files.
 #[derive(Default)]
-struct Pane {
-    path: PathBuf,
+pub(crate) struct Pane {
+    pub(crate) path: PathBuf,
     folder: Option<Folder>,
     /// The pane's `generation` file when its files were last read (none: they never were).
-    seen: Option<Stamp>,
+    pub(crate) seen: Option<Stamp>,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
-    looked: (Stamp, bool),
-    screen: Shown,
-    /// The size the pane says it has (`size`), if it says one.
-    size: (usize, usize),
-    state: String,
+    pub(crate) looked: (Stamp, bool),
+    pub(crate) screen: Shown,
+    pub(crate) state: String,
     /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
     /// another (or the pane is come back to), not fought over.
-    asked: Option<Ctl>,
+    pub(crate) asked: Option<Ctl>,
     /// The colours last sent to it.
-    colours: Option<Colours>,
+    pub(crate) colours: Option<Colours>,
     /// The title its program set (the `title` file), without control characters.
-    title: String,
+    pub(crate) title: String,
 }
 
 /// Which folder a pane is: its `run`, and its device and its number. The number alone is the next
@@ -139,15 +137,8 @@ pub(crate) struct View {
     /// The pane drawn last, and what is known of it.
     pane: Pane,
     message: String,
-    /// The questions about the terminal's colours, asked one set at a time.
+    /// The questions about the terminal's colours and cell, asked one set at a time, and what they last found.
     pub(crate) asking: Probe,
-    /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
-    pub(crate) colours: Option<Colours>,
-    /// The terminal's cell in pixels, as it answered `CSI 16 t` in the last set over, if it did and no change of the
-    /// terminal's size was seen since that set was asked; and its size when last seen (when that is another, the cell
-    /// may be: its font, so it is none until a set asked after the change is over).
-    pub(crate) cell: Option<CellPx>,
-    asked_at: Winsize,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole), and how many.
     held: Option<(Instant, usize)>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
@@ -266,9 +257,7 @@ impl View {
         Self {
             session: d.0,
             workspace: d.1,
-            asking: Probe::default(),
-            cell: None,
-            asked_at: size,
+            asking: Probe::new(size),
             held: None,
             flags: 0,
             kitty: false,
@@ -288,7 +277,6 @@ impl View {
             pane: Pane::default(),
             message: String::new(),
             down: Vec::new(),
-            colours: None,
             joins: None,
             told_focus: None,
             notices: HashMap::new(),
@@ -619,13 +607,10 @@ impl View {
     }
 
     /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
-    /// at its deadline: its answers are the terminal's colours and cell, and a set asked meanwhile is asked now.
+    /// at its deadline: a set asked meanwhile is asked now.
     pub(crate) fn probed(&mut self, answered: bool, now: Instant) {
-        if let Some((colours, cell, again)) = self.asking.over(answered, now) {
-            (self.colours, self.cell) = (Some(colours), cell);
-            if again {
-                self.write(questions());
-            }
+        if self.asking.over(answered, now) {
+            self.write(questions());
         }
     }
 
@@ -860,15 +845,10 @@ impl View {
             return Ok(false);
         }
         let mut size = sys::winsize(&self.tty)?;
-        // The terminal's cell may be another when its size is (its font changed: its pixels, or its cells, are
-        // others): it is none at once, so that the pane is told the new size with none, and asked again, as at a
-        // turn of its theme (not of a terminal that missed a set's deadline: its cell is none for good then).
-        if size != self.asked_at {
-            (self.asked_at, self.cell) = (size, None);
-            self.asking.resized();
-            self.ask(now());
+        if self.asking.seen(size, now()) {
+            self.write(questions());
         }
-        let cell = self.cell;
+        let cell = self.asking.cell();
         // A terminal larger than the largest pane is drawn in its top left corner.
         (size.cols, size.rows) = (size.cols.min(SIZE_MAX as u16), size.rows.min(SIZE_MAX as u16));
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
@@ -901,7 +881,7 @@ impl View {
         // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
         // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
         if held
-            && let Some(colours) = self.colours.filter(|_| self.pane.colours != self.colours)
+            && let Some(colours) = self.asking.colours().filter(|c| self.pane.colours != Some(*c))
             && order(&directory, &Ctl::Colours(colours))
         {
             self.pane.colours = Some(colours);
@@ -1207,54 +1187,66 @@ fn questions() -> String {
     format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[16t\x1b[c")
 }
 
-/// The viewer's questions about its terminal's colours and cell, one set out at most: none; a set out; or none any more.
+/// The viewer's questions about its terminal's colours and cell, one set out at most, and what they last found.
 /// A set is over at the device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that
-/// missed it cannot tell where its answers (colours and cell) end, so it is asked no more. An answer when no set is
-/// out is no set's.
-#[derive(Default)]
-pub(crate) enum Probe {
-    #[default]
+/// missed it cannot tell where its answers end, so it is asked no more. An answer when no set is out is no set's.
+pub(crate) struct Probe {
+    state: State,
+    size: Winsize,
+    colours: Option<Colours>,
+    cell: Option<CellPx>,
+}
+
+#[derive(Clone, Copy)]
+enum State {
     Idle,
-    Out(Request),
+    Out { since: Instant, colours: Colours, cell: Option<CellPx>, stale: bool, again: bool },
     Stopped,
 }
 
-/// A set of questions out: when it was asked, what it heard, whether it was asked before the terminal's size last
-/// changed (its cell is then not the terminal's now, even if the size has come back: its font may have changed in
-/// between), and whether the questions are to be asked again once it is over.
-#[derive(Clone, Copy)]
-pub(crate) struct Request {
-    since: Instant,
-    colours: Colours,
-    cell: Option<CellPx>,
-    stale: bool,
-    again: bool,
-}
-
 impl Probe {
+    pub(crate) fn new(size: Winsize) -> Self {
+        Probe { state: State::Idle, size, colours: None, cell: None }
+    }
+    pub(crate) fn colours(&self) -> Option<Colours> {
+        self.colours
+    }
+    pub(crate) fn cell(&self) -> Option<CellPx> {
+        self.cell
+    }
+    #[cfg(test)]
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self.state, State::Stopped)
+    }
+
     /// Whether to ask now: not while a set is out (then once when it is over), nor once one missed its deadline.
     pub(crate) fn ask(&mut self, now: Instant) -> bool {
-        if let Probe::Out(request) = self {
-            request.again = true;
+        if let State::Out { again, .. } = &mut self.state {
+            *again = true;
         }
-        let idle = matches!(self, Probe::Idle);
+        let idle = matches!(self.state, State::Idle);
         if idle {
-            *self =
-                Probe::Out(Request { since: now, colours: Colours::default(), cell: None, stale: false, again: false });
+            self.state = State::Out { since: now, colours: Default::default(), cell: None, stale: false, again: false };
         }
         idle
     }
 
-    /// The terminal's size changed: the cell the set out hears is not its cell now.
-    pub(crate) fn resized(&mut self) {
-        if let Probe::Out(request) = self {
-            request.stale = true;
+    /// When the terminal's size changes, the cell is none at once (any set out hears none either, even if the size
+    /// comes back: its font may have changed) and the questions are asked again. Returns whether to ask now.
+    pub(crate) fn seen(&mut self, size: Winsize, now: Instant) -> bool {
+        if size == self.size {
+            return false;
         }
+        (self.size, self.cell) = (size, None);
+        if let State::Out { stale, .. } = &mut self.state {
+            *stale = true;
+        }
+        self.ask(now)
     }
 
     /// Keeps what the terminal answered for the set out (palette 16 to 255 passed over).
     pub(crate) fn hear(&mut self, answer: Answer) {
-        let Probe::Out(Request { colours, cell, .. }) = self else { return };
+        let State::Out { colours, cell, .. } = &mut self.state else { return };
         let (slot, rgb) = match answer {
             Answer::Cell(heard) => return *cell = Some(heard),
             Answer::Colour(Slot::Foreground, rgb) => (Some(&mut colours.foreground), rgb),
@@ -1266,17 +1258,17 @@ impl Probe {
         }
     }
 
-    /// The set out is over when the device attributes' answer came (`answered`) or at its deadline at `now`:
-    /// what it heard (the colours and the cell the terminal has now, none of what it did not answer), and whether
-    /// the questions were asked again. Past the deadline it missed it, even if the answer is what tells of it.
-    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, Option<CellPx>, bool)> {
-        let Probe::Out(request) = *self else { return None };
-        let missed = now.duration_since(request.since) >= PROBE_WAIT;
+    /// Ends the set out at the device attributes' answer (`answered`) or its deadline, publishing its colours and
+    /// (unless the size changed since) cell. Returns whether a set asked meanwhile is to be asked now.
+    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> bool {
+        let State::Out { since, colours, cell, stale, again } = self.state else { return false };
+        let missed = now.duration_since(since) >= PROBE_WAIT;
         if !answered && !missed {
-            return None;
+            return false;
         }
-        *self = if missed { Probe::Stopped } else { Probe::Idle };
-        Some((request.colours, request.cell.filter(|_| !request.stale), request.again && self.ask(now)))
+        (self.colours, self.cell) = (Some(colours), cell.filter(|_| !stale));
+        self.state = if missed { State::Stopped } else { State::Idle };
+        again && self.ask(now)
     }
 }
 
@@ -1305,7 +1297,7 @@ fn releases(directory: &Path) -> bool {
 
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
 /// writing), which is read when the file is another than the one `known`.
-fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
+pub(crate) fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
     let stamp = fs::metadata(directory.join("generation")).ok().filter(fs::Metadata::is_file).map(stamp);
     let odd = || text(&directory.join("generation"), 32).trim().parse::<u64>().is_ok_and(|number| number % 2 == 1);
     (stamp, if stamp == known.0 { known.1 } else { odd() })
@@ -1315,33 +1307,26 @@ impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)
-    fn read(&mut self, seen: Stamp, held: bool) {
+    pub(crate) fn read(&mut self, seen: Stamp, held: bool) {
         if self.seen == Some(seen) {
             return;
         }
-        let (path, folder, looked, asked, colours) =
-            (self.path.clone(), self.folder, self.looked, self.asked.clone(), self.colours);
-        let new = Pane { path, folder, seen: Some(seen), looked, asked, colours, ..Pane::default() };
-        let last = std::mem::replace(self, new);
-        let directory = &last.path;
-        let fact = |name: &str, most: u64| text(&directory.join(name), most);
-        let numbers = |text: &str| {
-            text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()
-        };
+        let fact = |name: &str, most: u64| text(&self.path.join(name), most);
         let styled = fact("shown/screen.styled", STYLED_MAX);
-        self.size = match numbers(&fact("size", 64)).as_slice() {
-            [cols @ 1..=SIZE_MAX, rows @ 1..=SIZE_MAX] => (*cols, *rows),
-            _ => (0, 0),
+        let size = fact("size", 64);
+        let mut words = size.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(0));
+        let cols = match [words.next(), words.next(), words.next()] {
+            [Some(cols @ 1..=SIZE_MAX), Some(1..=SIZE_MAX), None] => cols,
+            _ => SIZE_MAX,
         };
-        let cols = if self.size.0 == 0 { SIZE_MAX } else { self.size.0 };
-        self.screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
-        self.state = fact("state", 64).trim_end().to_string();
+        let screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
+        let state = fact("state", 64).trim_end().to_string();
         let title = fact("title", 1024);
-        self.title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
+        let title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)
-        let now = generation(directory, last.looked);
-        if now.0 != seen || now.1 && held {
-            *self = last;
+        let now = generation(&self.path, self.looked);
+        if now.0 == seen && !(now.1 && held) {
+            (self.seen, self.screen, self.state, self.title) = (Some(seen), screen, state, title);
         }
     }
 }
