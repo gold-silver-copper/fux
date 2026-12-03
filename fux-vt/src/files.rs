@@ -3,7 +3,7 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
-use crate::grid::{Cell, Row};
+use crate::grid::{Cell, Grid, Row};
 use crate::width::Joiner;
 use crate::{
     CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
@@ -27,12 +27,8 @@ pub struct Files {
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
 pub fn render(term: &Term, alt: bool) -> Option<Files> {
-    if alt && !term.screen.is_alt() {
-        return None;
-    }
-    let grid = if alt { &term.screen.alt.grid } else { &term.screen.main.grid };
+    let (grid, screen) = (grid(term, alt)?, text(term, alt)?);
     let top = if alt { 0 } else { term.tail.lines };
-    let screen = lines(grid, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out));
     let (palette, links) = (&term.palette, &term.screen.links);
     let styled = lines(grid, |row, goes_on, out| row_styled(row, goes_on, palette, links, out));
     // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
@@ -40,6 +36,17 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
     let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
     Some(Files { screen, styled, lines: goes_on(format!("{top}\n"), term, grid, !alt), cursor })
+}
+
+/// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or (`alt`) the
+/// alternate one's while a program has it.
+pub fn text(term: &Term, alt: bool) -> Option<String> {
+    Some(lines(grid(term, alt)?, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out)))
+}
+
+/// The rows of the main screen, or (`alt`) of the alternate one while a program has it.
+fn grid(term: &Term, alt: bool) -> Option<&Grid> {
+    (!alt || term.screen.is_alt()).then_some(if alt { &term.screen.alt.grid } else { &term.screen.main.grid })
 }
 
 /// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its

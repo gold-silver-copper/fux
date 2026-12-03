@@ -803,6 +803,28 @@ fn each_screen_is_told_by_its_own_name_whichever_is_shown_and_in_its_own_numberi
 }
 
 #[test]
+fn a_screens_text_alone_is_its_screen_file() {
+    // Main, wrapped, wide, trailing blanks; then the alternate screen over it (a row wrapped after a space), and the
+    // main one back. Wide glyphs come once, and hard-ended rows lose their trailing blanks, wrapped ones do not.
+    let mut term = term(8, 4, "a line that wraps\r\n\u{4e16}\u{754c}x   \r\n\x1b[41m  \x1b[m  ");
+    let main = Some("hat wrap\ns\n\u{4e16}\u{754c}x\n\n".to_owned());
+    assert_eq!(files::text(&term, false), main);
+    let same = |term: &Term| {
+        for alt in [false, true] {
+            assert_eq!(files::text(term, alt), files::render(term, alt).map(|files| files.screen), "{alt}");
+        }
+    };
+    same(&term);
+    term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen, it wraps \xe4\xb8\x96   ");
+    same(&term);
+    let alt = Some("full\nscreen, \nit wraps\n \u{4e16}\n".to_owned());
+    assert_eq!((files::text(&term, true), files::text(&term, false)), (alt, main));
+    term.feed(b"\x1b[?1049l");
+    same(&term);
+    assert_eq!(files::text(&term, true), None);
+}
+
+#[test]
 fn a_line_ended_where_history_has_it_is_two_lines_of_the_text_and_its_marks_are_on_the_second() {
     // A line of 12 characters in rows of 4, a mark at its 8th and one at its end: two rows are
     // in history, and whoever keeps it ends the line in them (a line that never ends is cut).
