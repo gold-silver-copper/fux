@@ -194,7 +194,7 @@ impl fmt::Display for Ctl {
             Ctl::Notify(text) => {
                 out.write_str("notify")?;
                 // (A line break, `\r\n` as one, is a space.)
-                text.lines().flat_map(|line| line.split('\r')).try_for_each(|line| write!(out, " {line}"))
+                text.replace("\r\n", "\n").split(['\n', '\r']).try_for_each(|line| write!(out, " {line}"))
             }
         }
     }
