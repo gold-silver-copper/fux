@@ -455,6 +455,9 @@ pub enum MouseMode {
 }
 
 impl MouseMode {
+    /// Those that are on, by their numbers.
+    pub(crate) const ALL: [MouseMode; 4] = [MouseMode::X10, MouseMode::Normal, MouseMode::Button, MouseMode::Any];
+
     /// The DEC private mode that asks for it (none: off).
     pub fn number(self) -> Option<u16> {
         (self != MouseMode::Off).then_some(self as u16)
@@ -462,8 +465,7 @@ impl MouseMode {
 
     /// The reports a DEC private mode asks for, if it is one of theirs.
     pub fn of(mode: usize) -> Option<MouseMode> {
-        use MouseMode::*;
-        [X10, Normal, Button, Any].into_iter().find(|kind| *kind as usize == mode)
+        MouseMode::ALL.into_iter().find(|kind| *kind as usize == mode)
     }
 }
 
@@ -780,7 +782,7 @@ impl Term {
     }
 
     /// With no `wrap` (a reader's) it has one column more, also past the widest: there a longer line ends, cut off;
-    /// and no alternate screen (its text never asks for it).
+    /// and no alternate screen nor tab stops (its text never asks for them).
     pub(crate) fn sized(cols: usize, rows: usize, wrap: bool) -> Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
         let buffer = |rows| Buffer {
@@ -806,7 +808,7 @@ impl Term {
             told: Told::default(),
             margins: Margins::full(rows),
             insert: false,
-            tabs: (0..SIZE_MAX).map(|c| c % 8 == 0).collect(),
+            tabs: (0..SIZE_MAX).filter(|_| wrap).map(|c| c % 8 == 0).collect(),
             last: '\0',
             cluster: None,
             under: String::new(),
@@ -1406,19 +1408,13 @@ impl Term {
             self.shift(row, col + has, cells.saturating_sub(has), true, col + 1);
         }
         if row < self.screen.rows() {
-            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
             // What this overwrites or parts may be half of a wide character: blank the other half.
-            if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, blank);
-            }
+            self.grid().part(row, col..col + cells, blank);
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
-            if half(&self.screen, col + cells) {
-                self.grid().fill(row, col + cells..col + cells + 1, blank);
-            }
             self.grid().put(row, col, text, wide, pen);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
@@ -1711,15 +1707,9 @@ impl Term {
             let Some(&last) = now.last() else { return };
             let (end, blank) = (col + now.len(), self.blank());
             // As `place` leaves the cells around them and the last character's.
-            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
-            if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, blank);
-            }
+            self.grid().part(row, col..end, blank);
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
             let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
-            if half(&self.screen, end) {
-                self.grid().fill(row, end..end + 1, blank);
-            }
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
             // (A character of ASCII is told by itself what joins it: whatever came before.)

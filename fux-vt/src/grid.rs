@@ -356,9 +356,9 @@ impl Row {
                 Cell { glyph: if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }, ..*cell }
             }
         };
+        let grew = self.str(&new).len() as isize - text.len() as isize;
         self.cells.push(new);
-        let now = self.cells.last().map_or(0, |cell| self.str(cell).len());
-        now as isize - text.len() as isize
+        grew
     }
 
     /// Repairs it after cells moved: half of a wide character becomes a blank of its looks (no link).
@@ -420,6 +420,19 @@ impl Grid {
     pub fn fill(&mut self, row: usize, cells: Range<usize>, cell: Cell) {
         if let Some(row) = self.rows.get_mut(row) {
             row.fill(cells, cell.style);
+        }
+    }
+
+    /// Before `cols` of row `row` are written over: a wide character they would cut in two, at either end, becomes
+    /// a blank of `blank`'s looks.
+    pub fn part(&mut self, row: usize, cols: Range<usize>, blank: Cell) {
+        let half =
+            |grid: &Grid, col: usize| grid.get(row).and_then(|row| row.cells.get(col)).is_some_and(Cell::is_tail);
+        if cols.start > 0 && half(self, cols.start) {
+            self.fill(row, cols.start - 1..cols.start, blank);
+        }
+        if half(self, cols.end) {
+            self.fill(row, cols.end..cols.end + 1, blank);
         }
     }
 
