@@ -1408,13 +1408,19 @@ impl Term {
             self.shift(row, col + has, cells.saturating_sub(has), true, col + 1);
         }
         if row < self.screen.rows() {
+            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
             // What this overwrites or parts may be half of a wide character: blank the other half.
-            self.grid().part(row, col..col + cells, blank);
+            if col > 0 && half(&self.screen, col) {
+                self.grid().fill(row, col - 1..col, blank);
+            }
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
+            if half(&self.screen, col + cells) {
+                self.grid().fill(row, col + cells..col + cells + 1, blank);
+            }
             self.grid().put(row, col, text, wide, pen);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
@@ -1707,9 +1713,15 @@ impl Term {
             let Some(&last) = now.last() else { return };
             let (end, blank) = (col + now.len(), self.blank());
             // As `place` leaves the cells around them and the last character's.
-            self.grid().part(row, col..end, blank);
+            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
+            if col > 0 && half(&self.screen, col) {
+                self.grid().fill(row, col - 1..col, blank);
+            }
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
             let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
+            if half(&self.screen, end) {
+                self.grid().fill(row, end..end + 1, blank);
+            }
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
             // (A character of ASCII is told by itself what joins it: whatever came before.)
