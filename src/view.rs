@@ -384,12 +384,13 @@ impl View {
     }
 
     /// Whether the keys wait: for every script started that neither ended, showed a pane nor ran two seconds.
-    pub(crate) fn waiting(&self) -> bool {
-        let active = self.scripts.iter().any(|(_, _, since, _)| since.is_some());
+    fn waiting(&self) -> bool {
         #[cfg(test)]
-        let active = active || self.hook.as_ref().is_some_and(|ran| !ran.is_empty());
-        active
+        let false = self.hook.as_ref().is_some_and(|ran| !ran.is_empty()) else { return true };
+        self.scripts.iter().any(|(_, _, since, _)| since.is_some())
     }
+    #[cfg(test)]
+    pub(crate) const WAITING: fn(&Self) -> bool = Self::waiting;
 
     /// The pane the keys go to and the terminal shows: the one a script showed, else the focused tab.
     fn current(&self) -> Option<PathBuf> {
