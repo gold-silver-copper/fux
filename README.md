@@ -356,10 +356,13 @@ waits for an answer with `CSI c` after its question goes on. An answer is begun 
 to its end, BEL or `ESC \` (a lone ESC ends it too, and begins what follows), and judged: `rgb:` and
 three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four such (urxvt's, with a translucent
 background: the alpha is passed over), or `#` and 3, 6, 9 or 12 hex digits is the colour; anything
-else is dropped whole (`ESC ] 11;rgba:ffff/ffff/ffff/junk BEL`: no byte of it is keys). It waits for
+else is dropped whole (`ESC ] 11;rgba:ffff/ffff/ffff/junk BEL`: no byte of it is keys). A value cut
+short is judged as it stands where its answer ends: in `ESC ] 11;rgb:ffff/ffff/ff` + Up (`ESC [ A`) the
+lone ESC ends it, `rgb:ffff/ffff/ff` is the colour, and Up is a key. It waits for
 its end however slowly its bytes come, for 10 seconds at most and 64 bytes after its head, and is then
 dropped (what follows the 64 is keys; an ESC at its end, held as the start of `ESC \`, is the Escape
-key at the 10 seconds). Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is
+key at the 10 seconds; bytes that come after the 10 seconds are never its rest, but keys and answers
+of their own). Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is
 dropped, and that byte and what follows are keys. The answer about the cell is read as the control
 sequence it is, to its last byte (ECMA-48), its numbers as fux reads a program's (a 0 before one is
 that number, one past 65535 is none; the first ends at `;`, at `:` or at an intermediate byte such as
@@ -367,8 +370,8 @@ that number, one past 65535 is none; the first ends at `;`, at `:` or at an inte
 W 1 to 65535) or it is dropped whole (so `ESC [ 6 ; 20 ; 09 t` is the cell 9 by 20, and
 `ESC [ 6 ; 20 ; 65536 t`, `ESC [ 6 : 0 ; 20 ; 9 t` and `ESC [ 6 $ t` are none: no byte of any is
 keys); with another last byte it is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Once `ESC [ 6` came (or
-`ESC [ 0`, which a 6 may follow) it waits for its last byte however long it is and however its bytes
-come, to the deadline, and a control byte breaks it off as it does a colour's. A report of the
+`ESC [ 0`, which a 6 may follow) it waits for its last byte however long it is (no byte limit) and
+however its bytes come, to the 10 seconds, and a control byte breaks it off as it does a colour's. A report of the
 terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is dropped the same way, at
 the first byte that cannot go on with it (so an Enter typed inside it reaches the pane at once), else
 after 10 seconds; no byte of it reaches the pane. As the bytes of an answer and typed keys can look
@@ -383,7 +386,10 @@ or in pieces after its `;`, is whole. Keys typed before `fux view` starts come t
 and are taken as one: among them, what looks like the start of a colour answer (`Alt-] 1 1 ;`,
 `Alt-] 4 ; 1 ; rgb:`) can be taken as one and dropped, with the same limit. An ESC that comes just
 before an answer or the terminal's report (the device attributes, 997, a mode, the kitty flags,
-focus, the mouse) is the Escape key. How long the rest waits depends on how the terminal tells
+focus, the mouse) is the Escape key. Before `ESC [ 6`, which may be the cell's answer or a key
+(Alt-PgDn is `ESC ESC [ 6 ~`), the ESC waits with it for its last byte: with `~` both are one key,
+with `t` the ESC is the Escape key and the rest the answer; at the 10 seconds the ESC is the Escape
+key and the rest is dropped. How long the rest waits depends on how the terminal tells
 keys. While the pane shown asked for the kitty keyboard protocol's flag 1, the viewer puts it in
 force on its terminal and asks back (`CSI ? u`, only when flag 1 is put in force or taken away: a
 terminal never asked never sees it); from the terminal's answer on, Escape and Alt-]

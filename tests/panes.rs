@@ -2197,7 +2197,8 @@ fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_lo
     // what it does not know it does not answer) before the viewer starts and asks it.
     let (outer, inner) = (Session::new("couter"), Session::new("cinner"));
     let keys = inner.0.join(".keys");
-    fs::create_dir_all(&keys).unwrap();
+    // (Alt-PgDn, one key, runs its script.)
+    key_script(&keys, "M-pgdn", "#!/bin/sh\nprintf alt-pgdn 1<>pane/in\n");
     let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
     assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
     // The shown pane's program, once told the theme, shows the background and palette 1 and 2 it asks for (2
@@ -2243,6 +2244,9 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         (&["\x1b]11", ";rgb:ffff/ffff/ffff\x1b\\"], "^[]11;rgb:ffff/ffff/ffff^[\\"),
         (&[&format!("\x1b{answer}\x1b\\q")], "^[q"),
         (&["\x1b\x1b[?62;22cd"], "^[d"),
+        // (An ESC before what may be the cell's answer waits with it: Alt-PgDn, or Escape and the answer.)
+        (&["\x1b\x1b[6", "~"], "alt-pgdn"),
+        (&["\x1b\x1b[6", ";20;9t"], "^["),
         (&["\x1b]xy"], "^[]xy"),
         (&[late], "z"),
         (&["\x1b[?997;9nw"], "w"),
@@ -2334,6 +2338,7 @@ impl Fake {
                 let _ = fuxix::wait([(Some(self.master.as_fd()), fuxix::POLLOUT)], 1000);
                 match (&self.master).write(rest) {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Ok(0) => panic!("the terminal's pty took nothing"),
                     written => rest = &rest[written.unwrap()..],
                 }
             }
@@ -2491,6 +2496,50 @@ fn a_viewer_holds_no_key_behind_a_report_or_answer_cut_short_past_its_deadline()
     fake.send(&["2cz"]);
     until("2cz is shown", || fake.screen().contains("ready^My^[2cz"));
     assert_eq!(fake.quit(), "ready^My^[2cz");
+}
+
+#[test]
+fn bytes_that_come_after_the_deadline_of_what_a_viewer_held_are_never_its_rest() {
+    // A key script shows a pane of its own until the test kills it, and then has the keys wait for it (2 s): the
+    // bytes the terminal sends meanwhile, after the deadline of what the viewer held, are read with it at once.
+    let script = r#"#!/bin/sh
+s=$(readlink session); ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
+p=$(fux start "$ui/" -- sh -c 'echo shown''-p; exec cat') || exit 1
+echo "show $p"; echo "$p" > "$s/.p"; fux wait "$p" > /dev/null; sleep 2; rm -rf "$ui"
+"#;
+    let program = "stty raw -echo; printf r''eady; exec cat -v";
+    // A colour's answer begun (then a letter and BEL, or a letter), an ESC before what may be the cell's answer.
+    let fakes = [
+        ("lateq", "\x1b]11;", "q\x07", "q^G"),
+        ("lateq1", "\x1b]11;", "q", "q"),
+        ("lateesc", "\x1b\x1b[6", "q", "^[q"),
+    ];
+    let fakes = fakes.map(|(name, held, fresh, shown)| {
+        let fake = Fake::after(name, program, (0, 0), |session| key_script(&session.0.join(".keys"), "k", script));
+        (fake, held, fresh, shown)
+    });
+    for (fake, ..) in &fakes {
+        until("the pane is ready", || fake.screen().contains("ready"));
+        fake.send(&["k"]);
+        until("the script's pane is shown", || fake.written().contains("shown-p"));
+    }
+    let since = Instant::now();
+    for (fake, held, ..) in &fakes {
+        fake.send(&[held]);
+    }
+    std::thread::sleep(Duration::from_millis(9_200));
+    for (fake, ..) in &fakes {
+        send(&Path::new(read(&fake.inner.0.join(".p")).trim()).join("ctl"), "kill\n");
+    }
+    until("the deadline is past", || since.elapsed() > Duration::from_millis(10_600));
+    for (fake, _, fresh, _) in &fakes {
+        fake.send(&[fresh]);
+    }
+    // What was held is dropped at its deadline (an ESC before it is Escape), and what came after it is keys.
+    for (fake, _, _, shown) in fakes {
+        until_or(&format!("{shown} is shown"), || fake.screen(), || fake.screen().contains(&format!("ready{shown}")));
+        assert_eq!(fake.quit(), format!("ready{shown}"));
+    }
 }
 
 #[test]

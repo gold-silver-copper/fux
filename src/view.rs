@@ -148,8 +148,8 @@ struct View {
     /// may be: its font, so it is none until a set asked after the change is over).
     cell: Option<CellPx>,
     asked_at: Winsize,
-    /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
-    held: Option<Instant>,
+    /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole), and how many.
+    held: Option<(Instant, usize)>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
     /// out), and whether it said its keys come in that protocol's form (flag 1): no key is then a lone ESC.
     flags: u8,
@@ -503,10 +503,19 @@ impl View {
         // of it now is looked at.)
         self.leave(has.as_deref());
         let since = self.held.take();
+        // Bytes held past their deadline are judged as they stand, by themselves (whole), before any that came
+        // after them: those are judged on their own, never taken as their rest. (What would wait even so, a key's
+        // sequence cut short, goes on with them.)
+        let mut old = since.filter(|(at, _)| at.elapsed() >= PROBE_WAIT).map(|(_, length)| length);
         let mut at = 0;
         let (mut expired, mut waits) = (false, false);
-        while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        while let Some(all) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+            if old.is_some_and(|old| at >= old) {
+                (old, expired) = (None, false);
+            }
+            let rest = all.get(..old.map_or(all.len(), |old| old - at)).unwrap_or(all);
             if let Some(marked) = self.pasting {
+                let rest = all;
                 // Pasted text is never keys: it goes to the pane as it is, up to the end mark.
                 const END: &[u8] = b"\x1b[201~";
                 let end = rest.windows(END.len()).position(|window| window == END);
@@ -526,12 +535,13 @@ impl View {
             // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
             // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
             // (What follows bytes dropped at their deadline has waited as long: an ESC held after them is let go.)
-            let late = expired || (at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT));
+            let late = expired || (at == 0 && old.is_some());
             expired = false;
-            let whole = if self.kitty { late } else { whole };
+            let whole = if self.kitty && old.is_none() { late } else { whole || old.is_some() };
             // The terminal's answer to its questions, whenever it comes, is no key.
             match keys::reply(rest, whole, late) {
                 Reply::Key => {}
+                Reply::Maybe | Reply::Begun if old.take().is_some() => continue,
                 Reply::Maybe | Reply::Begun => {
                     waits = true;
                     break;
@@ -552,20 +562,30 @@ impl View {
                     at += length;
                     continue;
                 }
+                Some(_) if old.take().is_some() => continue,
                 Some(_) => {
                     waits = true;
                     break;
                 }
                 None => {}
             }
-            // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself.
-            let alone = rest.starts_with(b"\x1b\x1b") && rest.get(1..).is_some_and(|after| reported(after, whole));
-            let Some((length, input)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
+            // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself. Before
+            // what may be the cell's answer (`ESC [ 6`), it waits with it for its last byte: `ESC ESC [ 6 ~` is
+            // Alt-PgDn, one key. At their deadline, the ESC is the Escape key and the answer begun is dropped.
+            let after = rest.get(1..).filter(|_| rest.starts_with(b"\x1b\x1b"));
+            let begun = |after: &[u8]| after.starts_with(b"\x1b[") && keys::reply(after, whole, false) == Reply::Begun;
+            let alone = after.is_some_and(|after| reported(after, whole, late));
+            let next = keys::next(if alone { b"\x1b" } else { rest }, whole || alone);
+            let Some((length, input)) = next.filter(|_| late || !after.is_some_and(begun)) else {
+                if old.take().is_some() {
+                    continue;
+                }
                 waits = true;
                 break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
+            expired = alone && late;
             match input {
                 Input::Key(name, _) if name == "paste-start" => {
                     // (Whether its program wants a paste marked is read when the paste begins, and kept: it ends as it began.)
@@ -608,7 +628,8 @@ impl View {
         }
         // (What waits for more has waited since it first did.)
         if waits {
-            self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+            let since = since.map(|(since, _)| since).filter(|_| at == 0);
+            self.held = Some((since.unwrap_or_else(Instant::now), bytes.len() - at));
         }
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
@@ -1272,8 +1293,8 @@ impl Probe {
 }
 
 /// Whether `bytes` begin with the terminal's own words: an answer (or what may become one), or a report.
-fn reported(bytes: &[u8], whole: bool) -> bool {
-    keys::reply(bytes, whole, false) != Reply::Key
+fn reported(bytes: &[u8], whole: bool, late: bool) -> bool {
+    keys::reply(bytes, whole, late) != Reply::Key
         || keys::unended(bytes).is_some()
         || matches!(keys::next(bytes, whole), Some((_, Input::Report(_))))
 }
