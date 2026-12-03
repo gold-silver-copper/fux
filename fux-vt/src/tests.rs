@@ -2748,3 +2748,43 @@ fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
         assert!(wrong.parse::<Ctl>().is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn a_frame_cut_to_a_smaller_terminal_leaves_it_with_the_cells_it_has_room_for() {
+    // Styled blanks, a wide character cut at the edge or not, a link, and text only past the edge.
+    let mut src = Term::new(16, 6);
+    src.feed(
+        b"\x1b[1;10Hfar\x1b[2;1H\x1b[41m   \x1b[m\x1b[2;10Hfar\x1b[3;6H\xe6\x97\xa5x\x1b[4;5H\xe6\x97\xa5x\
+          \x1b[5;1H\x1b]8;;http://a.example/1\x1b\\e\xcc\x81\x1b]8;;\x1b\\\x1b[5;10Hfar\
+          \x1b[6;1H\x1b]8;;http://a.example/old\x1b\\L\x1b]8;;\x1b\\",
+    );
+    // Glyphs, looks and link targets: a wide character's first half with its second cut off is a blank.
+    let check = |src: &Term, client: &Term| {
+        for (y, x) in (0..6).flat_map(|y| (0..6).map(move |x| (y, x))) {
+            let mut want = src.shown().cell_at(y, x).unwrap();
+            if x == 5 && src.shown().cell_at(y, 6).is_some_and(|n| n.width == Width::Tail) {
+                want = CellRef { text: " ", width: Width::One, style: Style::default(), link: None };
+            }
+            assert_eq!(client.shown().cell_at(y, x), Some(want), "row {y} col {x}");
+        }
+    };
+    let (mut client, mut sent) = (Term::new(6, 6), Frame::default());
+    client.feed(&src.frame(&mut sent, (6, 6)));
+    check(&src, &client);
+    // Another link where one was (its number given again once the old is gone).
+    src.feed(b"\x1b[6;1H \x1b[6;1H\x1b]8;;http://a.example/new\x1b\\L\x1b]8;;\x1b\\");
+    src.sweep();
+    src.feed(b"\x1b[6;1H\x1b]8;;http://a.example/reused\x1b\\L\x1b]8;;\x1b\\");
+    client.feed(&src.frame(&mut sent, (6, 6)));
+    check(&src, &client);
+    // A row with text only past the edge is printed as the blanks it shows, as a receiver's own text would be:
+    // in the link it has open (as `frame` leaves alone what belongs to its user).
+    let mut src = Term::new(8, 1);
+    src.feed(b"\x1b[1;5HX");
+    let (mut client, mut printed) = (Term::new(4, 1), Term::new(4, 1));
+    client.feed(b"\x1b]8;;https://example.com/\x1b\\");
+    client.feed(&src.frame(&mut Frame::default(), (4, 1)));
+    printed.feed(b"\x1b]8;;https://example.com/\x1b\\\x1b[m\x1b[1;1H    ");
+    assert!((0..4).all(|x| client.shown().cell_at(0, x) == printed.shown().cell_at(0, x)));
+    assert_eq!(client.shown().cell_at(0, 0).unwrap().link, Some("https://example.com/"));
+}
