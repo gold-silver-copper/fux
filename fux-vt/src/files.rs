@@ -6,10 +6,11 @@
 use crate::grid::{Cell, Row};
 use crate::width::Joiner;
 use crate::{
-    CellRef, Color, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen, Slot, Style, Term,
-    URI_MAX, with_next,
+    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
+    Slot, Style, Term, URI_MAX, colour, with_next,
 };
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
 /// The most bytes of links (OSC 8) a row of `screen.styled` has: past them, its links are none.
 const LINKS_ROW_MAX: usize = 8 << 10;
@@ -156,6 +157,99 @@ pub fn modes(term: &Term) -> String {
     on.chain(mouse).chain(keys).collect::<Vec<String>>().join(" ")
 }
 
+/// A line of a pane's `ctl` (FORMAT 3): what its holder is asked to do. Numbers are decimal digits, with no sign
+/// and no 0 before them.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ctl {
+    /// `kill [SIGNAL]`: the program hung up, or (a number from 1) sent a signal.
+    Kill(Option<i32>),
+    /// `resize COLS ROWS [CELLW CELLH]`: the size, each 1 to `SIZE_MAX`, and the cell of the viewer's terminal,
+    /// each 1 to 65535, if it knows it.
+    Resize { cols: u16, rows: u16, cell: Option<CellPx> },
+    /// `colours FG BG C0 … C15`: each `#rrggbb`, or `-` when not known.
+    Colours(Colours),
+    /// `notify TEXT`.
+    Notify(String),
+}
+
+impl fmt::Display for Ctl {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ctl::Kill(signal) => write!(out, "kill{}", signal.map_or(String::new(), |n| format!(" {n}"))),
+            Ctl::Resize { cols, rows, cell } => {
+                write!(out, "resize {cols} {rows}")?;
+                cell.map_or(Ok(()), |CellPx { w, h }| write!(out, " {w} {h}"))
+            }
+            Ctl::Colours(colours) => {
+                out.write_str("colours")?;
+                let all = [colours.foreground, colours.background].into_iter().chain(colours.palette);
+                all.into_iter().try_for_each(|c| match c {
+                    Some([r, g, b]) => write!(out, " #{r:02x}{g:02x}{b:02x}"),
+                    None => out.write_str(" -"),
+                })
+            }
+            Ctl::Notify(text) => write!(out, "notify {text}"),
+        }
+    }
+}
+
+impl FromStr for Ctl {
+    type Err = &'static str;
+
+    fn from_str(line: &str) -> Result<Ctl, &'static str> {
+        let mut words = line.split_whitespace();
+        let number = |word: &str| word.parse::<u16>().ok().filter(|_| !word.starts_with(['+', '0']));
+        Ok(match words.next() {
+            // (The words after `notify`, as they are.)
+            Some("notify") => Ctl::Notify(line.trim_start().strip_prefix("notify").unwrap_or_default().trim().into()),
+            Some("kill") => match (words.next(), words.next()) {
+                (None, _) => Ctl::Kill(None),
+                (Some(n), None) => {
+                    Ctl::Kill(Some(n.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?))
+                }
+                _ => return Err("kill takes one SIGNAL, a number, or none"),
+            },
+            Some("resize") => {
+                let sized = |n: u16| (1..=SIZE_MAX).contains(&usize::from(n));
+                let numbers: Vec<_> = words.map(number).collect();
+                let (cols, rows, cell) = match *numbers.as_slice() {
+                    [Some(cols), Some(rows)] => (cols, rows, None),
+                    [Some(cols), Some(rows), Some(w @ 1..), Some(h @ 1..)] => (cols, rows, Some(CellPx { w, h })),
+                    _ => (0, 0, None),
+                };
+                if !(sized(cols) && sized(rows)) {
+                    return Err(
+                        "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none",
+                    );
+                }
+                Ctl::Resize { cols, rows, cell }
+            }
+            Some("colours") => {
+                let wrong = "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -";
+                let mut told = words.map(|word| match word {
+                    "-" => Ok(None),
+                    _ => colour(word).filter(|_| word.len() == 7 && word.starts_with('#')).map(Some).ok_or(wrong),
+                });
+                let mut next = || told.next().unwrap_or(Err(wrong));
+                let (foreground, background) = (next()?, next()?);
+                let mut palette = [None; 16];
+                for slot in &mut palette {
+                    *slot = next()?;
+                }
+                if told.next().is_some() {
+                    return Err(wrong);
+                }
+                Ctl::Colours(Colours { foreground, background, palette })
+            }
+            _ => {
+                return Err(
+                    "not a command (kill [SIGNAL], resize COLS ROWS [CELLW CELLH], colours FG BG C0..C15, notify TEXT)",
+                );
+            }
+        })
+    }
+}
+
 /// The shell's marks formatted for the `marks` file: `LINE AT KIND [CODE]`.
 pub fn marks(term: &Term) -> String {
     let mut out = String::new();
@@ -237,8 +331,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     let gap = gap.filter(|cell| look(cell) != blank);
     let (mut style, mut link, mut markup) = (plain, 0, 0);
     for cell in cells.iter().take(used).chain(gap).filter(|cell| !cell.is_tail()) {
-        let mut now = look(cell).style;
-        let id = std::mem::take(&mut now.link);
+        let (now, id) = (look(cell).style, cell.link);
         if id != link {
             if std::mem::take(&mut link) != 0 {
                 links.tell(0, out);

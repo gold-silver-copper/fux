@@ -358,9 +358,12 @@ passed over), or `#` and 3, 6, 9 or 12 hex digits; then BEL or `ESC \`. While it
 can still be one, it waits for the rest however slowly they come, for 10 seconds at most, and is
 then dropped (an ESC after a whole value, held as the start of `ESC \`, is then the Escape key). The first
 byte that cannot go on with it ends it: what came before is dropped, and that byte and what follows
-are keys. The answer about the cell, `ESC [ 6 ; H ; W t` (H and W 1 to 65535, with no 0 before them),
-goes the same way once `ESC [ 6 ; H ;` came (so of `ESC [ 6 ; 20 ; 09 t` the `09t` is keys); before that,
-what may still become one is keys after a moment (Ctrl-PgDn, `ESC [ 6 ; 5 ~`, begins so), and the keys wait
+are keys. The answer about the cell is read as the control sequence it is, to its last byte (ECMA-48), its
+numbers as fux reads a program's (a 0 before one is that number, one past 65535 is none), and then judged:
+with the first number 6 and the last byte `t` it is `ESC [ 6 ; H ; W t` (H and W 1 to 65535) or it is dropped
+whole (so `ESC [ 6 ; 20 ; 09 t` is the cell 9 by 20, and `ESC [ 6 ; 20 ; 65536 t` is none: no byte of either
+is keys); with another last byte it is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Once `ESC [ 6 ; H ;` came it
+waits as a colour's answer does, and a control byte breaks it off as it does one; before that, the keys wait
 for the end of an `ESC [` sequence however long it takes, so an answer cut there and its rest are joined and
 taken, not typed. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
 dropped the same way, at the first byte that cannot go on with it (so an Enter typed inside it

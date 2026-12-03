@@ -7,6 +7,7 @@ use std::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
 pub(crate) const CLUSTER_MAX: usize = 128;
+const _: () = assert!(CLUSTER_MAX <= u8::MAX as usize);
 /// The most bytes a row keeps of its characters of more than one part: past it, a character
 /// of more is kept as its first part alone. (Every place in it is a `u16`.)
 const ROW_TEXT_MAX: usize = 4096;
@@ -71,19 +72,26 @@ enum Glyph {
     WideTail,
 }
 
-/// One character cell: what it holds, and its looks. (Two cells with the same cluster at
-/// different places in their rows' text are not equal: cells are compared to blanks.)
+/// One character cell: what it holds, its looks, and the link (OSC 8) it is part of: its place in its
+/// terminal's `Links` and one (0: none; a reader has its target, `CellRef::link`). (Two cells with the same
+/// cluster at different places in their rows' text are not equal: cells are compared to blanks.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Cell {
     glyph: Glyph,
     pub style: Style,
+    pub link: u16,
 }
 
 const _: () = assert!(size_of::<Cell>() <= 24);
 
 impl Cell {
     pub fn blank(style: Style) -> Cell {
-        Cell { glyph: Glyph::Narrow(Text::char(' ')), style: Style { bg: style.bg, ..Style::default() } }
+        Cell::space(Style { bg: style.bg, ..Style::default() })
+    }
+
+    /// A space in `style`, of no link.
+    fn space(style: Style) -> Cell {
+        Cell { glyph: Glyph::Narrow(Text::char(' ')), style, link: 0 }
     }
 
     /// The same, in `style`.
@@ -203,8 +211,12 @@ impl Row {
             Glyph::Wide(_) => Width::Two,
             Glyph::WideTail => Width::Tail,
         };
-        let style = Style { link: 0, ..cell.style };
-        Some(CellRef { text: self.str(cell), width, style, link: links.and_then(|links| links.get(cell.style.link)) })
+        Some(CellRef {
+            text: self.str(cell),
+            width,
+            style: cell.style,
+            link: links.and_then(|links| links.get(cell.link)),
+        })
     }
 
     /// The row's cells, from its first column (with no link: `CellRef`).
@@ -320,16 +332,16 @@ impl Row {
         self.text = text;
     }
 
-    /// Writes the character `text` in `style` at `col`, and its second column after it if it is
+    /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
     /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
     /// says what has). A gap written over is none.
-    fn put(&mut self, col: usize, text: &str, wide: bool, style: Style) -> bool {
+    fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
         if col + usize::from(wide) >= self.cells.len() {
             return false;
         }
         let Some(text) = self.keep(col, text) else { return false };
         let Some(cells) = self.cells.get_mut(col..=col + usize::from(wide)) else { return false };
-        cells.fill(Cell { glyph: Glyph::WideTail, style });
+        cells.fill(Cell { glyph: Glyph::WideTail, style, link });
         if let Some(lead) = cells.first_mut() {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
@@ -341,20 +353,17 @@ impl Row {
     /// and says by how many bytes its text grew (less than none: the row's room cut it): the
     /// second column of a wide character is a blank, of no link, if the first came out narrow.
     pub(crate) fn push(&mut self, cell: &Cell, from: &Row) -> isize {
-        let (col, text, mut style) = (self.cells.len(), from.str(cell), cell.style);
-        let glyph = match cell.glyph {
-            Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => Glyph::WideTail,
-            Glyph::WideTail => {
-                style.link = 0;
-                Cell::blank(style).glyph
-            }
+        let (col, text) = (self.cells.len(), from.str(cell));
+        let new = match cell.glyph {
+            Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => *cell,
+            Glyph::WideTail => Cell::space(cell.style),
             _ => {
                 let (kept, wide) = self.kept(text, cell.is_wide(), |_| false);
                 let kept = self.keep(col, kept).unwrap_or(Text::char(' '));
-                if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }
+                Cell { glyph: if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }, ..*cell }
             }
         };
-        self.cells.push(Cell { glyph, style });
+        self.cells.push(new);
         let now = self.cells.last().map_or(0, |cell| self.str(cell).len());
         now as isize - text.len() as isize
     }
@@ -367,7 +376,7 @@ impl Row {
             let Some(cell) = self.cells.get_mut(i) else { return };
             let wide = cell.is_wide();
             if (cell.is_tail() && !lead) || (wide && !next_is_half) {
-                *cell = Cell::blank(cell.style).with_style(Style { link: 0, ..cell.style });
+                *cell = Cell::space(cell.style);
             }
             lead = wide && next_is_half;
         }
@@ -422,19 +431,19 @@ impl Grid {
     }
 
     /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there.
-    pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, style: Style) -> bool {
-        self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, style))
+    pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
+        self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, pen))
     }
 
-    /// Writes the printable ASCII `bytes` in `style` from `col` of row `row` on, one character a
+    /// Writes the printable ASCII `bytes` in `style` and link `link` from `col` of row `row` on, one character a
     /// cell (`Row::put` of each), if they fit there.
-    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], style: Style) {
+    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], (style, link): (Style, u16)) {
         let cols = col..col + bytes.len();
         if let Some(row) = self.rows.get_mut(row)
             && let Some(cells) = row.cells.get_mut(cols.clone())
         {
             for (cell, byte) in cells.iter_mut().zip(bytes) {
-                *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style };
+                *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style, link };
             }
             row.gaps.retain(|gap| !cols.contains(gap));
         }

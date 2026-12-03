@@ -207,8 +207,8 @@ impl Term {
             Some(was) => (was.rows, was.links),
             None => {
                 let mut kept = BTreeMap::new();
-                for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.style.link != 0) {
-                    kept.entry(cell.style.link).or_insert_with(|| links.get(cell.style.link).map(Box::from));
+                for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.link != 0) {
+                    kept.entry(cell.link).or_insert_with(|| links.get(cell.link).map(Box::from));
                 }
                 (grid.to_vec(), kept)
             }
@@ -249,10 +249,10 @@ struct Sent {
 /// Whether row `old`, its links' targets being `was`, shows as `row` does with `links`.
 fn same(old: &Row, was: &BTreeMap<u16, Option<Box<str>>>, row: &Row, links: &Links) -> bool {
     let (cells, olds) = (row.cells(), old.cells());
-    let target = |old: &Cell| was.get(&old.style.link).and_then(Option::as_deref);
+    let target = |old: &Cell| was.get(&old.link).and_then(Option::as_deref);
     cells.len() == olds.len()
         && (0..cells.len()).all(|x| row.cell(x) == old.cell(x))
-        && cells.iter().zip(olds).all(|(cell, old)| links.get(cell.style.link) == target(old))
+        && cells.iter().zip(olds).all(|(cell, old)| links.get(cell.link) == target(old))
 }
 
 /// The rows of a screen, cleared first, each from its first column: a row that the next goes on from is
@@ -294,9 +294,8 @@ fn used(row: &Row) -> usize {
     row.cells().iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
 }
 
-/// The pen `to`, if `style` is not it already (a link is told apart from the looks).
+/// The pen `to`, if `style` is not it already.
 fn pen(style: &mut Style, to: Style, out: &mut String) {
-    let to = Style { link: 0, ..to };
     if std::mem::replace(style, to) != to {
         to.sgr(out);
     }
@@ -321,7 +320,7 @@ fn print(
         if std::mem::take(&mut odd) {
             let _ = write!(out, "\x1b[{}G", x + 1);
         }
-        if std::mem::replace(&mut link, cell.style.link) != cell.style.link {
+        if std::mem::replace(&mut link, cell.link) != cell.link {
             links.tell(link, out);
         }
         pen(style, cell.style, out);
@@ -377,11 +376,15 @@ fn place(
             let joins = cells.str(cell).chars().next().is_some_and(|c| joiner.joins(c));
             out.push_str(if tail { "\x08" } else { "" });
             cell.style.sgr(out);
-            let link = cell.style.link;
-            (link != 0).then(|| links.tell(link, out));
+            let link = cell.link;
+            if link != 0 {
+                links.tell(link, out);
+            }
             let text = told(cells.str(cell), cells.cells().len().saturating_sub(x));
             let _ = write!(out, "\x0f\x1b(B{}{text}", if joins { "\u{200b}" } else { "" });
-            (link != 0).then(|| links.tell(0, out));
+            if link != 0 {
+                links.tell(0, out);
+            }
         }
     }
     cursor.style.sgr(out);

@@ -5,8 +5,8 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
-    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
+    MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
@@ -1428,7 +1428,7 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     let mut term = term(8, 2, "\x1b[?2048h\x1b[?2048$p\x1b[14t\x1b[16t\x1b[18t");
     assert_eq!(term.take(0).reply, b"\x1b[48;2;8;0;0t\x1b[?2048;1$y\x1b[8;2;8t");
     // A cell told is told at the next resize, also of the same size, and answered at once.
-    term.told().cell = Some((10, 20));
+    term.told().cell = Some(CellPx { w: 10, h: 20 });
     term.feed(b"\x1b[14t\x1b[16t");
     assert_eq!(term.take(0).reply, b"\x1b[4;40;80t\x1b[6;20;10t");
     term.resize(8, 2);
@@ -1446,13 +1446,13 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     term.feed(b"\x1b[?2048h\x1bc\x1b[?2048$p");
     term.resize(9, 3);
     assert_eq!(term.take(0).reply, b"\x1b[48;3;8;60;80t\x1b[?2048;2$y");
-    // A cell told too big for the sum is answered at the most there is, as `CSI 14 t` is.
-    term.told().cell = Some((usize::MAX, usize::MAX));
+    // The largest cell is told whole, as `CSI 14 t` is.
+    term.told().cell = Some(CellPx { w: u16::MAX, h: u16::MAX });
     term.feed(b"\x1b[?2048h\x1b[14t");
-    let most = usize::MAX;
+    let (height, width) = (3 * 65535, 9 * 65535);
     assert_eq!(
         String::from_utf8_lossy(&term.take(0).reply),
-        format!("\x1b[48;3;9;{most};{most}t\x1b[4;{most};{most}t")
+        format!("\x1b[48;3;9;{height};{width}t\x1b[4;{height};{width}t")
     );
     // A cell no longer known is cleared: pixels 0 again, and no answer.
     term.told().cell = None;
@@ -2556,7 +2556,7 @@ fn a_link_goes_with_its_cells_through_every_edit_and_only_its_end_or_a_reset_end
     let mut t = term(12, 3, "x\x1b]8;id=1;http://a\x1b\\a\x1b7\x1b8\x1b[1m日\x1b[m\x1b[!pe\u{301}\x1b]8;;\x1b\\y");
     let row = |t: &Term, y: usize| -> Vec<_> { t.screen.row(y).unwrap().map(|c| c.link.map(String::from)).collect() };
     assert_eq!(row(&t, 0)[..6], [None, a.clone(), a.clone(), a.clone(), a.clone(), None]);
-    assert!(t.screen.cell_at(0, 3).unwrap().width == Width::Tail && t.screen.cell_at(0, 1).unwrap().style.link == 0);
+    assert!(t.screen.cell_at(0, 3).unwrap().width == Width::Tail);
     // Shifted by ICH and DCH, erased (ECH, EL), wrapped anew at another width and back, scrolled.
     t.feed(b"\x1b[1;1H\x1b[2@");
     assert_eq!(row(&t, 0)[..8], [None, None, None, a.clone(), a.clone(), a.clone(), a.clone(), None]);
@@ -2720,4 +2720,24 @@ fn every_cells_link_reads_back_from_the_styled_screen_and_each_row_ends_its_link
     let read = Term { screen: files::read_screen(&rows, 8), ..Term::new(8, 5) };
     assert!((0..5).all(|y| read.screen.row(y).unwrap().all(|c| c.link.is_none())));
     assert_eq!(read.plain(), "open\nzxxxxxxx\n?]8;;htt\nxy\nx\n");
+}
+
+#[test]
+fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
+    use files::Ctl;
+    let colours = Colours { background: Some([1, 2, 3]), ..Colours::default() };
+    for ctl in [
+        Ctl::Kill(None),
+        Ctl::Kill(Some(9)),
+        Ctl::Resize { cols: 80, rows: 24, cell: None },
+        Ctl::Resize { cols: 500, rows: 1, cell: Some(CellPx { w: 9, h: u16::MAX }) },
+        Ctl::Colours(colours),
+        Ctl::Notify("a b".into()),
+    ] {
+        assert_eq!(ctl.to_string().parse(), Ok(ctl));
+    }
+    for wrong in ["resize 501 2", "resize 08 2", "resize +8 2", "resize 8 2 0 9", "resize 8 2 9", "colours -", "kill 0"]
+    {
+        assert!(wrong.parse::<Ctl>().is_err(), "{wrong}");
+    }
 }

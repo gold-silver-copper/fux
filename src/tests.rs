@@ -2,28 +2,34 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::term::{Term, files};
+use crate::keys::{Answer, Input, Reply, reply};
+use crate::term::{CellPx, Slot, Term, files};
 
-/// The key at the start of the bytes, as the one parser tells it: how long it is and its name.
+/// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's, as it is
+/// written in Rust).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
-    crate::keys::next(bytes, whole).map(|(length, name, _)| (length, name))
+    crate::keys::next(bytes, whole).map(|(length, input)| match input {
+        Input::Key(name, _) => (length, name),
+        Input::Report(report) => (length, format!("{report:?}")),
+    })
 }
 
 #[test]
 fn terminal_mode_and_focus_reports_are_not_keys() {
     assert_eq!(next(b"\x1b]x\x07", false), Some((2, "M-]".into())));
     // The viewer reads its terminal's answer about a mode as an answer.
-    assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "mode:2027;2".into())));
+    assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "Mode(2027, 2)".into())));
     // And its window's gain and loss of the keys as that, not as a key.
-    assert_eq!(next(b"\x1b[Ox", false), Some((3, "focus:O".into())));
-    // And its answer about the kitty protocol's flags in force.
-    assert_eq!(next(b"\x1b[?1u", false), Some((5, "keys:1".into())));
+    assert_eq!(next(b"\x1b[Ox", false), Some((3, "Focus(false)".into())));
+    // And its answer about the kitty protocol's flags in force, and the mouse.
+    assert_eq!(next(b"\x1b[?1u", false), Some((5, "Keys(1)".into())));
+    assert_eq!(next(b"\x1b[<0;3;4m", false), Some((9, "Mouse { button: 0, x: 3, y: 4, release: true }".into())));
 }
 
 #[test]
 fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
-    use crate::term::Colours;
-    use crate::view::{Probe, Reply, reply};
+    use crate::term::{Colours, colour};
+    use crate::view::Probe;
     use std::time::{Duration, Instant};
     let (t0, s) = (Instant::now(), Duration::from_secs);
     let ([dark, light], p1) = ([[0x10; 3], [0xf0; 3]], [0xcc, 4, 4]);
@@ -32,33 +38,39 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         colours.palette[1] = palette1;
         colours
     };
+    let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx { w: 9, h: 20 });
     // One set out at most: fifty turns (or changes of the terminal's size) while it is out ask once more, at its
     // device attributes' answer, which tells what it heard (the colours, the cell); the set asked then hears only
     // its own, and a cell it was not told is none. A device attributes' answer with none out ends nothing, and an
     // answer then is no set's.
     let mut probe = Probe::default();
     assert!(probe.ask(t0));
-    probe.hear(1, dark);
-    probe.hear(3, p1);
-    probe.hear_cell((9, 20));
+    probe.hear(background(dark));
+    probe.hear(Answer::Colour(Slot::Indexed(1), p1));
+    probe.hear(Answer::Cell(cell));
     assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
     assert!(probe.over(false, t0 + s(9)).is_none());
-    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some((9, 20)), true)));
-    probe.hear(1, light);
+    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some(cell), true)));
+    probe.hear(background(light));
     assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), None, false)));
     assert!(probe.over(true, t0 + s(10)).is_none());
-    probe.hear(1, dark);
-    probe.hear_cell((9, 20));
+    probe.hear(background(dark));
+    probe.hear(Answer::Cell(cell));
     assert!(probe.ask(t0 + s(11)));
     assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), None, false)));
+    // A set out while the terminal's size changed hears no cell (the size may come back; its font may not).
+    assert!(probe.ask(t0 + s(12)));
+    probe.hear(Answer::Cell(cell));
+    probe.resized();
+    assert_eq!(probe.over(true, t0 + s(12)), Some((Colours::default(), None, false)));
     // Past its deadline a set is told as far as it was answered, and the questions are asked no more: not the
     // turn that waited, nor a later one; its late answers and device attributes' answer are no set's.
     let mut probe = Probe::default();
     probe.ask(t0);
-    probe.hear(1, dark);
+    probe.hear(background(dark));
     assert!(!probe.ask(t0 + s(1)));
     assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), None, false)));
-    probe.hear(1, light);
+    probe.hear(background(light));
     assert!(probe.over(true, t0 + s(11)).is_none());
     assert!(!probe.ask(t0 + s(12)));
     assert!(probe.over(true, t0 + s(30)).is_none() && probe.over(false, t0 + s(30)).is_none());
@@ -67,17 +79,18 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
     let with = |more: &[u8]| [&answer[..], more].concat();
     let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\";
-    let taken = |bytes: &'static [u8], more: &[u8]| {
-        (bytes.to_vec(), false, false, Reply::Taken(bytes.len(), Some(&bytes[2..bytes.len() - more.len()])))
+    let taken = |bytes: &[u8], slot, value| {
+        (bytes.to_vec(), false, false, Reply::Taken(bytes.len(), Some(Answer::Colour(slot, colour(value).unwrap()))))
     };
+    let white = Some(Answer::Colour(Slot::Background, [255; 3]));
     for (bytes, whole, late, is) in [
-        taken(b"\x1b]11;rgb:ffff/ffff/ffff\x07", b"\x07"),
-        taken(b"\x1b]10;rgb:f/0f/abc\x1b\\", b"\x1b\\"),
-        taken(b"\x1b]10;#fff\x07", b"\x07"),
-        taken(b"\x1b]10;#ffffff000000\x07", b"\x07"),
-        taken(b"\x1b]4;255;rgb:0/0/0\x07", b"\x07"),
-        taken(b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\", b"\x1b\\"),
-        (with(b"\x1b\\q"), false, false, Reply::Taken(25, Some(&answer[2..]))),
+        taken(b"\x1b]11;rgb:ffff/ffff/ffff\x07", Slot::Background, "rgb:ffff/ffff/ffff"),
+        taken(b"\x1b]10;rgb:f/0f/abc\x1b\\", Slot::Foreground, "rgb:f/0f/abc"),
+        taken(b"\x1b]10;#fff\x07", Slot::Foreground, "#fff"),
+        taken(b"\x1b]10;#ffffff000000\x07", Slot::Foreground, "#ffffff000000"),
+        taken(b"\x1b]4;255;rgb:0/0/0\x07", Slot::Indexed(255), "rgb:0/0/0"),
+        taken(rgba, Slot::Background, "rgb:0000/0000/0000"),
+        (with(b"\x1b\\q"), false, false, Reply::Taken(25, white)),
         // Begun, it waits for its end whatever the time between its bytes, to its deadline.
         (b"\x1b]11;".to_vec(), true, false, Reply::Begun),
         (with(b"\x1b"), true, false, Reply::Begun),
@@ -108,33 +121,37 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     for cut in 5..rgba.len() {
         assert_eq!(reply(&rgba[..cut], true, false), Reply::Begun, "{cut}");
     }
-    // The answer about the cell (`CSI 16 t`): begun by `ESC [ 6 ; H ;`, then W and `t`, H and W 1 to 65535 with
-    // no 0 before them. Cut anywhere before its head, it waits only for more at once (else it is keys: Ctrl-PgDn
-    // begins so; the key reader then waits for the end of the `ESC [` sequence, so a cut answer is not typed), after
-    // it for the rest.
-    let cell = b"\x1b[6;20;9t";
-    for cut in 2..cell.len() {
-        let (soon, quiet) = if cut < 7 { (Reply::Maybe, Reply::Key) } else { (Reply::Begun, Reply::Begun) };
-        assert_eq!((reply(&cell[..cut], false, false), reply(&cell[..cut], true, false)), (soon, quiet), "{cut}");
+    // The answer about the cell (`CSI 16 t`) is a control sequence, read to its last byte as fux-vt reads one: one
+    // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
+    // last byte is a key (Ctrl-PgDn). Cut before `ESC [ 6 ; H ;` it is keys (the key reader waits for the end of an
+    // `ESC [` sequence, so a cut answer is not typed), after it it waits for the rest.
+    let whole = b"\x1b[6;20;9t";
+    for cut in 2..whole.len() {
+        let is = if cut < 7 { Reply::Key } else { Reply::Begun };
+        assert_eq!((reply(&whole[..cut], false, false), reply(&whole[..cut], true, false)), (is, is), "{cut}");
     }
-    let cut = |bytes: &'static [u8], at| (bytes, false, Reply::Taken(at, None));
+    let (sized, dropped) = (
+        |w, h| Some(Answer::Cell(CellPx { w, h })),
+        |bytes: &'static [u8]| (bytes, false, Reply::Taken(bytes.len(), None)),
+    );
     for (bytes, late, is) in [
-        (&b"\x1b[6;20;9t"[..], false, Reply::Taken(9, Some(&b"6;20;9"[..]))),
-        (b"\x1b[6;65535;1tq", false, Reply::Taken(12, Some(b"6;65535;1"))),
-        // Cut short, and a key after it (that key and those after it are keys), or its deadline.
-        cut(b"\x1b[6;20;9q", 8),
-        cut(b"\x1b[6;20;\r", 7),
+        (&whole[..], false, Reply::Taken(9, Some(Answer::Cell(cell)))),
+        (b"\x1b[6;65535;1tq", false, Reply::Taken(12, sized(1, 65535))),
+        (b"\x1b[6;020;09t", false, Reply::Taken(11, Some(Answer::Cell(cell)))),
+        // Broken off by a byte that cannot be in it (it and those after it are keys), or its deadline.
+        (b"\x1b[6;20;\r", false, Reply::Taken(7, None)),
         (b"\x1b[6;20;9", true, Reply::Taken(8, None)),
-        // Junk: a 0 before a number, a number past 65535, a fourth number.
-        cut(b"\x1b[6;20;09t", 7),
-        cut(b"\x1b[6;20;65536t", 11),
-        cut(b"\x1b[6;20;9;1t", 8),
-        // No answer: keys (Ctrl-PgDn, PgDn, Up), and heads that are none.
+        // Junk, dropped whole: a number past 65535, a 0, a fourth number, a sign, none.
+        dropped(b"\x1b[6;20;65536t"),
+        dropped(b"\x1b[6;0;9t"),
+        dropped(b"\x1b[6;20;9;1t"),
+        dropped(b"\x1b[6;+2;9t"),
+        dropped(b"\x1b[6t"),
+        // Keys (Ctrl-PgDn, PgDn, Up, a sequence of another last byte), and another first number.
         (b"\x1b[6;5~", false, Reply::Key),
         (b"\x1b[6~", false, Reply::Key),
         (b"\x1b[A", false, Reply::Key),
-        (b"\x1b[6;0;9t", false, Reply::Key),
-        (b"\x1b[6;+2;9t", false, Reply::Key),
+        (b"\x1b[6;20;9q", false, Reply::Key),
         (b"\x1b[4;20;9t", false, Reply::Key),
     ] {
         assert_eq!(reply(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
@@ -158,7 +175,10 @@ fn a_program_says_how_it_wants_keys_told() {
     assert_eq!(asked("\x1b[>31u\x1b[?u\x1b[=256u\x1b[?u\x1b[=127u\x1b[?u").0, "\x1b[?31u\x1b[?0u\x1b[?31u");
     // What a key's sequence says beyond its name: which key, pressed, held or let go, and
     // whether it is a modifier by itself. Bytes in the old form say none of it.
-    let event = |raw: &[u8]| crate::keys::next(raw, true).and_then(|(.., event)| event);
+    let event = |raw: &[u8]| match crate::keys::next(raw, true) {
+        Some((_, Input::Key(_, event))) => event,
+        _ => None,
+    };
     assert_eq!(event(b"\x1b[97;1:3u"), Some(((97, b'u'), None, 3, false)));
     assert_eq!(event(b"\x1b[98;5u"), Some(((98, b'u'), None, 1, false)));
     assert_eq!(event(b"\x1b[97:65;2:2;65u"), Some(((97, b'u'), Some((65, b'u')), 2, false)));
@@ -288,7 +308,7 @@ fn keys_have_the_names_of_their_files() {
         ("§".as_bytes(), "§"),
         (b"\x1b[167::96u", "§"),
         (b"\x1b[200~", "paste-start"),
-        (b"\x1b[?62;4c", "terminal:?62;4"),
+        (b"\x1b[?62;4c", "Attributes"),
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }

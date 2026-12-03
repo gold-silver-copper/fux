@@ -109,9 +109,6 @@ pub struct Style {
     pub underline: Option<Underline>,
     pub blink: Option<Blink>,
     pub flags: u8,
-    /// The link (OSC 8) it is part of: its place in its terminal's `Links` and one (0: none). A reader
-    /// never has it (`CellRef::link` has its target).
-    pub(crate) link: u16,
 }
 
 impl Style {
@@ -213,10 +210,10 @@ pub fn colour(text: &str) -> Option<[u8; 3]> {
     Some([value(r)?, value(g)?, value(b)?])
 }
 
-/// A colour a program can set for its pane: a palette number's (OSC 4), or one of the two it
-/// draws with by default (OSC 10, 11).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Slot {
+/// A colour a program can set for its pane, or a terminal answers about: a palette number's (OSC 4), or one of the
+/// two it draws with by default (OSC 10, 11).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Slot {
     Indexed(u8),
     Foreground,
     Background,
@@ -611,16 +608,16 @@ enum Which {
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
-    /// The size of a cell in pixels, width and height, of the terminal the screen is shown on, if
-    /// that is known: a program is told pixels only from it (none of them while it is `None`). The
-    /// size in-band (mode 2048) tells it at the next `Term::resize`.
-    pub cell: Option<(usize, usize)>,
+    /// The size of a cell in pixels of the terminal the screen is shown on, if that is known: a program is told
+    /// pixels only from it (none of them while it is `None`). The size in-band (mode 2048) tells it at the next
+    /// `Term::resize`.
+    pub cell: Option<CellPx>,
     /// The cell at the last `Term::resize`.
-    resized: Option<(usize, usize)>,
+    resized: Option<CellPx>,
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
-    /// Whether the background was dark or light (2031's 1 or 2) when last known, kept while none is.
-    theme: Option<u8>,
+    /// Whether the background was dark or light when last known, kept while none is.
+    theme: Option<Theme>,
     /// The most pending history bytes buffered in `Out` (0 disables string history buffering).
     history_max: usize,
     keep_rows: bool,
@@ -633,6 +630,13 @@ impl Default for Told {
     }
 }
 
+/// The size of a terminal's cell in pixels: its width and its height.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CellPx {
+    pub w: u16,
+    pub h: u16,
+}
+
 /// A terminal's own colours, each as far as it said: its default foreground and background (OSC
 /// 10, 11) and its palette's first sixteen (OSC 4).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -642,11 +646,18 @@ pub struct Colours {
     pub palette: [Option<[u8; 3]>; 16],
 }
 
-/// Whether a background is dark (2031's 1) or light (2): dark when its luminance, 0.2126 R +
-/// 0.7152 G + 0.0722 B of the parts as sent (not made linear), is under half of the most.
-fn theme(background: [u8; 3]) -> u8 {
+/// Whether a background is dark or light, as mode 2031 numbers them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Theme {
+    Dark = 1,
+    Light = 2,
+}
+
+/// Whether a background is dark or light: dark when its luminance, 0.2126 R + 0.7152 G + 0.0722 B of the parts as
+/// sent (not made linear), is under half of the most.
+fn theme(background: [u8; 3]) -> Theme {
     let [r, g, b] = background.map(u32::from);
-    if 2126 * r + 7152 * g + 722 * b < 1_275_000 { 1 } else { 2 }
+    if 2126 * r + 7152 * g + 722 * b < 1_275_000 { Theme::Dark } else { Theme::Light }
 }
 
 /// Palette 16 to 255 as xterm has them, fixed: a 6x6x6 cube, then 24 greys.
@@ -908,7 +919,7 @@ impl Term {
     /// Whether the background is dark or light (2031's report), if one is known.
     fn report_theme(&mut self) {
         if let Some(theme) = self.answer(Slot::Background).map(theme) {
-            self.respond(&format!("\x1b[?997;{theme}n"));
+            self.respond(&format!("\x1b[?997;{}n", theme as u8));
         }
     }
 
@@ -1317,7 +1328,7 @@ impl Term {
         let Some(grown) = grown else {
             return self.refuse("a character lost its end: it was over 128 bytes");
         };
-        let (wide, style, was_wide) = (width(grown) == 2, cell.style, cell.is_wide());
+        let (wide, pen, was_wide) = (width(grown) == 2, (cell.style, cell.link), cell.is_wide());
         // U+FE0F asked an emoji for its picture, which takes a second column: the character is
         // put again, in a place of its own (if it has room for its text there), and at a row's end
         // it wraps whole.
@@ -1333,12 +1344,12 @@ impl Term {
                 // It leaves the row's last cell as it found it (if that has room there still).
                 let text = under.str(&self.under).to_owned();
                 let (text, wide) = self.kept(row, col, &text, under.is_wide(), None);
-                self.grid().put(row, col, text, wide, under.style);
+                self.grid().put(row, col, text, wide, (under.style, under.link));
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col, false);
             self.cluster = self.cluster.map(|last| Last { at: None, ..last });
-            self.place(grown, style, true, 1);
-        } else if !self.grid().put(row, col, grown, wide, style) {
+            self.place(grown, pen, true, 1);
+        } else if !self.grid().put(row, col, grown, wide, pen) {
             self.refuse(ROW_FULL);
         }
     }
@@ -1369,7 +1380,7 @@ impl Term {
 
     /// Puts a character at the cursor, on the next row if this one has no room, and moves on. In insert
     /// mode it puts in the columns it takes but the `has` it has there already (none, where it wraps).
-    fn place(&mut self, text: &str, style: Style, wide: bool, mut has: usize) {
+    fn place(&mut self, text: &str, pen: (Style, u16), wide: bool, mut has: usize) {
         let mut wrapped = false;
         if wide && self.screen.cols() < 2 {
             return;
@@ -1420,7 +1431,7 @@ impl Term {
             if half(&self.screen, col + cells) {
                 self.grid().fill(row, col + cells..col + cells + 1, blank);
             }
-            self.grid().put(row, col, text, wide, style);
+            self.grid().put(row, col, text, wide, pen);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
             }
@@ -1437,8 +1448,8 @@ impl Term {
     }
 
     /// The looks of what is printed next: the pen, and the link (which no SGR, DECRC or soft reset ends).
-    fn pen(&self) -> Style {
-        Style { link: self.screen.links.active, ..self.screen.cursor.style }
+    fn pen(&self) -> (Style, u16) {
+        (self.screen.cursor.style, self.screen.links.active)
     }
 
     /// A link (OSC 8; an empty `uri` ends one): what is printed next is part of it, if its target is
@@ -1470,7 +1481,7 @@ impl Term {
         let under = self.cluster.and_then(|last| last.at).map(|(.., cell)| cell);
         let grids = [&self.screen.main.grid, &self.screen.alt.grid].into_iter().flat_map(|grid| grid.iter());
         for cell in grids.flat_map(Row::cells).chain(under.as_ref()) {
-            used.get_mut(usize::from(cell.style.link)).into_iter().for_each(|used| *used = true);
+            used.get_mut(usize::from(cell.link)).into_iter().for_each(|used| *used = true);
         }
         for (link, _) in self.screen.links.uris.iter_mut().zip(used.iter().skip(1)).filter(|(_, used)| !**used) {
             *link = (0, "".into());
@@ -1647,10 +1658,10 @@ impl Term {
         self.respond(&format!("\x1b[48;{rows};{cols};{height};{width}t"));
     }
 
-    /// The screen's size in pixels, height and width, by the cell the holder told (at most `usize::MAX`), if one is known.
+    /// The screen's size in pixels, height and width, by the cell the holder told, if one is known.
     fn pixels(&self) -> Option<(usize, usize)> {
-        let (w, h) = self.told.cell?;
-        Some((self.screen.rows().saturating_mul(h), self.screen.cols().saturating_mul(w)))
+        let CellPx { w, h } = self.told.cell?;
+        Some((self.screen.rows() * usize::from(h), self.screen.cols() * usize::from(w)))
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.
@@ -1911,7 +1922,8 @@ impl Term {
                 // (A screen erased whole, as by every other erase of it, then written over.)
                 self.erase((0, 0), (self.screen.rows() - 1, self.screen.cols()));
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                (0..rows * cols).for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", false, Style::default()));
+                (0..rows * cols)
+                    .for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", false, (Style::default(), 0)));
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
                 (self.margins, self.screen.cursor.origin) = (Margins::full(self.screen.rows()), false);
                 self.move_to(0, 0);
@@ -2361,7 +2373,7 @@ impl Term {
                         }
                     }
                     16 => {
-                        if let Some((w, h)) = self.told.cell {
+                        if let Some(CellPx { w, h }) = self.told.cell {
                             self.respond(&format!("\x1b[6;{h};{w}t"));
                         }
                     }

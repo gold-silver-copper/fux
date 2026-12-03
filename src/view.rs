@@ -4,11 +4,14 @@
 //! sends what is typed to its `in`, and runs the script `keys/KEY` for a key that has one. It
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
+use crate::keys::{self, Answer, Input, Reply, Report};
 use crate::sys::{self, Winsize};
-use crate::term::files::Shown;
-use crate::term::{CellRef, Color, Colours, Modes, MouseMode, SIZE_MAX, Style, Term, Width, base64_encode, colour};
+use crate::term::files::{Ctl, Shown};
+use crate::term::{
+    CellPx, CellRef, Color, Colours, Modes, MouseMode, SIZE_MAX, Slot, Style, Term, Width, base64_encode,
+};
 use crate::width::{Joiner, plain, spread, width};
-use crate::{Stamp, is_name, keys, stamp, text};
+use crate::{Stamp, is_name, stamp, text};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -38,18 +41,30 @@ const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-/// What a frame is drawn from, other than the terminal's size: the pane shown, whether there is
-/// a tab at all, the message, what the terminal is like and whether its window has the keys, the
-/// pane's `generation` file (a holder writes it last in each round) and whether its holder lives,
-/// its `clipboard` file, and the terminal's cell in pixels (the pane is told it with its size).
-type From = (Option<PathBuf>, bool, String, (bool, bool), Stamp, bool, Stamp, Option<Cell>);
+/// What a frame is drawn from, other than the terminal's size.
+#[derive(PartialEq)]
+struct From {
+    /// The pane shown, and whether there is a tab at all.
+    pane: Option<PathBuf>,
+    tabless: bool,
+    message: String,
+    /// Whether the terminal joins characters as fux does, and whether its window has the keys.
+    joins: bool,
+    window: bool,
+    /// The pane's `generation` file (a holder writes it last in each round), and whether its holder lives.
+    seen: Stamp,
+    held: bool,
+    clipboard: Stamp,
+    /// The terminal's cell in pixels (the pane is told it with its size).
+    cell: Option<CellPx>,
+}
 
-/// A cell of the terminal in pixels: its width and its height.
-pub(crate) type Cell = (u16, u16);
-
-/// What the viewer knows of the pane it shows: its last screen, read from the files.
+/// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
+/// screen, read from the files.
 #[derive(Default)]
 struct Pane {
+    path: PathBuf,
+    folder: Option<Folder>,
     /// The pane's `generation` file when its files were last read (none: they never were).
     seen: Option<Stamp>,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
@@ -58,11 +73,11 @@ struct Pane {
     /// The size the pane says it has (`size`), if it says one.
     size: (usize, usize),
     state: String,
-    /// The `resize` line last asked for (the size, and the cell in pixels if known): asked again only when it is
+    /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
     /// another (or the pane is come back to), not fought over.
-    asked: Option<String>,
-    /// The `colours` line last sent to it.
-    colours: Option<String>,
+    asked: Option<Ctl>,
+    /// The colours last sent to it.
+    colours: Option<Colours>,
     /// The title its program set (the `title` file), without control characters.
     title: String,
 }
@@ -121,19 +136,17 @@ struct View {
     /// shown until it ends, and then the one beneath it if that still lives.
     shown: Vec<(PathBuf, Folder)>,
     /// The pane drawn last, and what is known of it.
-    pane: (PathBuf, Pane, Option<Folder>),
+    pane: Pane,
     message: String,
     /// The questions about the terminal's colours, asked one set at a time.
     asking: Probe,
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
     colours: Option<Colours>,
-    /// The terminal's cell in pixels (width, height), as it answered `CSI 16 t` in the last set over, if it did and
-    /// no change of the terminal's size was seen since that set was asked; its size when last seen (when that is
-    /// another, the cell may be: its font, so it is none until a set asked after the change is over); and whether
-    /// the set out was asked after the last change seen (`fresh`).
-    cell: Option<Cell>,
+    /// The terminal's cell in pixels, as it answered `CSI 16 t` in the last set over, if it did and no change of the
+    /// terminal's size was seen since that set was asked; and its size when last seen (when that is another, the cell
+    /// may be: its font, so it is none until a set asked after the change is over).
+    cell: Option<CellPx>,
     asked_at: Winsize,
-    fresh: bool,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole).
     held: Option<Instant>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
@@ -249,7 +262,6 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         asking: Probe::default(),
         cell: None,
         asked_at: size,
-        fresh: true,
         held: None,
         flags: 0,
         kitty: false,
@@ -266,7 +278,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         listed: None,
         focus: None,
         shown: Vec::new(),
-        pane: (PathBuf::new(), Pane::default(), None),
+        pane: Pane::default(),
         message: String::new(),
         down: Vec::new(),
         colours: None,
@@ -510,7 +522,7 @@ impl View {
         self.leave(has.as_deref());
         let since = self.held.take();
         let mut at = 0;
-        let mut expired = false;
+        let (mut expired, mut waits) = (false, false);
         while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if let Some(marked) = self.pasting {
                 // Pasted text is never keys: it goes to the pane as it is, up to the end mark.
@@ -535,17 +547,17 @@ impl View {
             let late = expired || (at == 0 && since.is_some_and(|at| at.elapsed() >= PROBE_WAIT));
             expired = false;
             let whole = if self.kitty { late } else { whole };
-            // The terminal's answer about a colour, whenever it comes, is no key.
-            match reply(rest, whole, late) {
+            // The terminal's answer to its questions, whenever it comes, is no key.
+            match keys::reply(rest, whole, late) {
                 Reply::Key => {}
                 Reply::Maybe | Reply::Begun => {
-                    self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+                    waits = true;
                     break;
                 }
                 Reply::Taken(length, answer) => {
                     expired = late && answer.is_none();
                     if let Some(answer) = answer {
-                        self.heard(answer);
+                        self.asking.hear(answer);
                     }
                     at += length;
                     continue;
@@ -553,38 +565,41 @@ impl View {
             }
             // A report cut short is dropped at the first byte that cannot go on with it (which is a key), else at
             // its deadline: no byte of it is a key, and no key waits behind it.
-            match unended(rest) {
+            match keys::unended(rest) {
                 Some(length) if length < rest.len() || late => {
                     at += length;
                     continue;
                 }
                 Some(_) => {
-                    self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+                    waits = true;
                     break;
                 }
                 None => {}
             }
             // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself.
             let alone = rest.starts_with(b"\x1b\x1b") && rest.get(1..).is_some_and(|after| reported(after, whole));
-            let Some((length, name, event)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
-                self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
+            let Some((length, input)) = keys::next(if alone { b"\x1b" } else { rest }, whole || alone) else {
+                waits = true;
                 break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
-            match name.split_once(':').unwrap_or((&name, "")) {
-                ("paste-start", _) => {
+            match input {
+                Input::Key(name, _) if name == "paste-start" => {
                     // (Whether its program wants a paste marked is read when the paste begins, and kept: it ends as it began.)
                     let marked = has.as_deref().is_some_and(|pane| asks(pane).paste);
                     self.pasting = Some(marked);
                     self.typed.extend_from_slice(if marked { raw } else { &[] });
                 }
-                ("mouse", report) => self.mouse(report, has.as_deref()),
-                // (It was asked last of a set of questions about colours: its answer ends that set.)
-                ("terminal", _) => self.probed(true),
+                Input::Key(name, event) => self.key(&name, raw, event, has.as_deref()),
+                Input::Report(Report::Mouse { button, x, y, release }) => {
+                    self.mouse((button, x, y, release), has.as_deref());
+                }
+                // (It was asked last of a set of questions: its answer ends that set.)
+                Input::Report(Report::Attributes) => self.probed(true),
                 // The window's own focus: for the pane shown, if it asked to be told.
-                ("focus", way) => {
-                    self.window = way == "I";
+                Input::Report(Report::Focus(window)) => {
+                    self.window = window;
                     if let Some(pane) = self.told_focus.clone().filter(|pane| asks(pane).focus) {
                         self.send();
                         put(&pane, raw);
@@ -592,26 +607,26 @@ impl View {
                 }
                 // The terminal's answer about joining characters into clusters (mode 2027): set (1,
                 // or 3 for good) or not set but known (2), which is then turned on.
-                ("mode", state) if self.joins.is_none() => {
-                    let state = state.strip_prefix("2027;").and_then(|state| state.parse::<u8>().ok()).unwrap_or(0);
+                Input::Report(Report::Mode(2027, state)) if self.joins.is_none() => {
                     self.joins = matches!(state, 1..=3).then_some(state == 2);
                     if self.joins == Some(true) {
                         self.write("\x1b[?2027h".into());
                     }
                 }
-                ("mode", _) => {}
                 // The kitty protocol's flags in force on the terminal: from here on its keys come so.
-                ("keys", flags) => self.kitty = flags.parse::<u8>().is_ok_and(|flags| flags & 1 != 0),
-                // The terminal's theme turned dark (1) or light (2), mode 2031: its colours are asked again.
-                ("theme", "?997;1" | "?997;2") => self.ask(),
-                ("theme", _) => {}
+                Input::Report(Report::Keys(flags)) => self.kitty = flags & 1 != 0,
+                // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
+                Input::Report(Report::Theme) => self.ask(),
                 // (Any other report, or one cut short that a key ended, is no key either.)
-                _ if raw.starts_with(b"\x1b[?") || raw.starts_with(b"\x1b[<") => {}
-                _ => self.key(&name, raw, event, has.as_deref()),
+                Input::Report(_) => {}
             }
             if self.waiting() {
                 break;
             }
+        }
+        // (What waits for more has waited since it first did.)
+        if waits {
+            self.held = Some(since.filter(|_| at == 0).unwrap_or_else(Instant::now));
         }
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
@@ -619,13 +634,10 @@ impl View {
 
     /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
     /// at its deadline: its answers are the terminal's colours and cell, and a set asked meanwhile is asked now.
-    /// (A cell heard in a set asked before the terminal's size last changed is not its cell now, even if the size
-    /// has come back: its font may have changed in between.)
     fn probed(&mut self, answered: bool) {
         if let Some((colours, cell, again)) = self.asking.over(answered, Instant::now()) {
-            (self.colours, self.cell) = (Some(colours), cell.filter(|_| self.fresh));
+            (self.colours, self.cell) = (Some(colours), cell);
             if again {
-                self.fresh = true;
                 self.write(questions());
             }
         }
@@ -634,39 +646,7 @@ impl View {
     /// Asks the terminal its questions, at the size it was last seen to have: now, or once the set out is over.
     fn ask(&mut self) {
         if self.asking.ask(Instant::now()) {
-            self.fresh = true;
             self.write(questions());
-        }
-    }
-
-    /// Keeps a colour the terminal answered with (`10;C`, `11;C`, `4;N;C` with N to 15; C as `reply` takes it,
-    /// the alpha of `rgba:` passed over), or its cell (`6;H;W`), for the set of questions out; passes over
-    /// palette 16 to 255, and any answer when no set is out.
-    fn heard(&mut self, answer: &[u8]) {
-        let text = String::from_utf8_lossy(answer);
-        let (slot, value) = match text.split_once(';') {
-            Some(("6", cell)) => {
-                if let Some((h, w)) = cell.split_once(';').and_then(|(h, w)| Some((h.parse().ok()?, w.parse().ok()?))) {
-                    self.asking.hear_cell((w, h));
-                }
-                return;
-            }
-            Some(("10", value)) => (0, value),
-            Some(("11", value)) => (1, value),
-            Some(("4", rest)) => {
-                match rest.split_once(';').and_then(|(n, value)| Some((n.parse::<usize>().ok()?, value))) {
-                    Some((n @ 0..16, value)) => (2 + n, value),
-                    _ => return,
-                }
-            }
-            _ => return,
-        };
-        let rgb = match value.strip_prefix("rgba:") {
-            Some(parts) => parts.rsplit_once('/').and_then(|(rgb, _)| colour(&format!("rgb:{rgb}"))),
-            None => colour(value),
-        };
-        if let Some(rgb) = rgb {
-            self.asking.hear(slot, rgb);
         }
     }
 
@@ -776,13 +756,10 @@ impl View {
         }
     }
 
-    /// A mouse report from the terminal: for the pane shown, in the form it asked for, if it asked.
-    fn mouse(&mut self, report: &str, has: Option<&Path>) {
-        let release = report.ends_with('m');
-        let mut numbers = report.trim_end_matches(['M', 'm']).split(';').filter_map(|n| n.parse::<usize>().ok());
-        let (Some(button), Some(x), Some(y), Some(pane)) = (numbers.next(), numbers.next(), numbers.next(), has) else {
-            return;
-        };
+    /// A mouse report from the terminal (its button, its column and row, whether a release): for the pane shown, in
+    /// the form it asked for, if it asked.
+    fn mouse(&mut self, (button, x, y, release): (usize, usize, usize, bool), has: Option<&Path>) {
+        let Some(pane) = has else { return };
         // A press: not a move (32), not the wheel (64), a button down; Shift, Alt and Ctrl (4, 8, 16) aside.
         let press = !release && button & 0x60 == 0 && button & 3 != 3;
         let term = asks(pane);
@@ -897,7 +874,8 @@ impl View {
         // others): it is none at once, so that the pane is told the new size with none, and asked again, as at a
         // turn of its theme (not of a terminal that missed a set's deadline: its cell is none for good then).
         if size != self.asked_at {
-            (self.asked_at, self.cell, self.fresh) = (size, None, false);
+            (self.asked_at, self.cell) = (size, None);
+            self.asking.resized();
             self.ask();
         }
         let cell = self.cell;
@@ -922,36 +900,36 @@ impl View {
         self.copied = self.copied.take().filter(|_| current.is_some());
         // Another folder under the path, or another path: another pane, of which nothing is known yet.
         let folder = current.as_deref().and_then(Folder::of);
-        if current.as_ref() != Some(&self.pane.0) || folder != self.pane.2 {
-            self.pane = (current.clone().unwrap_or_default(), Pane::default(), folder);
+        if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
+            self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
             self.from = None;
         }
-        let directory = self.pane.0.clone();
+        let directory = self.pane.path.clone();
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
         // writing, a pane is as it was last read.)
         let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
         // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
         // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
-        let colours = self.colours.as_ref().map(told);
         if held
-            && let Some(line) = colours.as_ref().filter(|_| self.pane.1.colours != colours)
-            && matches!(send_to(&directory.join("ctl"), line.as_bytes()), Ok(n) if n == line.len())
+            && let Some(colours) = self.colours.filter(|_| self.pane.colours != self.colours)
+            && order(&directory, &Ctl::Colours(colours))
         {
-            self.pane.1.colours = colours.clone();
+            self.pane.colours = Some(colours);
         }
-        let pane = &mut self.pane.1;
+        let pane = &mut self.pane;
         pane.looked = generation(&directory, pane.looked);
         let seen = pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0);
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
-        let terminal = (self.joins.is_some(), self.window);
-        let from = (current.clone(), self.tabs.is_empty(), self.message.clone(), terminal, seen, held, clipboard, cell);
+        let (pane, tabless, message, joins) =
+            (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins.is_some());
+        let from = From { pane, tabless, message, joins, window: self.window, seen, held, clipboard, cell };
         if out.is_empty() && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
-        let colour = |fg: u8, bg: Option<u8>| {
-            let mut style = Style::default();
-            (style.fg, style.bg) = (Color::Indexed(fg), bg.map_or(Color::Default, Color::Indexed));
-            style
+        let colour = |fg: u8, bg: Option<u8>| Style {
+            fg: Color::Indexed(fg),
+            bg: bg.map_or(Color::Default, Color::Indexed),
+            ..Style::default()
         };
         let mut back = std::mem::take(&mut self.back);
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
@@ -964,14 +942,13 @@ impl View {
         let mut keys = 0;
         let mut resize_pending = false;
         if current.is_some() {
-            let pane = &mut self.pane.1;
-            pane.read(&directory, seen, held);
+            let pane = &mut self.pane;
+            pane.read(seen, held);
             // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
             // may have another's, of the same size: it is asked all the same), once each time that is another.
-            let pixels = cell.map(|(cw, ch)| format!(" {cw} {ch}")).unwrap_or_default();
-            let resize = format!("resize {w} {h}{pixels}\n");
+            let resize = Ctl::Resize { cols: size.cols, rows: size.rows, cell };
             if pane.asked.as_ref() != Some(&resize) {
-                if matches!(send_to(&directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
+                if order(&directory, &resize) {
                     pane.asked = Some(resize);
                 } else if held {
                     resize_pending = true;
@@ -1179,9 +1156,7 @@ fn cells(text: &str, style: Style) -> Vec<Drawn> {
 
 /// A blank cell of `style`'s background.
 fn blank(style: Style) -> CellRef<'static> {
-    let mut blank = Style::default();
-    blank.bg = style.bg;
-    CellRef { text: " ", width: Width::One, style: blank, link: None }
+    CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() }, link: None }
 }
 
 /// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (one
@@ -1233,11 +1208,10 @@ fn put_cells(row: &mut [Drawn], x: usize, room: usize, cells: &[Drawn]) {
     }
 }
 
-/// The `colours` line for a holder: FG BG C0 to C15, each `#rrggbb`, or `-` when not known.
-fn told(colours: &Colours) -> String {
-    let all = [colours.foreground, colours.background].into_iter().chain(colours.palette);
-    let words: Vec<String> = all.map(|c| c.map_or("-".into(), |[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))).collect();
-    format!("colours {}\n", words.join(" "))
+/// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
+fn order(pane: &Path, ctl: &Ctl) -> bool {
+    let line = format!("{ctl}\n");
+    matches!(send_to(&pane.join("ctl"), line.as_bytes()), Ok(n) if n == line.len())
 }
 
 /// What a viewer asks its terminal, at its start, when its theme turns and when its size changes: the
@@ -1248,40 +1222,62 @@ fn questions() -> String {
     format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[16t\x1b[c")
 }
 
-/// The viewer's questions about its terminal's colours and cell, one set out at most: when it was asked and what it
-/// heard; whether they are to be asked again once it is over; and whether they are asked no more. A set is over at
-/// the device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that missed it cannot
-/// tell where its answers (colours and cell) end, so it is asked no more. An answer when no set is out is no set's.
+/// The viewer's questions about its terminal's colours and cell, one set out at most: none; a set out; or none any more.
+/// A set is over at the device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that
+/// missed it cannot tell where its answers (colours and cell) end, so it is asked no more. An answer when no set is
+/// out is no set's.
 #[derive(Default)]
-pub(crate) struct Probe {
-    out: Option<(Instant, Colours, Option<Cell>)>,
+pub(crate) enum Probe {
+    #[default]
+    Idle,
+    Out(Request),
+    Stopped,
+}
+
+/// A set of questions out: when it was asked, what it heard, whether it was asked before the terminal's size last
+/// changed (its cell is then not the terminal's now, even if the size has come back: its font may have changed in
+/// between), and whether the questions are to be asked again once it is over.
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+    since: Instant,
+    colours: Colours,
+    cell: Option<CellPx>,
+    stale: bool,
     again: bool,
-    done: bool,
 }
 
 impl Probe {
     /// Whether to ask now: not while a set is out (then once when it is over), nor once one missed its deadline.
     pub(crate) fn ask(&mut self, now: Instant) -> bool {
-        self.again = self.out.is_some();
-        let ask = !self.again && !self.done;
-        self.out = self.out.or(ask.then(|| (now, Colours::default(), None)));
-        ask
-    }
-
-    /// Keeps the cell heard (width, height in pixels) for the set out.
-    pub(crate) fn hear_cell(&mut self, cell: Cell) {
-        if let Some((.., heard)) = &mut self.out {
-            *heard = Some(cell);
+        match self {
+            Probe::Idle => {
+                let colours = Colours::default();
+                *self = Probe::Out(Request { since: now, colours, cell: None, stale: false, again: false });
+                true
+            }
+            Probe::Out(request) => {
+                request.again = true;
+                false
+            }
+            Probe::Stopped => false,
         }
     }
 
-    /// Keeps a colour heard (0 the foreground, 1 the background, 2 + N palette N) for the set out.
-    pub(crate) fn hear(&mut self, slot: usize, rgb: [u8; 3]) {
-        let Some((_, colours, _)) = &mut self.out else { return };
-        let slot = match slot {
-            0 => Some(&mut colours.foreground),
-            1 => Some(&mut colours.background),
-            n => colours.palette.get_mut(n - 2),
+    /// The terminal's size changed: the cell the set out hears is not its cell now.
+    pub(crate) fn resized(&mut self) {
+        if let Probe::Out(request) = self {
+            request.stale = true;
+        }
+    }
+
+    /// Keeps what the terminal answered for the set out (palette 16 to 255 passed over).
+    pub(crate) fn hear(&mut self, answer: Answer) {
+        let Probe::Out(Request { colours, cell, .. }) = self else { return };
+        let (slot, rgb) = match answer {
+            Answer::Cell(heard) => return *cell = Some(heard),
+            Answer::Colour(Slot::Foreground, rgb) => (Some(&mut colours.foreground), rgb),
+            Answer::Colour(Slot::Background, rgb) => (Some(&mut colours.background), rgb),
+            Answer::Colour(Slot::Indexed(n), rgb) => (colours.palette.get_mut(usize::from(n)), rgb),
         };
         if let Some(slot) = slot {
             *slot = Some(rgb);
@@ -1291,138 +1287,21 @@ impl Probe {
     /// The set out is over when the device attributes' answer came (`answered`) or at its deadline at `now`:
     /// what it heard (the colours and the cell the terminal has now, none of what it did not answer), and whether
     /// the questions were asked again.
-    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, Option<Cell>, bool)> {
-        let (_, heard, cell) = self.out.filter(|(since, ..)| answered || now.duration_since(*since) >= PROBE_WAIT)?;
-        (self.out, self.done) = (None, !answered);
-        Some((heard, cell, std::mem::take(&mut self.again) && self.ask(now)))
-    }
-}
-
-/// What the start of the terminal's bytes is to the viewer: no answer about a colour or its cell (a key, then);
-/// what may begin one if more comes at once; one begun, which waits for its end; or so many bytes
-/// taken: a whole answer (the text between `ESC ]` or `ESC [` and its end), or one begun that turned out none.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Reply<'a> {
-    Key,
-    Maybe,
-    Begun,
-    Taken(usize, Option<&'a [u8]>),
-}
-
-/// The terminal's answer about a colour at the start of `bytes`. It is begun by `ESC ] 10;`, `11;` or
-/// `4;N;` (N 0 to 255); before that, what may still become such waits for more only while the terminal
-/// sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end
-/// however its bytes come, to its deadline (`late`: past it, it is dropped, and an ESC after it is a key): `rgb:`
-/// and three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then
-/// BEL or ST. The first byte that cannot go on with it ends it: what came before is dropped, and that byte and those
-/// after it are keys. The answer about its cell (`CSI 16 t`) goes the same way: begun by `ESC [ 6 ; H ;`, then W,
-/// then `t` (H and W 1 to 65535, with no 0 before them).
-pub(crate) fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply<'_> {
-    type Grammar = (fn(&[u8]) -> Result<usize, bool>, fn(&[u8]) -> (usize, bool), &'static [&'static [u8]]);
-    let (text, (head, value, ends)): (_, Grammar) = match (bytes.strip_prefix(b"\x1b]"), bytes.strip_prefix(b"\x1b[")) {
-        (Some(text), _) => (text, (head, value, &[b"\x07", b"\x1b\\"])),
-        (_, Some(text)) => (text, (cell_head, number_value, &[b"t"])),
-        _ => return Reply::Key,
-    };
-    let start = match head(text) {
-        Ok(start) => start,
-        Err(maybe) => return if maybe && !whole { Reply::Maybe } else { Reply::Key },
-    };
-    let (fits, whole) = value(text.get(start..).unwrap_or_default());
-    let (answer, at) = (text.get(..start + fits), 2 + start + fits);
-    let rest = bytes.get(at..).unwrap_or_default();
-    match ends.iter().find(|end| whole && rest.starts_with(end)) {
-        Some(end) => Reply::Taken(at + end.len(), answer),
-        None if !late && (rest.is_empty() || whole && ends.iter().any(|end| end.starts_with(rest))) => Reply::Begun,
-        None if rest.is_empty() => Reply::Taken(bytes.len(), None),
-        None => Reply::Taken(at, None),
-    }
-}
-
-/// How many bytes at the start of `text` are a colour's value as `reply` takes it, or its start; and if whole.
-fn value(text: &[u8]) -> (usize, bool) {
-    let forms: [(&[u8], usize, usize); 3] = [(b"rgba:", 4, 4), (b"rgb:", 3, 4), (b"#", 1, 12)];
-    let Some(&(form, parts, most)) = forms.iter().find(|(form, ..)| text.starts_with(form)) else {
-        return (text.iter().zip(b"rgba:").take_while(|(a, b)| a == b).count(), false);
-    };
-    let mut at = form.len();
-    for part in 1..=parts {
-        let digits = text.iter().skip(at).take(most).take_while(|b| b.is_ascii_hexdigit()).count();
-        at += digits;
-        match (digits, part == parts, text.get(at)) {
-            (1.., true, _) => return (at, most == 4 || digits % 3 == 0),
-            (1.., false, Some(b'/')) => at += 1,
-            _ => break,
+    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, Option<CellPx>, bool)> {
+        let Probe::Out(request) = *self else { return None };
+        if !answered && now.duration_since(request.since) < PROBE_WAIT {
+            return None;
         }
-    }
-    (at, false)
-}
-
-/// How many digits at the start of `text` are a number from 1 to 65535 with no 0 before it, or its start.
-fn number(text: &[u8]) -> usize {
-    let mut value = 0u32;
-    let digits = text.iter().take_while(|b| {
-        b.is_ascii_digit() && {
-            value = value * 10 + u32::from(**b - b'0');
-            (1..=65535).contains(&value)
-        }
-    });
-    digits.count()
-}
-
-/// The length of what begins an answer about the cell at the start of `text` (`6;H;`); else whether it may yet.
-fn cell_head(text: &[u8]) -> Result<usize, bool> {
-    let Some(rest) = text.strip_prefix(b"6;") else { return Err(b"6;".starts_with(text)) };
-    let digits = number(rest);
-    match (digits, rest.get(digits)) {
-        (1.., Some(b';')) => Ok(2 + digits + 1),
-        (_, None) => Err(true),
-        _ => Err(false),
+        *self = if answered { Probe::Idle } else { Probe::Stopped };
+        Some((request.colours, request.cell.filter(|_| !request.stale), request.again && self.ask(now)))
     }
 }
 
-/// How many bytes at the start of `text` are a number as `reply` takes it (the cell's width), and if whole.
-fn number_value(text: &[u8]) -> (usize, bool) {
-    let digits = number(text);
-    (digits, digits > 0)
-}
-
-/// The length of what begins an answer at the start of `text`; else whether it may yet.
-fn head(text: &[u8]) -> Result<usize, bool> {
-    const HEADS: [&[u8]; 3] = [b"10;", b"11;", b"4;"];
-    let Some(rest) = text.strip_prefix(b"4;") else {
-        return HEADS
-            .iter()
-            .take(2)
-            .find(|head| text.starts_with(head))
-            .map(|head| head.len())
-            .ok_or_else(|| HEADS.iter().any(|head| head.starts_with(text)));
-    };
-    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    let number = std::str::from_utf8(rest.get(..digits).unwrap_or_default()).ok().and_then(|n| n.parse::<u8>().ok());
-    match (number.filter(|_| digits <= 3), rest.get(digits)) {
-        (Some(_), Some(b';')) => Ok(2 + digits + 1),
-        (number, None) => Err(digits == 0 || number.is_some()),
-        _ => Err(false),
-    }
-}
-
-/// Whether `bytes` begin with the terminal's own words: an answer about a colour (or what may become one), or a
-/// report (the device attributes, its theme, a mode, its keys' flags, its window's focus, the mouse).
+/// Whether `bytes` begin with the terminal's own words: an answer (or what may become one), or a report.
 fn reported(bytes: &[u8], whole: bool) -> bool {
-    let report =
-        |name: &str| ["terminal:", "theme:", "mode:", "keys:", "focus:", "mouse:"].iter().any(|r| name.starts_with(r));
-    reply(bytes, whole, false) != Reply::Key
-        || unended(bytes).is_some()
-        || keys::next(bytes, whole).is_some_and(|(_, name, _)| report(&name))
-}
-
-/// The length of a report of the terminal's (`ESC [ ?` or `ESC [ <`, then parameters) at the start of `bytes` that
-/// has not ended: none came yet that ends it, or the next byte cannot go on with it.
-fn unended(bytes: &[u8]) -> Option<usize> {
-    let rest = bytes.strip_prefix(b"\x1b[?").or_else(|| bytes.strip_prefix(b"\x1b[<"))?;
-    let length = 3 + rest.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
-    (!bytes.get(length).is_some_and(|b| (0x40..0x7f).contains(b))).then_some(length)
+    keys::reply(bytes, whole, false) != Reply::Key
+        || keys::unended(bytes).is_some()
+        || matches!(keys::next(bytes, whole), Some((_, Input::Report(_))))
 }
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to
@@ -1460,13 +1339,15 @@ impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)
-    fn read(&mut self, directory: &Path, seen: Stamp, held: bool) {
+    fn read(&mut self, seen: Stamp, held: bool) {
         if self.seen == Some(seen) {
             return;
         }
-        let colours = self.colours.clone();
-        let new = Pane { seen: Some(seen), looked: self.looked, asked: self.asked.clone(), colours, ..Pane::default() };
+        let (path, folder, looked, asked, colours) =
+            (self.path.clone(), self.folder, self.looked, self.asked.clone(), self.colours);
+        let new = Pane { path, folder, seen: Some(seen), looked, asked, colours, ..Pane::default() };
         let last = std::mem::replace(self, new);
+        let directory = &last.path;
         let fact = |name: &str, most: u64| text(&directory.join(name), most);
         let numbers = |text: &str| {
             text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()

@@ -5,7 +5,8 @@
 //! the program of a pane with a terminal.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Colours, Out, SIZE_MAX, TERM, Term, colour, files};
+use crate::term::files::{self, Ctl};
+use crate::term::{CellPx, Out, SIZE_MAX, TERM, Term};
 use crate::{Failed, plain, replace};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -122,8 +123,8 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
 
 /// A pty's size: in cells, and in pixels by the cell (width, height) of the terminal a viewer shows the
 /// pane on, as the emulator tells a program that asks (0 when not known; at most what a winsize holds).
-fn winsize(cols: u16, rows: u16, cell: Option<(u16, u16)>) -> Winsize {
-    let (w, h) = cell.unwrap_or_default();
+fn winsize(cols: u16, rows: u16, cell: Option<CellPx>) -> Winsize {
+    let CellPx { w, h } = cell.unwrap_or(CellPx { w: 0, h: 0 });
     let (xpixel, ypixel) = (cols.saturating_mul(w), rows.saturating_mul(h));
     Winsize { cols, rows, xpixel, ypixel }
 }
@@ -380,43 +381,21 @@ impl Holder {
     }
 
     fn command(&mut self, line: &str) -> Result<(), String> {
-        let mut words = line.split_whitespace();
-        match words.next() {
-            // Anyone may have something noticed: the words after `notify`, as a program's own notice.
-            Some("notify") => self.term.notice(line.trim_start().strip_prefix("notify").unwrap_or_default().trim()),
-            Some("kill") => match (words.next(), words.next()) {
-                // Closing the master is the hangup. What the program and its
-                // children do about it is theirs to decide.
-                (None, _) => {
-                    self.pty = None;
-                    return Ok(());
-                }
-                // A signal goes to the group the program leads. (The holder has not seen it end: while any
-                // member of the group lives its number is not given out again.)
-                (Some(number), None) => {
-                    let signal = number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?;
-                    return sys::signal_to(-self.program, signal).map_err(|e| e.to_string());
-                }
-                _ => return Err("kill takes one SIGNAL, a number, or none".into()),
-            },
-            Some("resize") => {
-                // (With the size of a cell in pixels of the viewer's terminal, when it knows it: else none is known.
-                // A number is its digits, with no sign or 0 before them. A cell is cut to what the pty's size in pixels
-                // holds, so that what a program is told agrees everywhere.)
-                let number = |word: &str| if word.starts_with(['+', '0']) { 0 } else { word.parse().unwrap_or(0) };
-                let numbers: Vec<u16> = words.map(number).collect();
-                let (cols, rows, cell) = match numbers[..] {
-                    [cols @ 1..=500, rows @ 1..=500] => (cols, rows, None),
-                    [cols @ 1..=500, rows @ 1..=500, w @ 1..=u16::MAX, h @ 1..=u16::MAX] => {
-                        (cols, rows, Some((w.min(u16::MAX / cols), h.min(u16::MAX / rows))))
-                    }
-                    _ => {
-                        return Err(
-                            "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none"
-                                .into(),
-                        );
-                    }
-                };
+        match line.parse::<Ctl>()? {
+            // Anyone may have something noticed, as a program's own notice.
+            Ctl::Notify(text) => self.term.notice(&text),
+            // Closing the master is the hangup. What the program and its
+            // children do about it is theirs to decide.
+            Ctl::Kill(None) => {
+                self.pty = None;
+                return Ok(());
+            }
+            // A signal goes to the group the program leads. (The holder has not seen it end: while any
+            // member of the group lives its number is not given out again.)
+            Ctl::Kill(Some(signal)) => return sys::signal_to(-self.program, signal).map_err(|e| e.to_string()),
+            Ctl::Resize { cols, rows, cell } => {
+                // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
+                let cell = cell.map(|CellPx { w, h }| CellPx { w: w.min(u16::MAX / cols), h: h.min(u16::MAX / rows) });
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
@@ -425,27 +404,11 @@ impl Holder {
                 };
                 sys::set_winsize(master, winsize(cols, rows, cell)).map_err(|e| e.to_string())?;
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
-                self.term.told().cell = cell.map(|(w, h)| (usize::from(w), usize::from(h)));
+                self.term.told().cell = cell;
                 self.term.resize(usize::from(cols), usize::from(rows));
             }
             // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
-            Some("colours") => {
-                let told = |word: &str| match word {
-                    "-" => Some(None),
-                    _ => Some(Some(colour(word).filter(|_| word.len() == 7 && word.starts_with('#'))?)),
-                };
-                let wrong = || "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -".to_string();
-                let given: Vec<_> = words.map(told).collect::<Option<_>>().ok_or_else(wrong)?;
-                let [foreground, background, palette @ ..] = &given[..] else { return Err(wrong()) };
-                let palette = palette.try_into().map_err(|_| wrong())?;
-                self.term.tell_colours(Colours { foreground: *foreground, background: *background, palette });
-            }
-            _ => {
-                return Err(
-                    "not a command (kill [SIGNAL], resize COLS ROWS [CELLW CELLH], colours FG BG C0..C15, notify TEXT)"
-                        .into(),
-                );
-            }
+            Ctl::Colours(colours) => self.term.tell_colours(colours),
         }
         self.collect(READ_BUDGET);
         Ok(())

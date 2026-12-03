@@ -238,10 +238,17 @@ pub fn lines(kept: &mut Vec<u8>, read: &[u8], most: usize) -> Vec<Option<String>
 /// a key goes down with it. (In the kitty protocol's forms a terminal tells of a key let go too, and of
 /// Shift or Ctrl by itself: those are no key going down.) None while more bytes are needed to tell; with
 /// `whole`, no more are coming. For a program that has a key of its own on a terminal whose other keys
-/// are a pane's: koh, which leaves a session by one.
+/// are a pane's: koh, which leaves a session by one. (The terminal's words are no key: its mouse and its window's
+/// focus no key going down, any other a sequence that is no key.)
 pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
-    let (length, name, event) = keys::next(bytes, whole)?;
-    Some((length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone)))
+    Some(match keys::next(bytes, whole)? {
+        (length, keys::Input::Key(name, event)) => {
+            (length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone))
+        }
+        (length, keys::Input::Report(report)) => {
+            (length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_)))
+        }
+    })
 }
 
 /// Which run a pane's folder is of: the number in its `run`, 128 random bits its holder wrote there once, as
