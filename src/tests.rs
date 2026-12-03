@@ -566,11 +566,11 @@ mod input_prop {
                 if fin && let Some(ran) = v.hook.as_mut() {
                     scripts.extend(ran.drain(..).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()));
                 }
-                if !v.waiting() && !v.carry.is_empty() {
+                if !View::WAITING(v) && !v.carry.is_empty() {
                     v.keys(n.duration_since(h) >= ESCAPE_WAIT, || n);
                     loop {
                         match self.fifo.read(&mut buf) {
-                            Ok(0) => break,
+                            Ok(0) => panic!("unexpected EOF draining pane FIFO"),
                             Ok(k) => pane.extend_from_slice(&buf[..k]),
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -604,7 +604,7 @@ mod input_prop {
                     }
                 }
             }
-            while view.waiting() {
+            while View::WAITING(&view) {
                 pump(&mut view, &mut pane, &mut scripts, heard, now, true);
             }
             let asks = rx.try_iter().collect::<String>().matches("\x1b[16t\x1b[c").count();
@@ -908,9 +908,11 @@ mod input_prop {
         resized: bool,
         reask: bool,
     }
+    fn theme(rng: &mut Rng) -> Step {
+        feed(if rng.bool() { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" })
+    }
     fn gen_round(rng: &mut Rng, mode: usize) -> Round {
         let mut r = Round::default();
-        let theme = |rng: &mut Rng| feed(if rng.bool() { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" });
         for _ in 0..(2 + rng.pick(5)) {
             match rng.pick(if mode == 2 { 3 } else { 5 }) {
                 0 => r.steps.push(feed(&gen_colour(rng, Some(&mut r.colours)).0)),
@@ -945,7 +947,6 @@ mod input_prop {
     fn prop_probe_lifecycle_and_deadline_vs_late_da() {
         let mut bench = Bench::new("probe");
         let seed0 = knob("FUX_PROP_SEED", 0) ^ 0x90be_11fe_0000_0003;
-        let theme = |rng: &mut Rng| feed(if rng.bool() { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" });
         for case in 0..knob("FUX_PROP_CASES", 400) {
             let seed = seed0.wrapping_add(case);
             let mut rng = Rng(seed);
