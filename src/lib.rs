@@ -347,9 +347,10 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     std::env::set_current_dir(dir).map_err(fail)?;
     run_of(Path::new(".")).ok_or(format!("{}: not a pane: it has no `run`", Path::new(dir).display()))?;
     let lock = sys::open(".", false).and_then(|lock| lock.lock_shared().map(|()| lock)).map_err(fail)?;
-    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, and the
-    // last screen after them, before its lock went. With neither, the pane is lost; and so it is at an odd
-    // `generation`, a round that never ended, whatever its `state` says.
+    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, `state`
+    // after the last screen write was attempted, before its lock went. With neither (also when the holder
+    // could not open its last round), the pane is lost; and so it is at an odd `generation`, a round that
+    // never ended, whatever its `state` says.
     let fact = |name: &str| text(Path::new(name), 64).trim_end().to_string();
     let (pid, state, generation) = (fact("pid"), fact("state"), fact("generation"));
     drop(lock);

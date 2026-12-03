@@ -58,7 +58,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `holder` | f | holder | Once, after `generation` | Folder | Decimal pid, then `\n` | The holder's process, for `lib/here`. Never signal it |
 | `run` | f | holder | Once, after `holder` | Folder | 32 lowercase hex digits, then `\n`; its mtime is the pane's birth | Which run this folder is. The same `run` before and after a read means the same folder. Tabs are shown in birth order, then by name **(chosen)** |
 | `pid` | f | holder | Once, after the spawn | Folder | Decimal, then `\n` | The program, which leads its own session and group, for `lib/here`; signal it through `ctl`. No: not recorded (`log` says why) |
-| `state` | f | holder, in a round | At an outcome | Changes only from `hungup` to a final word | `hungup` · `exited N` · `killed N` · `lost E` (the wait failed) | Probe the lock first. Free and a final word: how it ended. Free and none, or `hungup`: lost. Held and none: it runs. Held and `hungup`: it runs, hung up |
+| `state` | f | holder, tried after the rest of a round (the last screen is surely there only at an even `generation` after it; no round opened, no final word) | At an outcome | Changes only from `hungup` to a final word | `hungup` · `exited N` · `killed N` · `lost E` (the wait failed) | Probe the lock first. Free and a final word: how it ended. Free and none, or `hungup`: lost. Held and none: it runs. Held and `hungup`: it runs, hung up |
 | `size` `modes` `title` `cwd` `notice` `clipboard` | f | holder, in a round | When changed (`clipboard`: at each OSC 52) | Folder | `COLS ROWS` (1–500) · mode words, `mouseN`, `keysN` · one line · absolute path (OSC 7, this host only) · `N[ WORDS]` (no words: a bell) · the bytes copied | No `title`, `cwd` or `notice`: none yet. `cwd` is removed when the program names another host |
 | `marks`, `marks.dropped` | f | holder, in a round | When changed | Folder | `LINE BYTE prompt\|command\|output\|end[ CODE]`, where LINE counts from the pane's first line ever · decimal | Line n of `marks` is mark number `marks.dropped` + n |
 | `history` | f, stream | holder, while odd | Rows that scroll off are appended; a resize never takes rows back | Folder | Text lines; a line longer than 8 MiB is ended there, and `log` says so | The text above `history.1`'s lines and above the screen |
@@ -80,9 +80,9 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 7. It writes `pid`, then tries the first round, which ends at `generation` = 2. The holder prints its line once the first round has been tried; a failed first round is retried like any round. `fux start` then prints the folder's path. `fux start` exits with the holder's code.
 
 **3.2 Round** (the holder)
-1. Make `generation` odd.
+1. Make `generation` odd. If this fails, nothing else of the round is written. In the last round that means no final `state`, `generation` may stay at the even value before, and there may be no `log` line: `fux wait` says `state lost`.
 2. Append to `history` the rows that scrolled off. If it passed 4 MiB, rotate it.
-3. Rename each changed file into place, in this order: `title marks marks.dropped size modes state`, then the screen files (fill `alt/` before `shown` turns to it), then `shown`, then remove a left `alt/`, then `clipboard cwd notice`. In the last round, after the program's end, also remove `in` and `ctl` **(chosen)**.
+3. Rename each changed file into place, in this order: `title marks marks.dropped size modes`, then the screen files (fill `alt/` before `shown` turns to it), then `shown`, then remove a left `alt/`, then `clipboard cwd notice`, then try `state`, even if an earlier write of the round failed (that write can fail too). In the last round, after the program's end, also remove `in` and `ctl` **(chosen)**.
 4. Make `generation` even only if every write succeeded. Otherwise it stays odd, and the holder tries again within 2 s. The last round is not tried again: a holder whose last round fails exits, and readers see it as at a death (§3.5).
 
 **3.3 Committed read** (`lib/text`, `fux wait`'s readers, and any script)

@@ -460,14 +460,33 @@ impl Holder {
     /// `generation` is even, last of all (after a round that failed it stays odd until a later
     /// one ends well). `ended` is what became of the program (`exited CODE`, `killed SIGNAL`), once
     /// it has ended: the `state` file, which until then is absent, or `hungup` once the pty is closed.
+    /// `state` is tried after the rest of the round, even one that failed: the last screen is surely there
+    /// only when `generation` is even after it. Once the round is open, a failed write leaves it odd and
+    /// `log` says why. A round that cannot be opened writes no `state`, and maybe no `log` line.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
         // (Nothing is changed while `generation` says the files agree.)
         self.turn(true)?;
-        self.write(ended)?;
+        let wrote = self.write();
+        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n").into_bytes());
+        if let Some(bytes) = state.as_deref().filter(|_| self.written.get("state") != Some(&state)) {
+            // (When both fail, both are said.)
+            match (&wrote, replace("state", bytes)) {
+                (Err(e), Err(state)) => return Err(io::Error::new(e.kind(), format!("{e}; and `state`: {state}"))),
+                (_, stated) => stated?,
+            }
+            self.written.insert("state", state);
+        }
+        wrote?;
+        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
+        if ended.is_some() {
+            for fifo in ["in", "ctl"] {
+                fs::remove_file(fifo).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+            }
+        }
         self.turn(false)
     }
 
-    fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
+    fn write(&mut self) -> io::Result<()> {
         // What history a round before could not write is tried first. While some is owed, the rest of what
         // the emulator made waits in it, and the round fails once every other write has been tried.
         let owed = self.history();
@@ -476,15 +495,12 @@ impl Holder {
         let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));
-        // No `state` until there is an outcome: the hangup, then the program's end.
-        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n"));
         let pane = [
             ("title", title),
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
             ("size", Some(format!("{} {}\n", screen.cols(), screen.rows()))),
             ("modes", Some(files::modes(term) + "\n")),
-            ("state", state),
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
@@ -551,13 +567,7 @@ impl Holder {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
         }
-        owed.and_then(|()| self.history())?;
-        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
-        if ended.is_some() {
-            write("in", None)?;
-            write("ctl", None)?;
-        }
-        Ok(())
+        owed.and_then(|()| self.history())
     }
 }
 
