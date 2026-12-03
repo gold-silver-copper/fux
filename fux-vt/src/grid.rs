@@ -97,6 +97,11 @@ impl Cell {
         matches!(self.glyph, Glyph::WideTail | Glyph::Narrow(Text::Char([b' ', 0, 0, 0])))
     }
 
+    /// Its text is in its row's (a cluster).
+    pub fn is_cluster(&self) -> bool {
+        matches!(self.glyph, Glyph::Narrow(Text::Cluster(..)) | Glyph::Wide(Text::Cluster(..)))
+    }
+
     /// The first column of a wide character.
     pub fn is_wide(&self) -> bool {
         matches!(self.glyph, Glyph::Wide(_))
@@ -279,9 +284,9 @@ impl Row {
             Glyph::Narrow(Text::Cluster(_, len)) | Glyph::Wide(Text::Cluster(_, len)) => usize::from(len),
             _ => 0,
         });
-        match first.len() == text.len()
-            || (text.len() <= CLUSTER_MAX && live.sum::<usize>() + text.len() <= row_text_max())
-        {
+        // (What the row's text has room for after all it has, dead text too, fits: no cell is looked at.)
+        let fits = |live: usize| text.len() <= CLUSTER_MAX && live + text.len() <= row_text_max();
+        match first.len() == text.len() || fits(self.text.len()) || fits(live.sum()) {
             true => (text, wide),
             false => (first, width(first) == 2),
         }
@@ -458,7 +463,8 @@ impl Grid {
     pub fn empty(&mut self, row: usize, used: usize, blank: Cell) {
         if let Some(row) = self.rows.get_mut(row) {
             row.fill(0..used, blank.style);
-            (row.continues, row.gaps) = (false, Vec::new());
+            row.continues = false;
+            row.gaps.clear();
             row.text.clear();
         }
     }

@@ -13,6 +13,7 @@ use crate::term::{
 use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, stamp, text};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -937,17 +938,18 @@ impl View {
             }
             for y in 0..h {
                 for x in 0..w {
-                    let mut cell = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
+                    let here = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
                     // Half a wide character at the terminal's edge is drawn as a blank.
                     let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail);
-                    cell = if cut { blank(cell.style) } else { cell };
+                    let mut cell = if cut { blank(here.style) } else { here };
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
-                    let first = x - usize::from(cell.width == Width::Tail && x > 0);
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
-                    if let Some(whole) =
-                        pane.screen.cell_at(y, first).filter(|c| spill(c.text) > 0 && self.joins.is_none())
-                        && first + 1 + usize::from(whole.width == Width::Two) + spill(whole.text) > w
+                    let first = x - usize::from(cell.width == Width::Tail && x > 0);
+                    let whole = || if first == x { Some(here) } else { pane.screen.cell_at(y, first) };
+                    if let Some(whole) = whole().filter(|_| self.joins.is_none())
+                        && let spill @ 1.. = spill(whole.text)
+                        && first + 1 + usize::from(whole.width == Width::Two) + spill > w
                     {
                         cell = CellRef { text: "?", width: Width::One, ..cell };
                     }
@@ -1056,10 +1058,10 @@ impl View {
                 link = None;
             }
             if let Some(uri) = want.filter(|_| link.is_none()) {
-                out.push_str(&format!("\x1b]8;;{uri}\x1b\\"));
+                let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
                 link = Some((uri, y));
             }
-            let place = format!("\x1b[{};{}H", y + 1, x + 1);
+            let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
             // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
             // so is what follows it: your terminal's idea of a character's columns, or of what joins
             // what, may not be fux's.
@@ -1067,7 +1069,7 @@ impl View {
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
             if at != Some(i) || !ascii || x == 0 {
-                out.push_str(&place);
+                place(&mut out);
             }
             if style != Some(new.style) {
                 new.style.sgr(&mut out);
@@ -1080,7 +1082,7 @@ impl View {
             // drawn over two blanks; the cells one may come out over are sent after it.
             if new.width == Width::Two && !plain(&new.text) {
                 out.push_str("  ");
-                out.push_str(&place);
+                place(&mut out);
             }
             out.push_str(&new.text);
             again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
@@ -1157,9 +1159,9 @@ impl Drawn {
     }
 }
 
-/// How many columns more than fux gives it another terminal may give a character.
+/// How many columns more than fux gives it another terminal may give a character (none to one of ASCII).
 fn spill(text: &str) -> usize {
-    spread(text).saturating_sub(width(text))
+    if text.len() <= 1 { 0 } else { spread(text).saturating_sub(width(text)) }
 }
 
 /// Puts cells on a row from column `x`, at most `room` of them and none past

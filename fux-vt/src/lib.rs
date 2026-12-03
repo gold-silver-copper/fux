@@ -782,15 +782,19 @@ impl Term {
         Term::sized(cols, rows, true)
     }
 
-    /// With no `wrap` (a reader's) it has one column more, also past the widest: there a longer line ends, cut off.
+    /// With no `wrap` (a reader's) it has one column more, also past the widest: there a longer line ends, cut off;
+    /// and no alternate screen (its text never asks for it).
     pub(crate) fn sized(cols: usize, rows: usize, wrap: bool) -> Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
-        let grid = Grid::new(cols, Vec::new(), rows, Cell::blank(Style::default()));
-        let buffer = Buffer { grid, saved: Cursor::default(), keys: (0, Vec::new()) };
+        let buffer = |rows| Buffer {
+            grid: Grid::new(cols, Vec::new(), rows, Cell::blank(Style::default())),
+            saved: Cursor::default(),
+            keys: (0, Vec::new()),
+        };
         Term {
             screen: Screen {
-                main: buffer.clone(),
-                alt: buffer,
+                main: buffer(rows),
+                alt: buffer(if wrap { rows } else { 0 }),
                 which: Which::Main,
                 cursor: Cursor::default(),
                 cursor_shown: true,

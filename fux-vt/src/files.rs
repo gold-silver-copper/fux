@@ -76,6 +76,7 @@ impl Shown {
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells, looks and links.
 pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     let mut term = Term::sized(cols, styled.lines().count(), false);
+    let mut bytes = String::new();
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
         // A row's links are kept if each is ended before the next opens and in its row, and they are
         // within its bound (the terminal reads their targets as it reads a program's), else dropped.
@@ -83,8 +84,10 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
             (text, true) => text,
             _ => read_row(line, false).0,
         };
-        term.feed(format!("\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1).as_bytes());
-        term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols()).as_bytes());
+        bytes.clear();
+        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1);
+        let _ = write!(bytes, "\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols());
+        term.feed(bytes.as_bytes());
     }
     if cols > 0 {
         let (cols, rows) = (term.screen.cols().saturating_sub(1), term.screen.rows());

@@ -3,7 +3,6 @@
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
 use crate::{Cursor, CursorShape, Links, Modes, Style, Term, Which, with_next};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
@@ -138,13 +137,16 @@ impl Term {
     /// touched: no row is printed past the terminal's edge, so none scrolls it. A `sent` of another size, or of
     /// a screen of another height, is told as one of which nothing is known.
     pub fn frame(&self, sent: &mut Frame, size: (usize, usize)) -> Vec<u8> {
-        let (screen, mut out) = (&self.screen, String::new());
+        // (All of it in one synchronized update, ended below: none, if nothing is in it.)
+        let (screen, mut out) = (&self.screen, String::from("\x1b[?2026h"));
         let (grid, links, (cols, rows)) = (&screen.buffer().grid, &screen.links, size);
-        let was = sent.0.take().filter(|was| was.size == size && was.rows.len() == grid.len());
+        let mut was = sent.0.take().filter(|was| was.size == size && was.height == grid.len());
         let mut style = None;
         for (y, row) in grid.iter().enumerate().take(rows) {
-            if was.as_ref().is_some_and(|was| was.rows.get(y).is_some_and(|old| same(old, &was.links, row, links))) {
-                continue;
+            match was.as_mut().and_then(|was| was.rows.get_mut(y)) {
+                Some(old) if same(old, row, links) => continue,
+                Some(old) => *old = Shot::of(row, links),
+                None => {}
             }
             let style = style.get_or_insert_with(|| {
                 out.push_str("\x1b[m");
@@ -157,7 +159,10 @@ impl Term {
             let odd = print(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
             if end < cols {
                 pen(style, Style::default(), &mut out);
-                let _ = write!(out, "{}\x1b[K", if odd { format!("\x1b[{}G", end + 1) } else { String::new() });
+                if odd {
+                    let _ = write!(out, "\x1b[{}G", end + 1);
+                }
+                out.push_str("\x1b[K");
             }
         }
         for y in (grid.len()..rows).filter(|_| was.is_none()) {
@@ -180,8 +185,9 @@ impl Term {
             }
         }
         if old.map(|old| old.mouse) != Some(modes.mouse) {
-            let off = old.map_or(vec![9, 1000, 1002, 1003], |old| old.mouse.number().into_iter().collect());
-            off.iter().for_each(|mode| _ = write!(out, "\x1b[?{mode}l"));
+            let off =
+                old.map_or([Some(9), Some(1000), Some(1002), Some(1003)], |old| [old.mouse.number(), None, None, None]);
+            off.iter().flatten().for_each(|mode| _ = write!(out, "\x1b[?{mode}l"));
             if let Some(mode) = modes.mouse.number() {
                 let _ = write!(out, "\x1b[?{mode}h");
             }
@@ -202,22 +208,17 @@ impl Term {
         if style.is_some() || was.as_ref().map(|was| was.cursor) != Some(cursor) {
             let _ = write!(out, "\x1b[{};{}H", cursor.0 + 1, cursor.1 + 1);
         }
-        // (The rows as they were sent, if none was printed.)
-        let (rows, links) = match was.filter(|_| style.is_none()) {
-            Some(was) => (was.rows, was.links),
-            None => {
-                let mut kept = BTreeMap::new();
-                for cell in grid.iter().flat_map(|row| row.cells()).filter(|cell| cell.link != 0) {
-                    kept.entry(cell.link).or_insert_with(|| links.get(cell.link).map(Box::from));
-                }
-                (grid.to_vec(), kept)
-            }
+        // (The rows shown as they were sent: those printed are as they are now.)
+        let rows = match was {
+            Some(was) => was.rows,
+            None => grid.iter().take(rows).map(|row| Shot::of(row, links)).collect(),
         };
-        sent.0 = Some(Sent { rows, links, size, cursor, look, modes });
-        match out.is_empty() {
-            true => Vec::new(),
-            false => format!("\x1b[?2026h{out}\x1b[?2026l").into_bytes(),
+        sent.0 = Some(Sent { rows, height: grid.len(), size, cursor, look, modes });
+        if out.len() == "\x1b[?2026h".len() {
+            return Vec::new();
         }
+        out.push_str("\x1b[?2026l");
+        out.into_bytes()
     }
 
     /// Each tab stop left of the right edge, set or cleared.
@@ -234,25 +235,44 @@ impl Term {
 #[derive(Clone, Default)]
 pub struct Frame(Option<Sent>);
 
-/// The rows, with the targets of their links, the terminal's size, the cursor's place, whether it is shown and its
-/// shape, and the modes.
+/// The rows shown, each with the targets of its links; how many rows the screen had, the terminal's size, the
+/// cursor's place, whether it is shown and its shape, and the modes.
 #[derive(Clone)]
 struct Sent {
-    rows: Vec<Row>,
-    links: BTreeMap<u16, Option<Box<str>>>,
+    rows: Vec<Shot>,
+    height: usize,
     size: (usize, usize),
     cursor: (usize, usize),
     look: (bool, CursorShape),
     modes: Modes,
 }
 
-/// Whether row `old`, its links' targets being `was`, shows as `row` does with `links`.
-fn same(old: &Row, was: &BTreeMap<u16, Option<Box<str>>>, row: &Row, links: &Links) -> bool {
+/// A row as it was sent, and the targets its links had then.
+#[derive(Clone)]
+struct Shot(Row, Vec<(u16, Box<str>)>);
+
+impl Shot {
+    fn of(row: &Row, links: &Links) -> Shot {
+        let mut targets: Vec<(u16, Box<str>)> = Vec::new();
+        for id in row.cells().iter().map(|cell| cell.link).filter(|id| *id != 0) {
+            if let Some(uri) = links.get(id).filter(|_| targets.iter().all(|(kept, _)| *kept != id)) {
+                targets.push((id, uri.into()));
+            }
+        }
+        Shot(row.clone(), targets)
+    }
+}
+
+/// Whether row `old`, as it was sent, shows as `row` does with `links`.
+fn same(Shot(old, was): &Shot, row: &Row, links: &Links) -> bool {
+    let target = |id: u16| was.iter().find(|(kept, _)| *kept == id).map(|(_, uri)| &**uri);
     let (cells, olds) = (row.cells(), old.cells());
-    let target = |old: &Cell| was.get(&old.link).and_then(Option::as_deref);
+    // (A cell of one character and no link is the same as an equal one, wherever its row keeps clusters.)
     cells.len() == olds.len()
-        && (0..cells.len()).all(|x| row.cell(x) == old.cell(x))
-        && cells.iter().zip(olds).all(|(cell, old)| links.get(cell.link) == target(old))
+        && cells.iter().zip(olds).enumerate().all(|(x, (cell, was))| {
+            (cell == was && cell.link == 0 && !cell.is_cluster())
+                || (row.cell(x) == old.cell(x) && links.get(cell.link) == target(was.link))
+        })
 }
 
 /// The rows of a screen, cleared first, each from its first column: a row that the next goes on from is
