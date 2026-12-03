@@ -949,8 +949,9 @@ impl View {
             pane.read(seen, held);
             // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
             // may have another's, of the same size: it is asked all the same), once each time that is another.
+            // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
             let resize = Ctl::Resize { cols: size.cols, rows: size.rows, cell };
-            if pane.asked.as_ref() != Some(&resize) {
+            if size.cols > 0 && size.rows > 0 && pane.asked.as_ref() != Some(&resize) {
                 if order(&directory, &resize) {
                     pane.asked = Some(resize);
                 } else if held {
@@ -968,7 +969,7 @@ impl View {
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
                     let first = x - usize::from(cell.width == Width::Tail && x > 0);
                     if self.joins.is_none()
-                        && let Some(whole) = if first == x { Some(here) } else { pane.screen.cell_at(y, first) }
+                        && let Some(whole) = if first == x { Some(cell) } else { pane.screen.cell_at(y, first) }
                         && let spill @ 1.. = spill(whole.text)
                         && first + 1 + usize::from(whole.width == Width::Two) + spill > w
                     {
