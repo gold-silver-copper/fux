@@ -82,13 +82,12 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
         // A row's links are kept if each is ended before the next opens and in its row, and they are
         // within its bound (the terminal reads their targets as it reads a program's), else dropped.
+        let text = match read_row(line, true) {
+            (text, true) => text,
+            _ => read_row(line, false).0,
+        };
         bytes.clear();
-        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\", row + 1);
-        let start = bytes.len();
-        if !read_row(line, true, &mut bytes) {
-            bytes.truncate(start);
-            read_row(line, false, &mut bytes);
-        }
+        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1);
         let _ = write!(bytes, "\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols());
         term.feed(bytes.as_bytes());
     }
@@ -99,11 +98,11 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     term.screen
 }
 
-/// Adds a row of `screen.styled` to `text` as text for a terminal to read, and says whether its links are as the
-/// holder writes them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. The rows are text,
-/// colours and (`links`, else dropped) links: anything else in a file of someone's own making is shown as `?`.
-fn read_row(line: &str, links: bool, text: &mut String) -> bool {
-    let (mut open, mut canonical, mut markup) = (false, true, 0);
+/// A row of `screen.styled` as text for a terminal to read, and whether its links are as the holder writes
+/// them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. The rows are text, colours
+/// and (`links`, else dropped) links: anything else in a file of someone's own making is shown as `?`.
+fn read_row(line: &str, links: bool) -> (String, bool) {
+    let (mut text, mut open, mut canonical, mut markup) = (String::with_capacity(line.len()), false, true, 0);
     let (mut rest, mut previous, mut has_text) = (line, "", false);
     while let Some(at) = rest.find(|c: char| c.is_control()) {
         let (before, after) = rest.split_at(at);
@@ -137,12 +136,13 @@ fn read_row(line: &str, links: bool, text: &mut String) -> bool {
         rest = after.get(length..).unwrap_or_default();
     }
     text.push_str(rest);
-    canonical && !open && markup <= LINKS_ROW_MAX
+    (text, canonical && !open && markup <= LINKS_ROW_MAX)
 }
 
 impl Modes {
     /// The modes `words` says (a reader's side of `modes`): of the mouse reports, as `modes` spells them, the first
-    /// of `MouseMode::ALL` (whose numbers go up), whatever their order; of the keyboard flags, the first.
+    /// of `MouseMode::ALL` (whose numbers go up), whatever their order; of the keyboard flags, the first parseable
+    /// `keys` value.
     pub fn parse(words: &str) -> Modes {
         let (mut modes, mut mouse, mut keys) = (Modes::default(), None, None);
         for word in words.split_whitespace() {
