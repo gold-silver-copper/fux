@@ -2327,7 +2327,16 @@ impl Fake {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            (&self.master).write_all(part.as_bytes()).unwrap();
+            // (A pty takes so much at a time, macOS's about 1 KiB: the rest when the viewer has read it.)
+            let mut rest = part.as_bytes();
+            while !rest.is_empty() {
+                use std::os::fd::AsFd;
+                let _ = fuxix::wait([(Some(self.master.as_fd()), fuxix::POLLOUT)], 1000);
+                match (&self.master).write(rest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    written => rest = &rest[written.unwrap()..],
+                }
+            }
         }
     }
 
