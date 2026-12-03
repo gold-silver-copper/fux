@@ -285,8 +285,8 @@ impl Row {
             _ => 0,
         });
         // (What the row's text has room for after all it has, dead text too, fits: no cell is looked at.)
-        let fits = |live: usize| text.len() <= CLUSTER_MAX && live + text.len() <= row_text_max();
-        match first.len() == text.len() || fits(self.text.len()) || fits(live.sum()) {
+        let fits = |live: usize| live + text.len() <= row_text_max();
+        match first.len() == text.len() || text.len() <= CLUSTER_MAX && (fits(self.text.len()) || fits(live.sum())) {
             true => (text, wide),
             false => (first, width(first) == 2),
         }

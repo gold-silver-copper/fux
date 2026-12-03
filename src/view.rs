@@ -596,7 +596,7 @@ impl View {
                     }
                 }
                 // The kitty protocol's flags in force on the terminal: from here on its keys come so.
-                Input::Report(Report::Keys(flags)) => self.kitty = flags & 1 != 0,
+                Input::Report(Report::Keys(kitty)) => self.kitty = kitty,
                 // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
                 Input::Report(Report::Theme) => self.ask(),
                 // (Any other report, or one cut short that a key ended, is no key either.)
@@ -946,8 +946,8 @@ impl View {
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
                     let first = x - usize::from(cell.width == Width::Tail && x > 0);
-                    let whole = || if first == x { Some(here) } else { pane.screen.cell_at(y, first) };
-                    if let Some(whole) = whole().filter(|_| self.joins.is_none())
+                    if self.joins.is_none()
+                        && let Some(whole) = if first == x { Some(here) } else { pane.screen.cell_at(y, first) }
                         && let spill @ 1.. = spill(whole.text)
                         && first + 1 + usize::from(whole.width == Width::Two) + spill > w
                     {
@@ -1225,18 +1225,15 @@ pub(crate) struct Request {
 impl Probe {
     /// Whether to ask now: not while a set is out (then once when it is over), nor once one missed its deadline.
     pub(crate) fn ask(&mut self, now: Instant) -> bool {
-        match self {
-            Probe::Idle => {
-                let colours = Colours::default();
-                *self = Probe::Out(Request { since: now, colours, cell: None, stale: false, again: false });
-                true
-            }
-            Probe::Out(request) => {
-                request.again = true;
-                false
-            }
-            Probe::Stopped => false,
+        if let Probe::Out(request) = self {
+            request.again = true;
         }
+        let idle = matches!(self, Probe::Idle);
+        if idle {
+            *self =
+                Probe::Out(Request { since: now, colours: Colours::default(), cell: None, stale: false, again: false });
+        }
+        idle
     }
 
     /// The terminal's size changed: the cell the set out hears is not its cell now.

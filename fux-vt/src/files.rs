@@ -160,25 +160,25 @@ pub fn modes(term: &Term) -> String {
     on.chain(mouse).chain(keys).collect::<Vec<String>>().join(" ")
 }
 
-/// A line of a pane's `ctl` (FORMAT 3): what its holder is asked to do. Numbers are decimal digits, with no sign
-/// and no 0 before them.
+/// A line of a pane's `ctl` (FORMAT 3): what its holder is asked to do.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Ctl {
     /// `kill [SIGNAL]`: the program hung up, or (a number from 1) sent a signal.
     Kill(Option<i32>),
     /// `resize COLS ROWS [CELLW CELLH]`: the size, each 1 to `SIZE_MAX`, and the cell of the viewer's terminal,
-    /// each 1 to 65535, if it knows it.
+    /// each 1 to 65535, if it knows it; decimal digits, with no sign and no 0 before them.
     Resize { cols: u16, rows: u16, cell: Option<CellPx> },
     /// `colours FG BG C0 … C15`: each `#rrggbb`, or `-` when not known.
     Colours(Colours),
-    /// `notify TEXT`.
+    /// `notify TEXT`: one line (a line break in it is written as a space).
     Notify(String),
 }
 
 impl fmt::Display for Ctl {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Ctl::Kill(signal) => write!(out, "kill{}", signal.map_or(String::new(), |n| format!(" {n}"))),
+            Ctl::Kill(None) => out.write_str("kill"),
+            Ctl::Kill(Some(n)) => write!(out, "kill {n}"),
             Ctl::Resize { cols, rows, cell } => {
                 write!(out, "resize {cols} {rows}")?;
                 cell.map_or(Ok(()), |CellPx { w, h }| write!(out, " {w} {h}"))
@@ -191,7 +191,10 @@ impl fmt::Display for Ctl {
                     None => out.write_str(" -"),
                 })
             }
-            Ctl::Notify(text) => write!(out, "notify {text}"),
+            Ctl::Notify(text) => {
+                out.write_str("notify")?;
+                text.split(['\n', '\r']).try_for_each(|line| write!(out, " {line}"))
+            }
         }
     }
 }
@@ -213,36 +216,28 @@ impl FromStr for Ctl {
                 _ => return Err("kill takes one SIGNAL, a number, or none"),
             },
             Some("resize") => {
-                let sized = |n: u16| (1..=SIZE_MAX).contains(&usize::from(n));
-                let numbers: Vec<_> = words.map(number).collect();
-                let (cols, rows, cell) = match *numbers.as_slice() {
-                    [Some(cols), Some(rows)] => (cols, rows, None),
-                    [Some(cols), Some(rows), Some(w @ 1..), Some(h @ 1..)] => (cols, rows, Some(CellPx { w, h })),
-                    _ => (0, 0, None),
+                // (The text says `SIZE_MAX`: it is 500.)
+                const _: () = assert!(SIZE_MAX == 500);
+                let wrong = "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none";
+                let side =
+                    |word: Option<&str>| word.and_then(number).filter(|n| usize::from(*n) <= SIZE_MAX).ok_or(wrong);
+                let (cols, rows) = (side(words.next())?, side(words.next())?);
+                let cell = match [(); 3].map(|()| words.next().map(number)) {
+                    [None, ..] => None,
+                    [Some(Some(w)), Some(Some(h)), None] => Some(CellPx { w, h }),
+                    _ => return Err(wrong),
                 };
-                if !(sized(cols) && sized(rows)) {
-                    return Err(
-                        "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none",
-                    );
-                }
                 Ctl::Resize { cols, rows, cell }
             }
             Some("colours") => {
                 let wrong = "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -";
-                let mut told = words.map(|word| match word {
+                let told = words.map(|word| match word {
                     "-" => Ok(None),
                     _ => colour(word).filter(|_| word.len() == 7 && word.starts_with('#')).map(Some).ok_or(wrong),
                 });
-                let mut next = || told.next().unwrap_or(Err(wrong));
-                let (foreground, background) = (next()?, next()?);
-                let mut palette = [None; 16];
-                for slot in &mut palette {
-                    *slot = next()?;
-                }
-                if told.next().is_some() {
-                    return Err(wrong);
-                }
-                Ctl::Colours(Colours { foreground, background, palette })
+                let told = told.collect::<Result<Vec<_>, _>>()?;
+                let [foreground, background, ref palette @ ..] = told[..] else { return Err(wrong) };
+                Ctl::Colours(Colours { foreground, background, palette: palette.try_into().map_err(|_| wrong)? })
             }
             _ => {
                 return Err(

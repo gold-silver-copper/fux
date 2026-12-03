@@ -2,28 +2,27 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::keys::{Answer, Input, Reply, reply};
+use crate::keys::{Answer, Input, Reply, Report, reply};
 use crate::term::{CellPx, Slot, Term, files};
 
-/// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's, as it is
-/// written in Rust).
+/// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's none).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
-    crate::keys::next(bytes, whole).map(|(length, input)| match input {
-        Input::Key(name, _) => (length, name),
-        Input::Report(report) => (length, format!("{report:?}")),
-    })
+    crate::keys::next(bytes, whole).map(|(length, input)| (length, input.name()))
 }
 
 #[test]
 fn terminal_mode_and_focus_reports_are_not_keys() {
+    let report = |bytes: &[u8]| crate::keys::next(bytes, false);
     assert_eq!(next(b"\x1b]x\x07", false), Some((2, "M-]".into())));
     // The viewer reads its terminal's answer about a mode as an answer.
-    assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "Mode(2027, 2)".into())));
+    assert_eq!(report(b"\x1b[?2027;2$y"), Some((11, Input::Report(Report::Mode(2027, 2)))));
     // And its window's gain and loss of the keys as that, not as a key.
-    assert_eq!(next(b"\x1b[Ox", false), Some((3, "Focus(false)".into())));
-    // And its answer about the kitty protocol's flags in force, and the mouse.
-    assert_eq!(next(b"\x1b[?1u", false), Some((5, "Keys(1)".into())));
-    assert_eq!(next(b"\x1b[<0;3;4m", false), Some((9, "Mouse { button: 0, x: 3, y: 4, release: true }".into())));
+    assert_eq!(report(b"\x1b[Ox"), Some((3, Input::Report(Report::Focus(false)))));
+    // And its answer about the kitty protocol's flags in force (flag 1 among them, or not), and the mouse.
+    assert_eq!(report(b"\x1b[?3u"), Some((5, Input::Report(Report::Keys(true)))));
+    assert_eq!(report(b"\x1b[?4u"), Some((5, Input::Report(Report::Keys(false)))));
+    let mouse = Report::Mouse { button: 0, x: 3, y: 4, release: true };
+    assert_eq!(report(b"\x1b[<0;3;4m"), Some((9, Input::Report(mouse))));
 }
 
 #[test]
@@ -329,10 +328,10 @@ fn keys_have_the_names_of_their_files() {
         ("§".as_bytes(), "§"),
         (b"\x1b[167::96u", "§"),
         (b"\x1b[200~", "paste-start"),
-        (b"\x1b[?62;4c", "Attributes"),
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }
+    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true), Some((8, Input::Report(Report::Attributes))));
     assert_eq!(next(b"\x1b[20", true), None, "half a sequence waits for the rest, however long");
     // Alt with a character of several bytes, of which not all have come yet, waits for the rest
     // as the character by itself does.

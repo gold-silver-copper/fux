@@ -2736,8 +2736,10 @@ fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
     ] {
         assert_eq!(ctl.to_string().parse(), Ok(ctl));
     }
-    for wrong in ["resize 501 2", "resize 08 2", "resize +8 2", "resize 8 2 0 9", "resize 8 2 9", "colours -", "kill 0"]
-    {
+    // (Text of more than one line is written as one: it cannot end the line early.)
+    assert_eq!(Ctl::Notify("a\nb".into()).to_string(), "notify a b");
+    let wrong = ["resize 501 2", "resize 08 2", "resize +8 2", "resize 8 2 0 9", "resize 8 2 9", "resize 8 2 9 9 9"];
+    for wrong in wrong.into_iter().chain(["colours -", &format!("colours{}", " -".repeat(19)), "kill 0"]) {
         assert!(wrong.parse::<Ctl>().is_err(), "{wrong}");
     }
 }

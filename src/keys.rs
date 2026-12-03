@@ -24,14 +24,24 @@ pub enum Input {
     Report(Report),
 }
 
-/// The terminal's own words: its device attributes (`CSI ? … c`, the answer the viewer asks for last); which flags
-/// of the kitty protocol are in force (`CSI ? FLAGS u`); its window gained (true) or lost the keys (`CSI I`, `CSI O`,
+impl Input {
+    /// A key's name; a report's none.
+    pub(crate) fn name(self) -> String {
+        match self {
+            Input::Key(name, _) => name,
+            Input::Report(_) => String::new(),
+        }
+    }
+}
+
+/// The terminal's own words: its device attributes (`CSI ? … c`, the answer the viewer asks for last); whether the
+/// kitty protocol's flag 1 is in force (`CSI ? FLAGS u`: the one flag the viewer puts in force or takes away); its window gained (true) or lost the keys (`CSI I`, `CSI O`,
 /// mode 1004); its theme turned dark or light (`CSI ? 997 ; 1 n`, `2 n`, mode 2031); whether a mode is set
 /// (`CSI ? MODE ; STATE $ y`); the mouse (`CSI < BUTTON ; X ; Y M`, `m` a release); or any other `CSI ?` or `CSI <`.
 #[derive(Debug, PartialEq)]
 pub enum Report {
     Attributes,
-    Keys(u8),
+    Keys(bool),
     Focus(bool),
     Theme,
     Mode(u16, u8),
@@ -67,10 +77,7 @@ pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, Input)> {
             Some(b'O') => match bytes.get(2) {
                 None if whole => key(2, "M-S-o"),
                 None => None,
-                Some(last @ (b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S')) => match sequence("", *last) {
-                    Input::Key(name, _) => key(3, &name),
-                    Input::Report(_) => key(3, ""),
-                },
+                Some(last @ (b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S')) => key(3, &sequence("", *last).name()),
                 Some(_) => key(3, ""),
             },
             // (Of three ESC the first is Escape by itself: a run of them is never one key of a long name.)
@@ -78,10 +85,7 @@ pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, Input)> {
             // (With Alt a key is in the old form, of which no more than its name is told.)
             Some(_) => {
                 // (The terminal's words after an ESC are no words of its: a sequence that is no key.)
-                let (length, name) = match next(bytes.get(1..)?, whole)? {
-                    (length, Input::Key(name, _)) => (length, name),
-                    (length, Input::Report(_)) => (length, String::new()),
-                };
+                let (length, name) = next(bytes.get(1..)?, whole).map(|(length, input)| (length, input.name()))?;
                 // (Held keys are named in one order, Ctrl, Alt, Shift, whatever form a key came in.)
                 let named = match name.strip_prefix("C-") {
                     _ if name.is_empty() => name,
@@ -141,6 +145,28 @@ pub type Event = (Key, Option<Key>, u8, bool);
 
 /// The key of an escape sequence with these parameters and last byte, or the terminal's report.
 fn sequence(parameters: &str, last: u8) -> Input {
+    // (The terminal's words, which are no key: any other `CSI ?` or `CSI <` is no key either.)
+    if let Some(words) = parameters.strip_prefix('?') {
+        let mode = || {
+            let (mode, state) = words.strip_suffix('$')?.split_once(';')?;
+            Some(Report::Mode(mode.parse().ok()?, state.parse().ok()?))
+        };
+        return Input::Report(match (last, words) {
+            (b'c', _) => Report::Attributes,
+            (b'u', _) => Report::Keys(words.parse().is_ok_and(|flags: u8| flags & 1 != 0)),
+            (b'n', "997;1" | "997;2") => Report::Theme,
+            (b'y', _) => mode().unwrap_or(Report::Other),
+            _ => Report::Other,
+        });
+    }
+    if let Some(words) = parameters.strip_prefix('<') {
+        // (A mouse report, always asked for in this form.)
+        let mut numbers = words.split(';').filter_map(|n| n.parse().ok());
+        return Input::Report(match (last, numbers.next(), numbers.next(), numbers.next()) {
+            (b'M' | b'm', Some(button), Some(x), Some(y)) => Report::Mouse { button, x, y, release: last == b'm' },
+            _ => Report::Other,
+        });
+    }
     let mut numbers = parameters.split(';');
     let first = numbers.next().unwrap_or_default();
     // (In the kitty protocol's forms a part may go on after a colon: the key's other faces, the
@@ -157,29 +183,8 @@ fn sequence(parameters: &str, last: u8) -> Input {
     // Caps Lock and Num Lock (64, 128) are no part of a key's name.
     let mut modifier = (held & 7) as u8;
     let f = |n: u8| format!("f{n}");
-    let report = |report| Input::Report(report);
     let key = match (last, first.parse::<u8>().ok()) {
-        // A mouse report (always asked for in this form).
-        (b'M' | b'm', _) if first.starts_with('<') => {
-            let mut numbers = parameters.trim_start_matches('<').split(';').filter_map(|n| n.parse().ok());
-            let (Some(button), Some(x), Some(y)) = (numbers.next(), numbers.next(), numbers.next()) else {
-                return report(Report::Other);
-            };
-            return report(Report::Mouse { button, x, y, release: last == b'm' });
-        }
-        (b'c', _) if first.starts_with('?') => return report(Report::Attributes),
-        (b'u', _) if first.starts_with('?') => {
-            return report(Report::Keys(parameters.trim_start_matches('?').parse().unwrap_or(0)));
-        }
-        (b'I' | b'O', _) if parameters.is_empty() => return report(Report::Focus(last == b'I')),
-        (b'n', _) if matches!(parameters, "?997;1" | "?997;2") => return report(Report::Theme),
-        (b'y', _) if first.starts_with('?') && parameters.ends_with('$') => {
-            let mode = parameters.trim_start_matches('?').trim_end_matches('$').split_once(';');
-            let mode = mode.and_then(|(mode, state)| Some(Report::Mode(mode.parse().ok()?, state.parse().ok()?)));
-            return report(mode.unwrap_or(Report::Other));
-        }
-        // (Any other of the terminal's words is no key either.)
-        _ if first.starts_with(['?', '<']) => return report(Report::Other),
+        (b'I' | b'O', _) if parameters.is_empty() => return Input::Report(Report::Focus(last == b'I')),
         // A key in that protocol's form: its number is the character it gives with nothing
         // held; after colons may come the character it gives with Shift, and the key of the
         // standard layout in its place.
