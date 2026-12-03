@@ -1165,9 +1165,12 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     send(&interrupted.join("in"), "\x03");
     until("Ctrl-C ended it", || fact(&interrupted, "state") == "killed 2");
 
-    let other = session.start("b", &["sh", "-c", "echo $$ > \"$PANE/pid\"; exec sleep 600"]);
-    until("the program runs", || !read(&other.join("pid")).is_empty());
-    let pid = read(&other.join("pid")).trim().to_string();
+    // The program says its own number, outside the folder: a file it made in the folder while that
+    // is removed would leave it not empty, and the holder's `pid` would not show the program gone.
+    let said = session.root().join("b.pid");
+    let other = session.start("b", &["sh", "-c", "echo $$ > \"$0\"; exec sleep 600", &said.display().to_string()]);
+    until("the program runs", || read(&said).ends_with('\n'));
+    let pid = read(&said).trim().to_string();
     assert!(alive(&pid));
     fs::remove_dir_all(&other).unwrap();
     until("the program is gone with its directory", || !alive(&pid));
