@@ -2447,23 +2447,32 @@ fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers
 
 #[test]
 fn a_wide_character_the_terminals_edge_cuts_is_a_blank_whether_the_terminal_joins_or_not() {
-    // A pane 100 columns wide in a terminal of 80, a flag's left half in the terminal's last column.
-    let program = r#"until [ "$(stty size)" = "24 100" ]; do sleep 0.05; done; printf '%79s\360\237\207\272\360\237\207\270' A; exec sleep 600"#;
-    let fake = Fake::new("cutflag", program, (0, 0));
+    // A pane 100 columns wide in a terminal of 80, a flag on red's left half in the terminal's last column; at a
+    // line typed, the flag again on blue, after a `B`.
+    let flag = r"\360\237\207\272\360\237\207\270\033[m";
+    let program = format!(
+        r#"stty -echo; until [ "$(stty size)" = "24 100" ]; do sleep 0.05; done; printf '%79s\033[41m{flag}' A;
+        read line; printf '\033[1;79HB\033[44m{flag}'; exec sleep 600"#
+    );
+    let fake = Fake::new("cutflag", &program, (0, 0));
     until("the pane is asked the terminal's size", || fake.written().contains("\x1b[m\x1b[2J"));
     send(&fake.inner.0.join("main/one/ctl"), "resize 100 24\n");
+    // A column of the first row, as the frames drawn whole show it.
     let edge = |col: usize| {
+        let written = fake.written();
         let mut term = fux_vt::Term::new(80, 24);
-        term.feed(fake.written().as_bytes());
-        term.shown().cell_at(0, col).map(|cell| cell.text.to_string())
+        term.feed(&written.as_bytes()[..written.rfind("\x1b[?2026l").map_or(0, |end| end + 8)]);
+        term.shown().cell_at(0, col).map(|cell| (cell.text.to_string(), cell.style.bg))
     };
-    until("the row is drawn", || edge(78).as_deref() == Some("A"));
-    assert_eq!(edge(79).as_deref(), Some(" "), "joining off");
-    // (A terminal that joins as fux does: it is told so, and the frame is drawn again.)
+    let shown = |text: &str, bg| Some((text.to_string(), bg));
+    until("the row is drawn", || edge(78) == shown("A", fux_vt::Color::Default));
+    assert_eq!(edge(79), shown(" ", fux_vt::Color::Indexed(1)), "joining off");
+    // (A terminal that joins as fux does: it is told so; then the flag is drawn again.)
     fake.send(&["\x1b[?2027;2$y"]);
     until("joining is on", || fake.written().contains("\x1b[?2027h"));
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(edge(79).as_deref(), Some(" "), "joining on");
+    fake.send(&["\r"]);
+    until("the row is drawn again", || edge(78) == shown("B", fux_vt::Color::Default));
+    assert_eq!(edge(79), shown(" ", fux_vt::Color::Indexed(4)), "joining on");
     fake.quit();
 }
 
@@ -2472,6 +2481,7 @@ fn a_terminal_of_no_rows_or_no_columns_asks_the_pane_no_size_and_its_next_size_i
     let fake = Fake::new("zero", r"stty raw -echo; printf '\033[?2048h'; exec cat -v", (0, 0));
     until("the pane is told 80x24", || fake.screen().ends_with("^[[48;24;80;0;0t"));
     let cleared = || fake.written().matches("\x1b[2J").count();
+    until("the first frame is drawn", || fake.written().contains("\x1b[m\x1b[2J"));
     for (rows, cols) in [(0, 80), (24, 0), (30, 90)] {
         let drawn = cleared();
         fuxix::set_winsize(&fake.master, fuxix::Winsize { rows, cols, xpixel: 0, ypixel: 0 }).unwrap();
