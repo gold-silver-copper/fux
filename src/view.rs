@@ -63,22 +63,22 @@ struct From {
 /// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
 /// screen, read from the files.
 #[derive(Default)]
-pub(crate) struct Pane {
-    pub(crate) path: PathBuf,
+struct Pane {
+    path: PathBuf,
     folder: Option<Folder>,
     /// The pane's `generation` file when its files were last read (none: they never were).
-    pub(crate) seen: Option<Stamp>,
+    seen: Option<Stamp>,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
-    pub(crate) looked: (Stamp, bool),
-    pub(crate) screen: Shown,
-    pub(crate) state: String,
+    looked: (Stamp, bool),
+    screen: Shown,
+    state: String,
     /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
     /// another (or the pane is come back to), not fought over.
-    pub(crate) asked: Option<Ctl>,
+    asked: Option<Ctl>,
     /// The colours last sent to it.
-    pub(crate) colours: Option<Colours>,
+    colours: Option<Colours>,
     /// The title its program set (the `title` file), without control characters.
-    pub(crate) title: String,
+    title: String,
 }
 
 /// Which folder a pane is: its `run`, and its device and its number. The number alone is the next
@@ -1259,7 +1259,8 @@ impl Probe {
     }
 
     /// Ends the set out at the device attributes' answer (`answered`) or its deadline, publishing its colours and
-    /// (unless the size changed since) cell. Returns whether a set asked meanwhile is to be asked now.
+    /// (unless the size changed since) cell. Returns whether a set asked meanwhile is to be asked now. At or past the
+    /// deadline it missed it, even if the answer is what tells of it.
     pub(crate) fn over(&mut self, answered: bool, now: Instant) -> bool {
         let State::Out { since, colours, cell, stale, again } = self.state else { return false };
         let missed = now.duration_since(since) >= PROBE_WAIT;
@@ -1297,7 +1298,7 @@ fn releases(directory: &Path) -> bool {
 
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
 /// writing), which is read when the file is another than the one `known`.
-pub(crate) fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
+fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
     let stamp = fs::metadata(directory.join("generation")).ok().filter(fs::Metadata::is_file).map(stamp);
     let odd = || text(&directory.join("generation"), 32).trim().parse::<u64>().is_ok_and(|number| number % 2 == 1);
     (stamp, if stamp == known.0 { known.1 } else { odd() })
@@ -1307,16 +1308,16 @@ impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)
-    pub(crate) fn read(&mut self, seen: Stamp, held: bool) {
+    fn read(&mut self, seen: Stamp, held: bool) {
         if self.seen == Some(seen) {
             return;
         }
         let fact = |name: &str, most: u64| text(&self.path.join(name), most);
         let styled = fact("shown/screen.styled", STYLED_MAX);
         let size = fact("size", 64);
-        let mut words = size.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(0));
+        let mut words = size.split_whitespace().map(|n| n.parse::<usize>().ok().filter(|n| (1..=SIZE_MAX).contains(n)));
         let cols = match [words.next(), words.next(), words.next()] {
-            [Some(cols @ 1..=SIZE_MAX), Some(1..=SIZE_MAX), None] => cols,
+            [Some(Some(cols)), Some(Some(_)), None] => cols,
             _ => SIZE_MAX,
         };
         let screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
@@ -1328,5 +1329,55 @@ impl Pane {
         if now.0 == seen && !(now.1 && held) {
             (self.seen, self.screen, self.state, self.title) = (Some(seen), screen, state, title);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_snapshot_commits_only_after_its_generation_check() {
+        let dir = Own(crate::unique(&std::env::temp_dir(), "fux-pane-read-").unwrap());
+        fs::create_dir(dir.0.join("shown")).unwrap();
+        let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| fs::write(dir.0.join(f), t).unwrap());
+        let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
+        fn snap(p: &Pane, col: usize) -> (Option<Stamp>, &str, &str, Option<&str>) {
+            (p.seen, &p.state, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
+        }
+        let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
+        let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
+        // Absent generation commits seen = Some(None); bad `size` rows fall back to SIZE_MAX.
+        put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
+        pane.looked = generation(&dir.0, pane.looked);
+        pane.read(pane.looked.0, false);
+        assert_eq!(snap(&pane, 5), (Some(None), "done", "hi!", Some("f")));
+        // Torn read keeps prior snapshot (including screen cells) and sent controls untouched.
+        mark("2\n");
+        pane.looked = generation(&dir.0, pane.looked);
+        put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
+        mark("40\n");
+        pane.read(pane.looked.0, true);
+        assert_eq!((snap(&pane, 5), &pane.asked), ((Some(None), "done", "hi!", Some("f")), &asked));
+        // Matching even generation commits and clips to `size.0`; extra or non-numeric token falls back to SIZE_MAX.
+        pane.looked = generation(&dir.0, pane.looked);
+        pane.read(pane.looked.0, true);
+        assert_eq!((snap(&pane, 1), pane.screen.cell_at(0, 2)), ((Some(pane.looked.0), "new", "new", Some("E")), None));
+        for (size, gen_text) in [("2 2 1\n", "600\n"), ("2 bad\n", "6002\n")] {
+            put(&[("size", size)]);
+            mark(gen_text);
+            pane.looked = generation(&dir.0, pane.looked);
+            pane.read(pane.looked.0, true);
+            assert_eq!((pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)), (Some(pane.looked.0), Some("W")));
+        }
+        // Odd generation with no snapshot yet: rejected while held, accepted once dead.
+        let mut fresh = Pane { path: dir.0.clone(), ..Pane::default() };
+        mark("70001\n");
+        fresh.looked = generation(&dir.0, fresh.looked);
+        fresh.read(fresh.looked.0, true);
+        assert_eq!((fresh.seen, fresh.title.as_str()), (None, ""));
+        fresh.read(fresh.looked.0, false);
+        assert_eq!((fresh.seen, fresh.title.as_str()), (Some(fresh.looked.0), "new"));
     }
 }

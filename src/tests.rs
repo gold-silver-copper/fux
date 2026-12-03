@@ -519,55 +519,6 @@ fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii
     }
 }
 
-#[test]
-fn a_pane_snapshot_commits_only_after_its_generation_check() {
-    use crate::term::files::Ctl;
-    use crate::view::{Own, Pane, generation};
-    let dir = Own(std::env::temp_dir().join(format!("fux-pane-read-{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&dir.0);
-    std::fs::create_dir_all(dir.0.join("shown")).unwrap();
-    let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| std::fs::write(dir.0.join(f), t).unwrap());
-    let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
-    fn snap(p: &Pane) -> (Option<crate::Stamp>, &str, &str) {
-        (p.seen, &p.state, &p.title)
-    }
-    let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
-    let mut pane = Pane::default();
-    (pane.path, pane.asked) = (dir.0.clone(), asked.clone());
-    // Absent generation commits seen = Some(None); bad `size` rows fall back to SIZE_MAX.
-    put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
-    pane.looked = generation(&dir.0, pane.looked);
-    pane.read(pane.looked.0, false);
-    assert_eq!((snap(&pane), pane.screen.cell_at(0, 5).map(|c| c.text)), ((Some(None), "done", "hi!"), Some("f")));
-    // Torn read keeps prior snapshot and sent controls untouched.
-    mark("2\n");
-    let g2 = generation(&dir.0, pane.looked);
-    put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
-    mark("40\n");
-    pane.looked = g2;
-    pane.read(g2.0, true);
-    assert_eq!((snap(&pane), &pane.asked), ((Some(None), "done", "hi!"), &asked));
-    // Matching even generation commits and clips to `size.0`; extra token falls back to SIZE_MAX.
-    pane.looked = generation(&dir.0, pane.looked);
-    pane.read(pane.looked.0, true);
-    assert_eq!(snap(&pane), (Some(pane.looked.0), "new", "new"));
-    assert_eq!((pane.screen.cell_at(0, 1).map(|c| c.text), pane.screen.cell_at(0, 2)), (Some("E"), None));
-    put(&[("size", "2 2 1\n")]);
-    mark("600\n");
-    pane.looked = generation(&dir.0, pane.looked);
-    pane.read(pane.looked.0, true);
-    assert_eq!(pane.screen.cell_at(0, 2).map(|c| c.text), Some("W"));
-    // Odd generation with no snapshot yet: rejected while held, accepted once dead.
-    let mut fresh = Pane::default();
-    fresh.path = dir.0.clone();
-    mark("7001\n");
-    fresh.looked = generation(&dir.0, fresh.looked);
-    fresh.read(fresh.looked.0, true);
-    assert_eq!((fresh.seen, fresh.title.as_str()), (None, ""));
-    fresh.read(fresh.looked.0, false);
-    assert_eq!((fresh.seen, fresh.title.as_str()), (Some(fresh.looked.0), "new"));
-}
-
 /// Seeded property & metamorphic harness driving `View::keys`, `View::probed`, `View::ask`, and `View::frame` (resize)
 /// without child shell processes or wall-clock sleeps.
 /// Env knobs: `FUX_PROP_CASES=<N>` (per property; CI default keeps total < 1 s), `FUX_PROP_SEED=<u64>`.
