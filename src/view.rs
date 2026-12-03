@@ -1262,13 +1262,14 @@ impl Probe {
 
     /// The set out is over when the device attributes' answer came (`answered`) or at its deadline at `now`:
     /// what it heard (the colours and the cell the terminal has now, none of what it did not answer), and whether
-    /// the questions were asked again.
+    /// the questions were asked again. Past the deadline it missed it, even if the answer is what tells of it.
     pub(crate) fn over(&mut self, answered: bool, now: Instant) -> Option<(Colours, Option<CellPx>, bool)> {
         let Probe::Out(request) = *self else { return None };
-        if !answered && now.duration_since(request.since) < PROBE_WAIT {
+        let missed = now.duration_since(request.since) >= PROBE_WAIT;
+        if !answered && !missed {
             return None;
         }
-        *self = if answered { Probe::Idle } else { Probe::Stopped };
+        *self = if missed { Probe::Stopped } else { Probe::Idle };
         Some((request.colours, request.cell.filter(|_| !request.stale), request.again && self.ask(now)))
     }
 }

@@ -265,10 +265,11 @@ pub enum Answer {
 /// past it, it is dropped, and an ESC after it is a key): `rgb:` and three parts of 1 to 4 hex digits parted by `/`,
 /// `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first byte that cannot go on with it
 /// ends it: what came before is dropped, and that byte and those after it are keys. The cell's (`CSI 16 t`) is read as
-/// the control sequence it is (ECMA-48), to its last byte, as fux-vt reads one (a 0 before a number allowed), and
-/// then judged: one whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or it is dropped
-/// whole; one of another last byte is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Begun by `ESC [ 6 ; H ;`, it waits as a
-/// colour's does, and a byte that can be in no control sequence (a control) breaks it off as it does a colour's.
+/// the control sequence it is (ECMA-48), to its last byte, as fux-vt reads one (a 0 before a number allowed; the first
+/// ends at `;`, `:` or an intermediate byte), and then judged: one whose first number is 6 and last byte `t` is
+/// `6 ; H ; W`, H and W 1 to 65535, or it is dropped whole; one of another last byte is a key (Ctrl-PgDn is
+/// `ESC [ 6 ; 5 ~`). Begun by `ESC [ 6` (or 0s, which a 6 may follow), it waits as a colour's does, however long, and
+/// a byte that can be in no control sequence (a control) breaks it off as it does a colour's.
 pub fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply {
     let (text, osc) = match (bytes.strip_prefix(b"\x1b]"), bytes.strip_prefix(b"\x1b[")) {
         (Some(text), _) => (text, true),
@@ -293,23 +294,24 @@ pub fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply {
         (2 + start + fits, rest, whole)
     } else {
         let length = text.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
-        let (parameters, rest) = text.split_at_checked(length).unwrap_or_default();
-        let mut parts = parameters.split(|b| *b == b';');
-        let (first, second, third) = (parts.next().map(number), parts.next(), parts.next());
+        let (body, rest) = text.split_at_checked(length).unwrap_or_default();
+        // (Its first number ends at a `;`, a `:` (a part of it) or an intermediate byte, as fux-vt reads it.)
+        let first = body.split(|b| matches!(b, b';' | b':' | 0x20..0x30)).next().unwrap_or_default();
+        let six = number(first) == Some(6);
         match rest.first() {
-            Some(b't') if first == Some(Some(6)) => {
-                let cell = match (second.map(number), third.map(number), parts.next()) {
-                    (Some(Some(h @ 1..)), Some(Some(w @ 1..)), None) => Some(Answer::Cell(CellPx { w, h })),
+            Some(b't') if six => {
+                let mut fields = body.split(|b| *b == b';').map(number);
+                let cell = match [(); 4].map(|()| fields.next()) {
+                    [Some(Some(6)), Some(Some(h @ 1..)), Some(Some(w @ 1..)), None] => {
+                        Some(Answer::Cell(CellPx { w, h }))
+                    }
                     _ => None,
                 };
                 return Reply::Taken(2 + length + 1, cell);
             }
             Some(0x40..0x7f) => return Reply::Key,
-            // (Begun: its first number 6, then a number and `;`.)
-            _ if first == Some(Some(6))
-                && second.is_some_and(|n| !n.is_empty() && number(n).is_some())
-                && third.is_some() =>
-            {
+            // (Begun: its first number 6, or so far no more than 0s, which a 6 may follow.)
+            _ if six || (first.len() == body.len() && !first.is_empty() && number(first) == Some(0)) => {
                 (2 + length, rest, false)
             }
             _ => return Reply::Key,

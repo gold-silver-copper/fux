@@ -359,15 +359,18 @@ can still be one, it waits for the rest however slowly they come, for 10 seconds
 then dropped (an ESC after a whole value, held as the start of `ESC \`, is then the Escape key). The first
 byte that cannot go on with it ends it: what came before is dropped, and that byte and what follows
 are keys. The answer about the cell is read as the control sequence it is, to its last byte (ECMA-48), its
-numbers as fux reads a program's (a 0 before one is that number, one past 65535 is none), and then judged:
-with the first number 6 and the last byte `t` it is `ESC [ 6 ; H ; W t` (H and W 1 to 65535) or it is dropped
-whole (so `ESC [ 6 ; 20 ; 09 t` is the cell 9 by 20, and `ESC [ 6 ; 20 ; 65536 t` is none: no byte of either
-is keys); with another last byte it is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Once `ESC [ 6 ; H ;` came it
-waits as a colour's answer does, and a control byte breaks it off as it does one; before that, the keys wait
-for the end of an `ESC [` sequence however long it takes, so an answer cut there and its rest are joined and
-taken, not typed. A report of the terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is
-dropped the same way, at the first byte that cannot go on with it (so an Enter typed inside it
-reaches the pane at once), else after 10 seconds; no byte of it reaches the pane. As the bytes of
+numbers as fux reads a program's (a 0 before one is that number, one past 65535 is none; the first ends at
+`;`, at `:` or at an intermediate byte such as `$`), and then judged: with the first number 6 and the last
+byte `t` it is `ESC [ 6 ; H ; W t` (H and W 1 to 65535) or it is dropped whole (so `ESC [ 6 ; 20 ; 09 t` is
+the cell 9 by 20, and `ESC [ 6 ; 20 ; 65536 t`, `ESC [ 6 : 0 ; 20 ; 9 t` and `ESC [ 6 $ t` are none: no byte
+of any is keys); with another last byte it is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Once `ESC [ 6` came
+(or `ESC [ 0`, which a 6 may follow) it waits for its last byte however long it is and however its bytes
+come, to the deadline, and a control byte breaks it off: what came is dropped, that byte and what follows
+are keys. A letter typed into an answer cut after `ESC [ 6 ; H ;` is its last byte: `ESC [ 6 ; 20 ; q` is
+one sequence that is no key, typed whole, and the `q` is not typed by itself. A report of the
+terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is dropped the same way,
+at the first byte that cannot go on with it (so an Enter typed inside it reaches the pane at
+once), else after 10 seconds; no byte of it reaches the pane. As the bytes of
 an answer and typed keys can look alike, an answer or report that lost bytes has a limit both
 ways. Hex digits and `/` typed just after an answer cut short may be taken as its rest and
 dropped (a `q` is a `q`), and so may any character typed just after a report cut short. A

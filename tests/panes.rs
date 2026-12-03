@@ -2397,11 +2397,14 @@ fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers
         =26,90,0,0.^[[48;28;100;0;0t^[[48;28;100;616;1100t=28,100,1100,616.^[[48;30;110;0;0t^[[48;28;100;0;0t\
         ^[[48;28;100;616;1100t=28,100,1100,616.";
     assert!(fake.quit().ends_with(told));
-    // Keys in the old form: an answer about the cell cut before its second `;` waits for its rest however long the
-    // pause (none of it is keys), and Ctrl-PgDn during a set, which begins as one, reaches the pane whole.
+    // Keys in the old form: an answer about the cell cut anywhere waits for its rest however long the pause and
+    // however long it is (a key's sequence is cut at 1024 bytes; 1021 0s before its 20 are not), none of it keys,
+    // and Ctrl-PgDn during a set, which begins as one, reaches the pane whole.
     let fake = Fake::new("cellsplit", program, (725, 487));
     until("the viewer asks", || asked_of(&fake) == 1);
-    fake.send(&["\x1b[6;20"]);
+    fake.send(&[&format!("\x1b[6;{}", "0".repeat(1021))]);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["20"]);
     std::thread::sleep(Duration::from_millis(300));
     fake.send(&[";9t\x1b[?62;22c"]);
     shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");

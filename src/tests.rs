@@ -74,6 +74,12 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     assert!(probe.over(true, t0 + s(11)).is_none());
     assert!(!probe.ask(t0 + s(12)));
     assert!(probe.over(true, t0 + s(30)).is_none() && probe.over(false, t0 + s(30)).is_none());
+    // The deadline wins: a device attributes' answer read after it (before the turn that would see it) ends the set
+    // as missed, and the set that waited is not asked.
+    let mut probe = Probe::default();
+    assert!(probe.ask(t0) && !probe.ask(t0 + s(1)));
+    assert_eq!(probe.over(true, t0 + s(10)), Some((Colours::default(), None, false)));
+    assert!(!probe.ask(t0 + s(11)) && probe.over(true, t0 + s(11)).is_none());
     // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
     // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
@@ -123,11 +129,11 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     }
     // The answer about the cell (`CSI 16 t`) is a control sequence, read to its last byte as fux-vt reads one: one
     // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
-    // last byte is a key (Ctrl-PgDn). Cut before `ESC [ 6 ; H ;` it is keys (the key reader waits for the end of an
-    // `ESC [` sequence, so a cut answer is not typed), after it it waits for the rest.
+    // last byte is a key (Ctrl-PgDn). Its first number is as fux-vt parts it from the rest (at `;`, `:` or an
+    // intermediate byte). Cut after its first byte it waits for the rest, whatever came before (no key reader's limit).
     let whole = b"\x1b[6;20;9t";
     for cut in 2..whole.len() {
-        let is = if cut < 7 { Reply::Key } else { Reply::Begun };
+        let is = if cut < 3 { Reply::Key } else { Reply::Begun };
         assert_eq!((reply(&whole[..cut], false, false), reply(&whole[..cut], true, false)), (is, is), "{cut}");
     }
     let (sized, dropped) = (
@@ -147,6 +153,12 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         dropped(b"\x1b[6;20;9;1t"),
         dropped(b"\x1b[6;+2;9t"),
         dropped(b"\x1b[6t"),
+        // (Read as fux-vt parts them: an intermediate byte, a part after a colon.)
+        dropped(b"\x1b[6$t"),
+        dropped(b"\x1b[6:0;20;9t"),
+        (b"\x1b[6$tq", false, Reply::Taken(5, None)),
+        (b"\x1b[006;20;9t", false, Reply::Taken(11, Some(Answer::Cell(cell)))),
+        (b"\x1b[00", false, Reply::Begun),
         // Keys (Ctrl-PgDn, PgDn, Up, a sequence of another last byte), and another first number.
         (b"\x1b[6;5~", false, Reply::Key),
         (b"\x1b[6~", false, Reply::Key),
