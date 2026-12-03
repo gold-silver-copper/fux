@@ -67,6 +67,7 @@ fn terminal_mode_and_focus_reports_are_not_keys() {
 
 #[test]
 fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
+    use crate::sys::Winsize;
     use crate::term::{Colours, colour};
     use crate::view::Probe;
     use std::time::{Duration, Instant};
@@ -78,47 +79,55 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         colours
     };
     let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx { w: 9, h: 20 });
+    let ws = |cols| Winsize { cols, rows: 24, xpixel: 0, ypixel: 0 };
+    let got = |p: &Probe| (p.colours(), p.cell());
+    let (a, b) = (ws(80), ws(81));
     // One set out at most: fifty turns (or changes of the terminal's size) while it is out ask once more, at its
-    // device attributes' answer, which tells what it heard (the colours, the cell); the set asked then hears only
+    // device attributes' answer, which publishes what it heard (the colours, the cell); the set asked then hears only
     // its own, and a cell it was not told is none. A device attributes' answer with none out ends nothing, and an
     // answer then is no set's.
-    let mut probe = Probe::default();
+    let mut probe = Probe::new(a);
+    assert_eq!(got(&probe), (None, None));
     assert!(probe.ask(t0));
     probe.hear(background(dark));
     probe.hear(Answer::Colour(Slot::Indexed(1), p1));
     probe.hear(Answer::Cell(cell));
     assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
-    assert!(probe.over(false, t0 + s(9)).is_none());
-    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some(cell), true)));
+    assert!(!probe.over(false, t0 + s(9)) && probe.colours().is_none());
+    assert!(probe.over(true, t0 + s(9)) && got(&probe) == (Some(told(Some(dark), Some(p1))), Some(cell)));
     probe.hear(background(light));
-    assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), None, false)));
-    assert!(probe.over(true, t0 + s(10)).is_none());
+    assert!(!probe.over(true, t0 + s(10)) && got(&probe) == (Some(told(Some(light), None)), None));
+    assert!(!probe.over(true, t0 + s(10)));
     probe.hear(background(dark));
     probe.hear(Answer::Cell(cell));
     assert!(probe.ask(t0 + s(11)));
-    assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), None, false)));
-    // A set out while the terminal's size changed hears no cell (the size may come back; its font may not).
+    assert!(!probe.over(true, t0 + s(11)) && got(&probe) == (Some(Colours::default()), None));
+    // A→B→A while a set is out clears the cell at once, discards the stale answer, and asks once more.
     assert!(probe.ask(t0 + s(12)));
     probe.hear(Answer::Cell(cell));
-    probe.resized();
-    assert_eq!(probe.over(true, t0 + s(12)), Some((Colours::default(), None, false)));
-    // Past its deadline a set is told as far as it was answered, and the questions are asked no more: not the
-    // turn that waited, nor a later one; its late answers and device attributes' answer are no set's.
-    let mut probe = Probe::default();
+    assert!(!probe.seen(b, t0 + s(12)) && !probe.seen(a, t0 + s(12)));
+    assert!(probe.over(true, t0 + s(12)) && probe.cell().is_none());
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.over(true, t0 + s(13)) && probe.cell() == Some(cell));
+    assert!(!probe.seen(a, t0 + s(14)) && probe.cell() == Some(cell));
+    assert!(probe.seen(b, t0 + s(14)) && probe.cell().is_none());
+    // Past its deadline a set is published as far as it was answered, and the questions are asked no more: not the
+    // turn that waited, nor a later one; a later resize still clears the cell.
+    let mut probe = Probe::new(a);
     probe.ask(t0);
     probe.hear(background(dark));
-    assert!(!probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), None, false)));
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.ask(t0 + s(1)) && !probe.over(false, t0 + s(10)) && probe.stopped());
+    assert_eq!(got(&probe), (Some(told(Some(dark), None)), Some(cell)));
     probe.hear(background(light));
-    assert!(probe.over(true, t0 + s(11)).is_none());
-    assert!(!probe.ask(t0 + s(12)));
-    assert!(probe.over(true, t0 + s(30)).is_none() && probe.over(false, t0 + s(30)).is_none());
+    assert!(!probe.over(true, t0 + s(11)) && !probe.ask(t0 + s(12)));
+    assert!(!probe.seen(b, t0 + s(12)) && got(&probe) == (Some(told(Some(dark), None)), None));
     // The deadline wins: a device attributes' answer read after it (before the turn that would see it) ends the set
     // as missed, and the set that waited is not asked.
-    let mut probe = Probe::default();
-    assert!(probe.ask(t0) && !probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(true, t0 + s(10)), Some((Colours::default(), None, false)));
-    assert!(!probe.ask(t0 + s(11)) && probe.over(true, t0 + s(11)).is_none());
+    let mut probe = Probe::new(a);
+    assert!(probe.ask(t0) && !probe.ask(t0 + s(1)) && !probe.over(true, t0 + s(10)) && probe.stopped());
+    assert_eq!(got(&probe), (Some(Colours::default()), None));
+    assert!(!probe.ask(t0 + s(11)) && !probe.over(true, t0 + s(11)));
     // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
     // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
@@ -510,13 +519,62 @@ fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii
     }
 }
 
+#[test]
+fn a_pane_snapshot_commits_only_after_its_generation_check() {
+    use crate::term::files::Ctl;
+    use crate::view::{Own, Pane, generation};
+    let dir = Own(std::env::temp_dir().join(format!("fux-pane-read-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(dir.0.join("shown")).unwrap();
+    let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| std::fs::write(dir.0.join(f), t).unwrap());
+    let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
+    fn snap(p: &Pane) -> (Option<crate::Stamp>, &str, &str) {
+        (p.seen, &p.state, &p.title)
+    }
+    let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
+    let mut pane = Pane::default();
+    (pane.path, pane.asked) = (dir.0.clone(), asked.clone());
+    // Absent generation commits seen = Some(None); bad `size` rows fall back to SIZE_MAX.
+    put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
+    pane.looked = generation(&dir.0, pane.looked);
+    pane.read(pane.looked.0, false);
+    assert_eq!((snap(&pane), pane.screen.cell_at(0, 5).map(|c| c.text)), ((Some(None), "done", "hi!"), Some("f")));
+    // Torn read keeps prior snapshot and sent controls untouched.
+    mark("2\n");
+    let g2 = generation(&dir.0, pane.looked);
+    put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
+    mark("40\n");
+    pane.looked = g2;
+    pane.read(g2.0, true);
+    assert_eq!((snap(&pane), &pane.asked), ((Some(None), "done", "hi!"), &asked));
+    // Matching even generation commits and clips to `size.0`; extra token falls back to SIZE_MAX.
+    pane.looked = generation(&dir.0, pane.looked);
+    pane.read(pane.looked.0, true);
+    assert_eq!(snap(&pane), (Some(pane.looked.0), "new", "new"));
+    assert_eq!((pane.screen.cell_at(0, 1).map(|c| c.text), pane.screen.cell_at(0, 2)), (Some("E"), None));
+    put(&[("size", "2 2 1\n")]);
+    mark("600\n");
+    pane.looked = generation(&dir.0, pane.looked);
+    pane.read(pane.looked.0, true);
+    assert_eq!(pane.screen.cell_at(0, 2).map(|c| c.text), Some("W"));
+    // Odd generation with no snapshot yet: rejected while held, accepted once dead.
+    let mut fresh = Pane::default();
+    fresh.path = dir.0.clone();
+    mark("7001\n");
+    fresh.looked = generation(&dir.0, fresh.looked);
+    fresh.read(fresh.looked.0, true);
+    assert_eq!((fresh.seen, fresh.title.as_str()), (None, ""));
+    fresh.read(fresh.looked.0, false);
+    assert_eq!((fresh.seen, fresh.title.as_str()), (Some(fresh.looked.0), "new"));
+}
+
 /// Seeded property & metamorphic harness driving `View::keys`, `View::probed`, `View::ask`, and `View::frame` (resize)
 /// without child shell processes or wall-clock sleeps.
 /// Env knobs: `FUX_PROP_CASES=<N>` (per property; CI default keeps total < 1 s), `FUX_PROP_SEED=<u64>`.
 mod input_prop {
     use crate::sys::Winsize;
     use crate::term::{CellPx, Colours, Slot};
-    use crate::view::{ESCAPE_WAIT, Own, Probe, View};
+    use crate::view::{ESCAPE_WAIT, Own, View};
     use std::fs::{self, File};
     use std::io::{self, Read};
     use std::{path::PathBuf, sync::atomic, sync::mpsc, time::Duration, time::Instant};
@@ -664,8 +722,8 @@ mod input_prop {
                 pump(&mut view, &mut pane, &mut scripts, heard, now, true);
             }
             let asks = rx.try_iter().collect::<String>().matches("\x1b[16t\x1b[c").count();
-            let stopped = matches!(view.asking, Probe::Stopped);
-            Out { pane, scripts, asks, colours: view.colours, cell: view.cell, stopped, carry: view.carry }
+            let (colours, cell, stopped) = (view.asking.colours(), view.asking.cell(), view.asking.stopped());
+            Out { pane, scripts, asks, colours, cell, stopped, carry: view.carry }
         }
     }
 
