@@ -65,6 +65,15 @@ fn staged(name: &str) -> Option<&str> {
     name.strip_prefix('.').and_then(|name| name.strip_suffix(".new"))
 }
 
+/// Whether a name listed is something other than a folder. One that is gone since it was listed is
+/// nothing in its place (a program may remove its own pane while it is looked at); a dangling link is.
+fn no_folder(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound || path.is_symlink(),
+    }
+}
+
 fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries.map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect()
@@ -105,7 +114,7 @@ impl World {
 
     /// A workspace (or a script's own, `.ui.X/`): its entries are panes.
     fn workspace(&mut self, dir: &Path, strict: bool) {
-        if !dir.is_dir() {
+        if no_folder(dir) {
             return self.stranger(dir, "a file where a workspace would be");
         }
         for (_, path) in entries(dir).into_iter().filter(|(name, _)| !name.starts_with('.')) {
@@ -115,7 +124,7 @@ impl World {
 
     /// A pane: its rows, and those being written; and a test's scratch, unless `strict`.
     fn pane(&mut self, dir: &Path, strict: bool) {
-        if !dir.is_dir() {
+        if no_folder(dir) {
             return self.stranger(dir, "a file where a pane would be");
         }
         for (name, path) in entries(dir) {
