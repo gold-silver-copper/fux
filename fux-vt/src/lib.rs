@@ -606,8 +606,8 @@ enum Which {
     Alt,
 }
 
-/// What whoever keeps a terminal tells it of the world outside it.
-#[derive(Default)]
+/// What whoever keeps a terminal tells it of the world outside it, and sets for it: all of it is kept through a
+/// program's full reset (RIS).
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
@@ -621,6 +621,16 @@ pub struct Told {
     colours: Colours,
     /// Whether the background was dark or light (2031's 1 or 2) when last known, kept while none is.
     theme: Option<u8>,
+    /// The most pending history bytes buffered in `Out` (0 disables string history buffering).
+    history_max: usize,
+    keep_rows: bool,
+}
+
+impl Default for Told {
+    fn default() -> Self {
+        let (name, cell, resized, colours, theme) = Default::default();
+        Told { name, cell, resized, colours, theme, history_max: HISTORY_PENDING_MAX, keep_rows: false }
+    }
 }
 
 /// A terminal's own colours, each as far as it said: its default foreground and background (OSC
@@ -666,9 +676,6 @@ pub struct Term {
     dropped: u64,
     /// Where history ends.
     tail: Tail,
-    /// The most pending history bytes buffered in `Out` (0 disables string history buffering).
-    history_max: usize,
-    keep_rows: bool,
     state: State,
     csi: Csi,
     /// The bytes read so far of a character of more than one.
@@ -805,8 +812,6 @@ impl Term {
             marks: Vec::new(),
             dropped: 0,
             tail: Tail::default(),
-            history_max: HISTORY_PENDING_MAX,
-            keep_rows: false,
             state: State::Ground,
             csi: Csi::default(),
             utf8: Vec::new(),
@@ -860,13 +865,13 @@ impl Term {
 
     /// Bounds the pending history bytes kept in `Out` (0 disables string history buffering).
     pub fn set_history_max(&mut self, bytes: usize) {
-        self.history_max = bytes;
+        self.told.history_max = bytes;
     }
 
     /// Keeps each row of the main screen that goes to history, with its cells, in `Out::rows`.
     /// Turned off, it keeps no more; the rows already waiting are still handed over by `take`.
     pub fn set_keep_rows(&mut self, on: bool) {
-        self.keep_rows = on;
+        self.told.keep_rows = on;
     }
 
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
@@ -1191,8 +1196,8 @@ impl Term {
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
-                full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
-                rows_full |= self.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
+                full |= !Term::row_history(row, text, goes_on, self.told.history_max, &mut self.tail, &mut self.out);
+                rows_full |= self.told.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
             }
             self.grid().empty(y, used, blank);
         }
@@ -1203,7 +1208,7 @@ impl Term {
             self.parts(from);
         }
         self.parts(self.margins().1 + 1);
-        if full && self.history_max > 0 {
+        if full && self.told.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }
         if rows_full {
@@ -1584,8 +1589,8 @@ impl Term {
         let (mut full, mut rows_full) = (false, false);
         for (row, goes_on) in with_next(&wrapped).take(up) {
             let text = row.text(goes_on);
-            full |= !Term::row_history(row, text, goes_on, self.history_max, &mut self.tail, &mut self.out);
-            rows_full |= self.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
+            full |= !Term::row_history(row, text, goes_on, self.told.history_max, &mut self.tail, &mut self.out);
+            rows_full |= self.told.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
         }
         wrapped.drain(..up);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
@@ -1613,7 +1618,7 @@ impl Term {
             self.cluster =
                 self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
         }
-        if full && self.history_max > 0 {
+        if full && self.told.history_max > 0 {
             self.refuse(HISTORY_FULL);
         }
         if rows_full {
@@ -1878,7 +1883,6 @@ impl Term {
                     titles: std::mem::take(&mut self.titles),
                     icon: std::mem::take(&mut self.icon),
                     tail: self.tail,
-                    history_max: self.history_max,
                     marks: std::mem::take(&mut self.marks),
                     dropped: self.dropped,
                     #[cfg(test)]

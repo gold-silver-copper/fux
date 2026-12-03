@@ -2112,6 +2112,9 @@ fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
     term.feed(b"y\n");
     let out = term.take(0);
     assert_eq!((out.rows.len(), out.refused.len()), (1, 0));
+    // What the holder set is kept through a program's full reset (RIS).
+    term.feed(b"\x1bcz\n");
+    assert_eq!(term.take(0).rows.len(), 1);
 }
 
 /// The ASCII run test's bits, and the harness's chunks of state, each after a `|`.

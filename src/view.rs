@@ -301,7 +301,8 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     }
     // All of it is written before the terminal is put back; what could not be is why the viewer stopped.
     drop(view.out);
-    let result = result.and(writer.join().unwrap_or(Ok(())));
+    let result =
+        result.and(writer.join().unwrap_or_else(|_| Err(io::Error::other("its writer to the terminal failed"))));
     drop(restore);
     result.map_err(|e| format!("the viewer stopped: {e}"))
 }
