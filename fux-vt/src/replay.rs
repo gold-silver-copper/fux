@@ -92,7 +92,7 @@ impl Term {
         }
         self.tab_stops(&mut out);
         for (slot, [r, g, b]) in &self.palette.0 {
-            let _ = write!(out, "\x1b]{};#{r:02x}{g:02x}{b:02x}\x1b\\", slot.osc());
+            let _ = write!(out, "\x1b]{slot};#{r:02x}{g:02x}{b:02x}\x1b\\");
         }
         let same = self.icon == self.title;
         let names =
@@ -325,12 +325,9 @@ fn print(
         }
         pen(style, cell.style, out);
         let text = told(row.str(cell), edge.saturating_sub(x));
-        let mut chars = text.chars();
-        if chars.next().is_some_and(|first| joiner.joins(first)) {
-            (*joiner, chars) = (Joiner::default(), text.chars());
+        if joiner.apart(text) {
             out.push('\u{200b}');
         }
-        chars.for_each(|c| _ = joiner.joins(c));
         out.push_str(text);
         odd = !(text.len() == 1 && text.is_ascii());
     }
@@ -372,8 +369,8 @@ fn place(
             // (U+200B if the character before would take it into its own, as in `paint`.)
             let mut joiner = Joiner::default();
             let before = cells.cells().iter().take(x).rev().find(|cell| !cell.is_tail());
-            before.map(|cell| cells.str(cell)).unwrap_or_default().chars().for_each(|c| _ = joiner.joins(c));
-            let joins = cells.str(cell).chars().next().is_some_and(|c| joiner.joins(c));
+            joiner.apart(before.map(|cell| cells.str(cell)).unwrap_or_default());
+            let joins = joiner.apart(cells.str(cell));
             out.push_str(if tail { "\x08" } else { "" });
             cell.style.sgr(out);
             let link = cell.link;

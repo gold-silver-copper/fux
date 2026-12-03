@@ -11,12 +11,13 @@ mod replay;
 mod tests;
 pub mod width;
 
+pub use crate::base64::encode_base64 as base64_encode;
 use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
 pub use crate::grid::{CellRef, Row, Width};
 pub use crate::replay::Frame;
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 
 /// The most bytes one control string may have; a longer one is dropped and noted.
@@ -225,13 +226,13 @@ pub enum Slot {
 #[derive(Default)]
 struct Palette(BTreeMap<Slot, [u8; 3]>);
 
-impl Slot {
+impl fmt::Display for Slot {
     /// The OSC that sets or asks for it, with its number.
-    fn osc(self) -> String {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Slot::Foreground => "10".to_string(),
-            Slot::Background => "11".to_string(),
-            Slot::Indexed(n) => format!("4;{n}"),
+            Slot::Foreground => out.write_str("10"),
+            Slot::Background => out.write_str("11"),
+            Slot::Indexed(n) => write!(out, "4;{n}"),
         }
     }
 }
@@ -461,13 +462,8 @@ impl MouseMode {
 
     /// The reports a DEC private mode asks for, if it is one of theirs.
     pub fn of(mode: usize) -> Option<MouseMode> {
-        match mode {
-            9 => Some(MouseMode::X10),
-            1000 => Some(MouseMode::Normal),
-            1002 => Some(MouseMode::Button),
-            1003 => Some(MouseMode::Any),
-            _ => None,
-        }
+        use MouseMode::*;
+        [X10, Normal, Button, Any].into_iter().find(|kind| *kind as usize == mode)
     }
 }
 
@@ -492,16 +488,9 @@ impl CursorShape {
     /// The shape DECSCUSR's number says, if it is one.
     pub fn of(number: usize) -> Option<CursorShape> {
         use CursorShape::*;
-        Some(match number {
-            0 => Default,
-            1 => BlinkingBlock,
-            2 => SteadyBlock,
-            3 => BlinkingUnderline,
-            4 => SteadyUnderline,
-            5 => BlinkingBar,
-            6 => SteadyBar,
-            _ => return None,
-        })
+        [Default, BlinkingBlock, SteadyBlock, BlinkingUnderline, SteadyUnderline, BlinkingBar, SteadyBar]
+            .get(number)
+            .copied()
     }
 }
 
@@ -936,18 +925,16 @@ impl Term {
     /// What was produced since the last time this was asked: the answers, refusals and rows; the history
     /// once `over` bytes of it wait; and the rest (what the program said once) when `over` is 0.
     pub fn take(&mut self, over: usize) -> Out {
+        if over == 0 {
+            return std::mem::take(&mut self.out);
+        }
         let (reply, refused, rows) = (
             std::mem::take(&mut self.out.reply),
             std::mem::take(&mut self.out.refused),
             std::mem::take(&mut self.out.rows),
         );
-        let all = self.waits() >= over;
-        let mut out = Out { reply, refused, rows, ..if all { std::mem::take(&mut self.out) } else { Out::default() } };
-        if all && over > 0 {
-            (self.out.clipboard, self.out.cwd, self.out.notice, self.out.bell) =
-                (out.clipboard.take(), out.cwd.take(), out.notice.take(), std::mem::take(&mut out.bell));
-        }
-        out
+        let history = if self.waits() >= over { std::mem::take(&mut self.out.history) } else { String::new() };
+        Out { reply, refused, rows, history, ..Out::default() }
     }
 
     // ---- history ---------------------------------------------------------
@@ -1560,8 +1547,8 @@ impl Term {
         // then the saved cursor and the character printed last.
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
-        let mut places = vec![if alt { saved } else { cursor }, saved];
-        places.push(last.map_or(cursor, |(row, col, ..)| (row, col, false)));
+        let mut places =
+            [if alt { saved } else { cursor }, saved, last.map_or(cursor, |(row, col, ..)| (row, col, false))];
         let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
@@ -1587,12 +1574,12 @@ impl Term {
             }
         }
         // (A cursor beside its line's text is kept inside the row.)
-        let place = |i: usize| places.get(i).copied().unwrap_or_default();
-        let at = |i: usize| (place(i).0, if place(i).2 { place(i).1.min(cols - 1) } else { place(i).1 });
+        let [cursor_at, saved_at, last_at] =
+            places.map(|(row, col, waits)| (row, if waits { col.min(cols - 1) } else { col }));
         // Blank rows below the cursor go first; a row with something on it is never dropped:
         // rows go to history from the top, and the cursor with them if text below it needs the room.
         let blank_row = |row: &Row| row.cells().iter().all(|c| *c == blank) && !row.continues() && !row.gap();
-        while wrapped.len() > rows.max(at(0).0 + 1) && wrapped.last().is_some_and(blank_row) {
+        while wrapped.len() > rows.max(cursor_at.0 + 1) && wrapped.last().is_some_and(blank_row) {
             wrapped.pop();
         }
         let up = wrapped.len().saturating_sub(rows);
@@ -1608,7 +1595,7 @@ impl Term {
         cut.resize(cols, rows, blank);
         *main = Grid::new(cols, wrapped, rows, blank);
         let fit = |(row, col): (usize, usize)| (row.saturating_sub(up).min(rows - 1), col);
-        let ((row, col), saved_at) = (fit(at(0)), fit(at(1)));
+        let ((row, col), saved_at) = (fit(cursor_at), fit(saved_at));
         let main = &mut self.screen.main.saved;
         (main.row, main.col, main.wrap) = (saved_at.0, saved_at.1.min(cols - 1), saved_at.1 >= cols);
         self.interrupt();
@@ -1624,8 +1611,8 @@ impl Term {
             let here = (row, col.min(cols - 1), col >= cols);
             (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap) = here;
             // The character printed last is where it was in the text: what comes next may join it.
-            let (at_row, at_col) = fit(at(2));
-            let place = last.filter(|_| at(2).0 >= up).map(|(.., under)| (at_row, at_col, under));
+            let (at_row, at_col) = fit(last_at);
+            let place = last.filter(|_| last_at.0 >= up).map(|(.., under)| (at_row, at_col, under));
             self.cluster =
                 self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
         }
@@ -1735,7 +1722,8 @@ impl Term {
             }
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
-            let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
+            // (A character of ASCII is told by itself what joins it: whatever came before.)
+            let mut joiner = Joiner::default();
             joiner.joins(char::from(last));
             (self.screen.cursor.col, self.screen.cursor.wrap) = (end.min(cols - 1), end >= cols);
             let here = (row, self.screen.cursor.col, self.screen.cursor.wrap);
@@ -2034,7 +2022,7 @@ impl Term {
                         (Some(slot), "?") => {
                             if let Some([r, g, b]) = self.answer(slot) {
                                 let answer = format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
-                                self.respond(&format!("\x1b]{};{answer}{end}", slot.osc()));
+                                self.respond(&format!("\x1b]{slot};{answer}{end}"));
                             }
                         }
                         (Some(slot), set) => match colour(set) {
@@ -2332,22 +2320,18 @@ impl Term {
             (0, 0, b'u') => self.restore_cursor(),
             // The kitty keyboard protocol: a program says how it wants keys told (`=` sets, `>`
             // sets and keeps the old flags to come back to, `<` comes back) and asks what is in
-            // force (`?`). Each screen has its own. Only what the terminal that sends the keys
-            // takes is put in force, as that is known when the program asks: with no such
-            // terminal known, nothing is, and the answer is 0. What a program was told stays so.
+            // force (`?`). Each screen has its own; a bit past the protocol's flags (`KEYS`) is none.
             (b'=' | b'>' | b'<' | b'?', 0, b'u') => {
                 // (A number too large to be flags is no flags, not the largest number kept.)
                 let given = if self.csi.huge { 0 } else { self.arg(0, 0) };
                 let (asked, how) = ((given & usize::from(KEYS)) as u8, self.arg(1, 1));
-                // (A flag in force may be put out of force whatever the terminal takes by now.)
-                let out = (given & usize::from(KEYS)) as u8;
                 // (Going back takes a count: one if none is given, none if it is 0.)
                 let (back, which) = (if self.csi.bare { 1 } else { self.arg(0, 0) }, self.csi.private);
                 let (flags, kept) = &mut self.screen.buffer_mut().keys;
                 match which {
                     b'=' => {
                         *flags =
-                            [asked, *flags | asked, *flags & !out].get(how.wrapping_sub(1)).copied().unwrap_or(*flags)
+                            [asked, *flags | asked, *flags & !asked].get(how.wrapping_sub(1)).copied().unwrap_or(*flags)
                     }
                     b'>' => {
                         // The stack is bounded: the oldest entry makes room.
@@ -2552,13 +2536,6 @@ impl Term {
         };
         (color, if subs == 0 { used.min(parts.len()) } else { subs })
     }
-}
-
-/// Base64 of `bytes`, with its padding.
-pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    base64::encode_base64(bytes, &mut out);
-    out
 }
 
 /// Each row of a screen, with whether the next goes on from it.

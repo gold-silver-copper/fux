@@ -48,36 +48,15 @@ pub fn decode_base64(input: &[u8], max_out: usize) -> Result<Vec<u8>, &'static s
     Ok(out)
 }
 
-/// Appends RFC 4648 base64 encoding of `input` to `out`.
-pub fn encode_base64(input: &[u8], out: &mut String) {
-    let (chunks, rem) = input.as_chunks::<3>();
-    for &[a, b, d] in chunks {
-        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(d);
-        for shift in [18, 12, 6, 0] {
-            if let Some(&ch) = B64_ENC.get(((n >> shift) & 63) as usize) {
-                out.push(char::from(ch));
-            }
+/// RFC 4648 base64 of `input`, with its padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let n = chunk.iter().zip([16, 8, 0]).fold(0u32, |n, (byte, shift)| n | u32::from(*byte) << shift);
+        for i in 0..4 {
+            let sign = B64_ENC.get((n >> (18 - 6 * i) & 63) as usize).filter(|_| i <= chunk.len());
+            out.push(sign.map_or('=', |sign| char::from(*sign)));
         }
     }
-    match rem {
-        [a] => {
-            let n = u32::from(*a) << 16;
-            for shift in [18, 12] {
-                if let Some(&ch) = B64_ENC.get(((n >> shift) & 63) as usize) {
-                    out.push(char::from(ch));
-                }
-            }
-            out.push_str("==");
-        }
-        [a, b] => {
-            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
-            for shift in [18, 12, 6] {
-                if let Some(&ch) = B64_ENC.get(((n >> shift) & 63) as usize) {
-                    out.push(char::from(ch));
-                }
-            }
-            out.push('=');
-        }
-        _ => {}
-    }
+    out
 }

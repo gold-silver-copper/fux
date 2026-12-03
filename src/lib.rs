@@ -107,23 +107,25 @@ fn lib() -> Result<(), String> {
     say(installed.as_os_str().as_bytes())
 }
 
-/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir`.
+/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir` (the
+/// owner's alone). Ten names are tried.
 fn unique(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut random = sys::open("/dev/urandom", false)?;
-    loop {
-        let mut bits = [0; 6];
-        random.read_exact(&mut bits)?;
-        let name: String = bits
+    let mut bits = [0; 60];
+    sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for six in bits.as_chunks::<6>().0 {
+        let name: String = six
             .iter()
             .map(|bit| char::from(SIGNS.get(usize::from(*bit) % SIGNS.len()).copied().unwrap_or(b'x')))
             .collect();
         let folder = dir.join(format!("{prefix}{name}"));
         match DirBuilder::new().mode(0o700).create(&folder) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
             made => return made.map(|()| folder),
         }
     }
+    Err(last)
 }
 
 /// The default session's directory, the one a name is a name in: `$XDG_RUNTIME_DIR/fux`; else

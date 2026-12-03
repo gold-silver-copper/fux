@@ -196,25 +196,6 @@ const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2031l\x1b[?2004l\x1b[?1004l\x1b[?9l
 /// What a viewer with no terminal says: here, and before a folder is made for a path it was given.
 pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input";
 
-/// Makes `SESSION/.view.XXXXXX`, a folder no other has, as mkdtemp does.
-fn own_folder(session: &Path) -> io::Result<Own> {
-    let mut bits = [0u8; 64];
-    sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
-    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-    for six in bits.as_chunks::<6>().0 {
-        let name: String =
-            six.iter().map(|b| char::from(*LETTERS.get(usize::from(*b) % LETTERS.len()).unwrap_or(&b'x'))).collect();
-        let path = session.join(format!(".view.{name}"));
-        match fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => return Ok(Own(path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last)
-}
-
 pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), String> {
     let tty = io::stdin().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("standard input: {e}"))?;
     let size = sys::winsize(&tty).map_err(|_| NO_TERMINAL)?;
@@ -235,7 +216,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
             made.map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    let own = own_folder(&session).map_err(|e| format!("{}: {e}", session.display()))?;
+    let own = crate::unique(&session, ".view.").map(Own).map_err(|e| format!("{}: {e}", session.display()))?;
     let ctl = sys::fifo(own.0.join("ctl")).map_err(|e| format!("{}: {e}", own.0.display()))?;
     // (Where it was started: a new shell that has no pane to follow starts there.)
     let cwd = std::env::current_dir().map(|cwd| [cwd.as_os_str().as_encoded_bytes(), b"\n"].concat());
@@ -1058,14 +1039,7 @@ impl View {
         for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
-            let mut chars = new.text.chars();
-            let first = chars.next();
-            let apart = first.is_some_and(|first| joiner.joins(first));
-            if let Some(first) = first.filter(|_| apart) {
-                joiner = Joiner::default();
-                joiner.joins(first);
-            }
-            chars.for_each(|c| _ = joiner.joins(c));
+            let apart = joiner.apart(&new.text);
             let same = new == old;
             if !same {
                 old.clone_from(new);

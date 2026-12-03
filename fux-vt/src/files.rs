@@ -350,15 +350,9 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
         }
         // Two characters that would read back as one are kept apart by U+200B, which
         // takes no room and is no part of either.
-        let mut chars = row.str(cell).chars();
-        if let Some(first) = chars.next()
-            && joiner.joins(first)
-        {
+        if joiner.apart(row.str(cell)) {
             out.push('\u{200b}');
-            joiner = Joiner::default();
-            joiner.joins(first);
         }
-        chars.for_each(|c| _ = joiner.joins(c));
         out.push_str(row.str(cell));
     }
     if style != plain {

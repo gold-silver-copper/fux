@@ -91,6 +91,20 @@ impl Joiner {
         self.before = Some(class);
         joins
     }
+
+    /// Takes in the character `text`, printed after those given before: whether it would join them, and so is to be
+    /// kept apart from them (it then begins anew).
+    pub fn apart(&mut self, text: &str) -> bool {
+        let apart = text.chars().next().is_some_and(|first| self.joins(first));
+        let mut chars = text.chars();
+        if apart {
+            *self = Joiner::default();
+        } else {
+            chars.next();
+        }
+        chars.for_each(|c| _ = self.joins(c));
+        apart
+    }
 }
 
 /// The columns a character of this class adds to its cluster: `tools/unicode.py` has the rule.

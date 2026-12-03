@@ -51,18 +51,6 @@ impl Text {
     }
 }
 
-/// The character `Text::char` wrote (read without asking whether it is UTF-8 again).
-fn decode([lead, b, c, d]: [u8; 4]) -> char {
-    let more = |byte: u8| u32::from(byte & 0x3f);
-    let code = match lead {
-        0..0x80 => u32::from(lead),
-        0xc0..0xe0 => u32::from(lead & 0x1f) << 6 | more(b),
-        0xe0..0xf0 => u32::from(lead & 0xf) << 12 | more(b) << 6 | more(c),
-        _ => u32::from(lead & 7) << 18 | more(b) << 12 | more(c) << 6 | more(d),
-    };
-    char::from_u32(code).unwrap_or('\u{fffd}')
-}
-
 /// What a cell holds: a character one column wide, the first column of one two wide, or the
 /// second column of that (which has no text). So a character's width is never other than its text's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,7 +180,7 @@ impl Row {
     pub(crate) fn push_text(&self, cells: &[Cell], out: &mut String) {
         for cell in cells {
             match cell.glyph {
-                Glyph::Narrow(Text::Char(bytes)) | Glyph::Wide(Text::Char(bytes)) => out.push(decode(bytes)),
+                Glyph::Narrow(Text::Char([byte @ 1..0x80, ..])) => out.push(char::from(byte)),
                 _ => out.push_str(self.str(cell)),
             }
         }
