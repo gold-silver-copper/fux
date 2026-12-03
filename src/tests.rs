@@ -44,6 +44,10 @@ fn what_a_terminal_sends_is_read_in_one_order() {
     ] {
         assert_eq!(read(bytes, whole, late), is, "{:?}", String::from_utf8_lossy(bytes));
     }
+    // Every control byte breaks off a key's sequence, and is not read into it.
+    for c0 in 0..0x20 {
+        assert_eq!(read(&[0x1b, b'[', b'1', b';', b'5', c0, b'A'], false, false), key(5, "", None), "{c0:#04x}");
+    }
 }
 
 #[test]
@@ -172,7 +176,7 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     for cut in 5..rgba.len() {
         assert_eq!(read(&rgba[..cut], true, false), Read::Wait, "{cut}");
     }
-    // The answer about the cell (`CSI 16 t`) is a control sequence, read to its last byte as fux-vt reads one: one
+    // The answer about the cell (`CSI 6 ; H ; W t`) is a control sequence, read to its last byte as fux-vt reads one: one
     // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
     // last byte is a key (Ctrl-PgDn). Its first number is as fux-vt parts it from the rest (at `;`, `:` or an
     // intermediate byte). Cut after its first byte it waits for the rest, whatever came before (no key reader's limit);

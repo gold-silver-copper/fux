@@ -281,7 +281,7 @@ pub enum Read {
     Input(usize, Input),
 }
 
-/// What the terminal answered: a colour (OSC 10, 11, 4), or its cell in pixels (`CSI 16 t`).
+/// What the terminal answered: a colour (OSC 10, 11, 4), or its cell in pixels (`CSI 6 ; H ; W t`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Answer {
     Colour(Slot, [u8; 3]),
@@ -299,10 +299,11 @@ pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
         return read;
     }
     let after = bytes.get(1..).filter(|_| bytes.starts_with(b"\x1b\x1b")).unwrap_or_default();
-    if !late && matches!(after, [0x1b, b'[', b'0'..=b'9', ..]) && words(after, whole, false) == Some(Read::Wait) {
+    let said = words(after, whole, late);
+    if !late && matches!(after, [0x1b, b'[', b'0'..=b'9', ..]) && said == Some(Read::Wait) {
         return Read::Wait;
     }
-    let alone = words(after, whole, late).is_some() || matches!(next(after, whole, true), Some((_, Input::Report(_))));
+    let alone = said.is_some() || matches!(next(after, whole, true), Some((_, Input::Report(_))));
     next(if alone { b"\x1b" } else { bytes }, whole || alone, true)
         .map_or(Read::Wait, |(length, input)| Read::Input(length, input))
 }
@@ -315,7 +316,7 @@ pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
 /// follows), then judged: `rgb:` and three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6,
 /// 9 or 12 hex digits is the colour, anything else is dropped whole. Another control byte (Enter, Ctrl-C, CAN, SUB)
 /// breaks it off: what came is dropped, and that byte and those after it are keys; so is a value past `OSC_MAX` bytes,
-/// at that many. The cell's (`CSI 16 t`) is read as the control sequence it is (ECMA-48), to its last byte, as fux-vt
+/// at that many. The cell's (`CSI 6 ; H ; W t`) is read as the control sequence it is (ECMA-48), to its last byte, as fux-vt
 /// reads one (a 0 before a number allowed; the first ends at `;`, `:` or an intermediate byte), and then judged: one
 /// whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or it is dropped whole; one of another
 /// last byte is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Begun by `ESC [ 6` (or 0s, which a 6 may follow), it waits as a
