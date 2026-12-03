@@ -423,20 +423,6 @@ impl Grid {
         }
     }
 
-    /// Before `cols` of row `row` are written over: a wide character they would cut in two, at either end, becomes
-    /// a blank of `blank`'s looks.
-    #[inline]
-    pub fn part(&mut self, row: usize, cols: Range<usize>, blank: Cell) {
-        let half =
-            |grid: &Grid, col: usize| grid.get(row).and_then(|row| row.cells.get(col)).is_some_and(Cell::is_tail);
-        if cols.start > 0 && half(self, cols.start) {
-            self.fill(row, cols.start - 1..cols.start, blank);
-        }
-        if half(self, cols.end) {
-            self.fill(row, cols.end..cols.end + 1, blank);
-        }
-    }
-
     /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there.
     pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
         self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, pen))
