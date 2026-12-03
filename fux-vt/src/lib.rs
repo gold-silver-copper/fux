@@ -812,7 +812,7 @@ impl Term {
             told: Told::default(),
             margins: Margins::full(rows),
             insert: false,
-            tabs: (0..SIZE_MAX).filter(|_| wrap).map(|c| c % 8 == 0).collect(),
+            tabs: if wrap { (0..SIZE_MAX).map(|c| c % 8 == 0).collect() } else { Vec::new() },
             last: '\0',
             cluster: None,
             under: String::new(),
