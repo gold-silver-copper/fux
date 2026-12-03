@@ -2446,6 +2446,43 @@ fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers
 }
 
 #[test]
+fn a_wide_character_the_terminals_edge_cuts_is_a_blank_whether_the_terminal_joins_or_not() {
+    // A pane 100 columns wide in a terminal of 80, a flag's left half in the terminal's last column.
+    let program = r#"until [ "$(stty size)" = "24 100" ]; do sleep 0.05; done; printf '%79s\360\237\207\272\360\237\207\270' A; exec sleep 600"#;
+    let fake = Fake::new("cutflag", program, (0, 0));
+    until("the pane is asked the terminal's size", || fake.written().contains("\x1b[m\x1b[2J"));
+    send(&fake.inner.0.join("main/one/ctl"), "resize 100 24\n");
+    let edge = |col: usize| {
+        let mut term = fux_vt::Term::new(80, 24);
+        term.feed(fake.written().as_bytes());
+        term.shown().cell_at(0, col).map(|cell| cell.text.to_string())
+    };
+    until("the row is drawn", || edge(78).as_deref() == Some("A"));
+    assert_eq!(edge(79).as_deref(), Some(" "), "joining off");
+    // (A terminal that joins as fux does: it is told so, and the frame is drawn again.)
+    fake.send(&["\x1b[?2027;2$y"]);
+    until("joining is on", || fake.written().contains("\x1b[?2027h"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(edge(79).as_deref(), Some(" "), "joining on");
+    fake.quit();
+}
+
+#[test]
+fn a_terminal_of_no_rows_or_no_columns_asks_the_pane_no_size_and_its_next_size_is_asked() {
+    let fake = Fake::new("zero", r"stty raw -echo; printf '\033[?2048h'; exec cat -v", (0, 0));
+    until("the pane is told 80x24", || fake.screen().ends_with("^[[48;24;80;0;0t"));
+    let cleared = || fake.written().matches("\x1b[2J").count();
+    for (rows, cols) in [(0, 80), (24, 0), (30, 90)] {
+        let drawn = cleared();
+        fuxix::set_winsize(&fake.master, fuxix::Winsize { rows, cols, xpixel: 0, ypixel: 0 }).unwrap();
+        until(&format!("the viewer draws at {cols}x{rows}"), || cleared() > drawn);
+    }
+    until("the pane is told 90x30", || fake.screen().ends_with("^[[48;24;80;0;0t^[[48;30;90;0;0t"));
+    assert!(!read(&fake.inner.0.join("main/one/log")).contains("resize"), "a resize was refused");
+    fake.quit();
+}
+
+#[test]
 fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_no_more_after_its_deadline() {
     // The pane's program is told of turns of the theme (2031), shows the first byte it reads, and asks its
     // background once it reads a second.
