@@ -150,7 +150,7 @@ impl Term {
                 Style::default()
             });
             // (The cells it has room for: not a wide character's first half, its second cut off.)
-            let end = used(row.cells().get(..cols).unwrap_or(row.cells()));
+            let end = used(row.cells()).min(cols);
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
             let odd = print(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);

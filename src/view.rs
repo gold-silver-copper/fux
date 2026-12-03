@@ -1134,9 +1134,10 @@ fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
         return;
     }
     let mut bytes = String::from("\x1b[0;93;48;5;236m"); // (Colour 11 on 236.)
-    bytes.extend(format!(" {text} ").chars().take(SIZE_MAX / 2).map(|c| if c.is_control() { '?' } else { c }));
+    let (text, mut count) = ([' '].into_iter().chain(text.chars()).chain([' ']).take(SIZE_MAX / 2), 0);
+    bytes.extend(text.inspect(|_| count += 1).map(|c| if c.is_control() { '?' } else { c }));
     // One row with room for all of it and a column to spare, so that nothing wraps.
-    let mut term = Term::new(2 * bytes.len() + 1, 1);
+    let mut term = Term::new(2 * count + 1, 1);
     term.feed(bytes.as_bytes());
     let cell = |x: usize| term.shown().cell_at(0, x);
     let row = back.len().checked_sub(w).and_then(|at| back.get_mut(at..)).unwrap_or_default();

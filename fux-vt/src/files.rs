@@ -77,7 +77,7 @@ impl Shown {
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells, looks and links.
 pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
-    let mut term = Term::sized(cols, styled.lines().count(), false);
+    let mut term = Term::reader(cols, styled.lines().count());
     let mut bytes = String::new();
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
         // A row's links are kept if each is ended before the next opens and in its row, and they are
@@ -240,13 +240,14 @@ impl FromStr for Ctl {
             }
             Some("colours") => {
                 let wrong = "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -";
-                let told = words.map(|word| match word {
+                let mut next = || match words.next().ok_or(wrong)? {
                     "-" => Ok(None),
-                    _ => colour(word).filter(|_| word.len() == 7 && word.starts_with('#')).map(Some).ok_or(wrong),
-                });
-                let told = told.collect::<Result<Vec<_>, _>>()?;
-                let [foreground, background, ref palette @ ..] = told[..] else { return Err(wrong) };
-                Ctl::Colours(Colours { foreground, background, palette: palette.try_into().map_err(|_| wrong)? })
+                    word => colour(word).filter(|_| word.len() == 7 && word.starts_with('#')).map(Some).ok_or(wrong),
+                };
+                let (foreground, background, mut palette) = (next()?, next()?, [None; 16]);
+                palette.iter_mut().try_for_each(|slot| next().map(|colour| *slot = colour))?;
+                let colours = Ctl::Colours(Colours { foreground, background, palette });
+                words.next().is_none().then_some(colours).ok_or(wrong)?
             }
             _ => {
                 return Err(
