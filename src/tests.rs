@@ -93,7 +93,7 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     probe.hear(Answer::Colour(Slot::Indexed(1), p1));
     probe.hear(Answer::Cell(cell));
     assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
-    assert!(!probe.over(false, t0 + s(9)) && probe.colours().is_none());
+    assert!(!probe.over(false, t0 + s(9)) && got(&probe) == (None, None));
     assert!(probe.over(true, t0 + s(9)) && got(&probe) == (Some(told(Some(dark), Some(p1))), Some(cell)));
     probe.hear(background(light));
     assert!(!probe.over(true, t0 + s(10)) && got(&probe) == (Some(told(Some(light), None)), None));
@@ -105,12 +105,15 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     // A→B→A while a set is out clears the cell at once, discards the stale answer, and asks once more.
     assert!(probe.ask(t0 + s(12)));
     probe.hear(Answer::Cell(cell));
-    assert!(!probe.seen(b, t0 + s(12)) && !probe.seen(a, t0 + s(12)));
-    assert!(probe.over(true, t0 + s(12)) && probe.cell().is_none());
+    assert!(!probe.over(true, t0 + s(12)) && probe.cell() == Some(cell));
+    assert!(probe.ask(t0 + s(13)));
     probe.hear(Answer::Cell(cell));
-    assert!(!probe.over(true, t0 + s(13)) && probe.cell() == Some(cell));
-    assert!(!probe.seen(a, t0 + s(14)) && probe.cell() == Some(cell));
-    assert!(probe.seen(b, t0 + s(14)) && probe.cell().is_none());
+    assert!(!probe.seen(b, t0 + s(13)) && probe.cell().is_none() && !probe.seen(a, t0 + s(13)));
+    assert!(probe.over(true, t0 + s(13)) && probe.cell().is_none());
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.over(true, t0 + s(14)) && probe.cell() == Some(cell));
+    assert!(!probe.seen(a, t0 + s(15)) && probe.cell() == Some(cell));
+    assert!(probe.seen(b, t0 + s(15)) && probe.cell().is_none());
     // Past its deadline a set is published as far as it was answered, and the questions are asked no more: not the
     // turn that waited, nor a later one; a later resize still clears the cell.
     let mut probe = Probe::new(a);

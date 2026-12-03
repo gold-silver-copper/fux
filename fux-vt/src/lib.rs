@@ -597,7 +597,8 @@ enum Which {
 pub struct Told {
     /// What this terminal is called and its version, for a program that asks (XTVERSION).
     pub name: String,
-    /// The size of a cell in pixels of the terminal the screen is shown on, as last told to `Term::resize`.
+    /// The size of a cell in pixels of the terminal the screen is shown on, as last told to `Term::resize`: a program
+    /// is told pixels only from it (none while `None`).
     cell: Option<CellPx>,
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
