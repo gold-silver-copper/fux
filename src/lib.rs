@@ -243,14 +243,15 @@ pub fn lines(kept: &mut Vec<u8>, read: &[u8], most: usize) -> Vec<Option<String>
 /// are a pane's: koh, which leaves a session by one. (The terminal's words are no key: its mouse and its window's
 /// focus no key going down, any other a sequence that is no key.)
 pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
-    Some(match keys::next(bytes, whole)? {
-        (length, keys::Input::Key(name, event)) => {
-            (length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone))
+    match keys::next(bytes, whole) {
+        keys::Read::Key(length, name, event) => {
+            Some((length, name, event.is_none_or(|event| event.phase != keys::Phase::Release && !event.alone)))
         }
-        (length, keys::Input::Report(report)) => {
-            (length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_)))
+        keys::Read::Report(length, report) => {
+            Some((length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_))))
         }
-    })
+        keys::Read::Wait | keys::Read::Drop(_) | keys::Read::Answer(_, _) => None,
+    }
 }
 
 /// Which run a pane's folder is of: the number in its `run`, 128 random bits its holder wrote there once, as

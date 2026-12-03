@@ -4,7 +4,7 @@
 //! sends what is typed to its `in`, and runs the script `keys/KEY` for a key that has one. It
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
-use crate::keys::{self, Answer, Input, Reply, Report};
+use crate::keys::{self, Answer, Phase, Read, Report};
 use crate::sys::{self, Winsize};
 use crate::term::files::{Ctl, Shown};
 use crate::term::{
@@ -15,7 +15,7 @@ use crate::{Stamp, is_name, stamp, text};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read as _, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ pub(crate) struct View {
     kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
-    down: Vec<((u32, u8), (PathBuf, Folder))>,
+    down: Vec<(keys::Key, (PathBuf, Folder))>,
     /// If the terminal joins characters into clusters as fux does (its mode 2027): whether
     /// this viewer was the one to turn that on.
     joins: Option<bool>,
@@ -542,71 +542,36 @@ impl View {
                 at += END.len();
                 continue;
             }
-            // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
-            // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
-            // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
-            // ESC held in it is let go.)
-            let late = old.is_some();
-            let whole = late || (whole && !self.kitty);
-            // The terminal's answer to its questions, whenever it comes, is no key.
-            match keys::reply(rest, whole, late) {
-                Reply::Key => {}
-                Reply::Maybe | Reply::Begun => {
-                    waits = true;
-                    break;
-                }
-                Reply::Taken(length, answer) => {
-                    if let Some(answer) = answer {
-                        self.asking.hear(answer);
-                    }
-                    at += length;
-                    continue;
-                }
-            }
-            // A report cut short is dropped at the first byte that cannot go on with it (which is a key), else at
-            // its deadline: no byte of it is a key, and no key waits behind it.
-            match keys::unended(rest) {
-                Some(length) if length < rest.len() || late => {
-                    at += length;
-                    continue;
-                }
-                Some(_) => {
-                    waits = true;
-                    break;
-                }
-                None => {}
-            }
-            // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself. Before
-            // what may be the cell's answer (`ESC [ 6`), it waits with it for its last byte: `ESC ESC [ 6 ~` is
-            // Alt-PgDn, one key. At their deadline, the ESC is the Escape key and the answer begun is dropped.
-            let after = rest.get(1..).filter(|_| rest.starts_with(b"\x1b\x1b"));
-            let begun = |after: &[u8]| after.starts_with(b"\x1b[") && keys::reply(after, whole, false) == Reply::Begun;
-            let alone = after.is_some_and(|after| reported(after, whole, late));
-            let next = keys::next(if alone { b"\x1b" } else { rest }, whole || alone);
-            let Some((length, input)) = next.filter(|_| late || !after.is_some_and(begun)) else {
+            // With keys in the kitty protocol's form, what begins with ESC waits for its end however slowly it comes;
+            // else only for a moment (`whole`). Every part held past its deadline (`old`) is late and judged whole.
+            let read = keys::read(rest, whole && !self.kitty, old.is_some());
+            let length = read.length();
+            if length == 0 {
                 if old.take().is_some() {
                     continue;
                 }
                 waits = true;
                 break;
-            };
+            }
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
-            match input {
-                Input::Key(name, _) if name == "paste-start" => {
+            match read {
+                Read::Wait | Read::Drop(_) => {}
+                Read::Answer(_, answer) => self.asking.hear(answer),
+                Read::Key(_, name, _) if name == "paste-start" => {
                     // (Whether its program wants a paste marked is read when the paste begins, and kept: it ends as it began.)
                     let marked = has.as_deref().is_some_and(|pane| asks(pane).paste);
                     self.pasting = Some(marked);
                     self.typed.extend_from_slice(if marked { raw } else { &[] });
                 }
-                Input::Key(name, event) => self.key(&name, raw, event, has.as_deref()),
-                Input::Report(Report::Mouse { button, x, y, release }) => {
+                Read::Key(_, name, event) => self.key(&name, raw, event, has.as_deref()),
+                Read::Report(_, Report::Mouse { button, x, y, release }) => {
                     self.mouse((button, x, y, release), has.as_deref());
                 }
                 // (It was asked last of a set of questions: its answer ends that set.)
-                Input::Report(Report::Attributes) => self.probed(true, now()),
+                Read::Report(_, Report::Attributes) => self.probed(true, now()),
                 // The window's own focus: for the pane shown, if it asked to be told.
-                Input::Report(Report::Focus(window)) => {
+                Read::Report(_, Report::Focus(window)) => {
                     self.window = window;
                     if let Some(pane) = self.told_focus.clone().filter(|pane| asks(pane).focus) {
                         self.send();
@@ -615,18 +580,18 @@ impl View {
                 }
                 // The terminal's answer about joining characters into clusters (mode 2027): set (1,
                 // or 3 for good) or not set but known (2), which is then turned on.
-                Input::Report(Report::Mode(2027, state)) if self.joins.is_none() => {
+                Read::Report(_, Report::Mode(2027, state)) if self.joins.is_none() => {
                     self.joins = matches!(state, 1..=3).then_some(state == 2);
                     if self.joins == Some(true) {
                         self.write("\x1b[?2027h".into());
                     }
                 }
                 // The kitty protocol's flags in force on the terminal: from here on its keys come so.
-                Input::Report(Report::Keys(kitty)) => self.kitty = kitty,
+                Read::Report(_, Report::Keys(kitty)) => self.kitty = kitty,
                 // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
-                Input::Report(Report::Theme) => self.ask(now()),
-                // (Any other report, or one cut short that a key ended, is no key either.)
-                Input::Report(_) => {}
+                Read::Report(_, Report::Theme) => self.ask(now()),
+                // (Any other report is no key either.)
+                Read::Report(_, Report::Mode(_, _) | Report::Other) => {}
             }
             if self.waiting() {
                 break;
@@ -718,16 +683,18 @@ impl View {
         // is let go, to whoever got its press, and only a press makes it someone's: a repeat or a
         // release with no press goes nowhere, nor does one of a key that ran a script.
         // (A sign may be told by its own number when pressed and by its key's when let go.)
-        let same = |key: &(u32, u8)| event.is_some_and(|(id, sign, ..)| *key == id || Some(*key) == sign);
-        if let Some((_, _, kind, _)) = event {
+        if let Some(event) = event {
+            let same = |key: &keys::Key| *key == event.key || Some(*key) == event.shifted;
             let went = self.down.iter().find(|(key, _)| same(key)).map(|(_, went)| went.clone());
-            if kind != 2 {
+            if event.phase != Phase::Repeat {
                 self.down.retain(|(key, _)| !same(key));
             }
-            match (kind, went) {
-                (1, _) => {}
-                (2 | 3, Some((directory, folder))) => return self.pass(&directory, &folder, raw),
-                _ => return,
+            match (event.phase, went) {
+                (Phase::Press, _) => {}
+                (Phase::Repeat | Phase::Release, Some((directory, folder))) => {
+                    return self.pass(&directory, &folder, raw);
+                }
+                (Phase::Repeat | Phase::Release | Phase::Other, _) => return,
             }
         }
         self.message.clear();
@@ -742,10 +709,10 @@ impl View {
         // a key typed to one that does not is typed, and no more.)
         let went = has.filter(|pane| releases(pane)).and_then(|pane| Some((pane.to_path_buf(), Folder::of(pane)?)));
         // Which keys are down is remembered for their repeats and releases: the last 64.
-        if let Some(((id, ..), went)) = event.zip(went) {
+        if let Some((event, went)) = event.zip(went) {
             let extra = (self.down.len() + 1).saturating_sub(64);
             self.down.drain(..extra);
-            self.down.push((id, went));
+            self.down.push((event.key, went));
         }
     }
 
@@ -1306,13 +1273,6 @@ impl Probe {
         *self = if missed { Probe::Stopped } else { Probe::Idle };
         Some((request.colours, request.cell.filter(|_| !request.stale), request.again && self.ask(now)))
     }
-}
-
-/// Whether `bytes` begin with the terminal's own words: an answer (or what may become one), or a report.
-fn reported(bytes: &[u8], whole: bool, late: bool) -> bool {
-    keys::reply(bytes, whole, late) != Reply::Key
-        || keys::unended(bytes).is_some()
-        || matches!(keys::next(bytes, whole), Some((_, Input::Report(_))))
 }
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to
