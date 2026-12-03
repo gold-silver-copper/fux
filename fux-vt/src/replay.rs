@@ -2,7 +2,7 @@
 
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
-use crate::{Cursor, CursorShape, Links, Modes, Style, Term, Which, with_next};
+use crate::{Cursor, CursorShape, Links, Modes, MouseMode, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
@@ -86,7 +86,7 @@ impl Term {
             // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
             let (flags, kept) = &buffer.keys;
             for (i, flags) in kept.iter().chain([flags]).enumerate() {
-                let _ = write!(out, "\x1b[{}u", if i == 0 { format!("={flags};1") } else { format!(">{flags}") });
+                let _ = if i == 0 { write!(out, "\x1b[={flags};1u") } else { write!(out, "\x1b[>{flags}u") };
             }
         }
         self.tab_stops(&mut out);
@@ -103,18 +103,15 @@ impl Term {
         place(grid, cursor, live.1, restore.then_some((saved.1, saved.2)), &self.screen.links, &mut out);
         // The modes that are not as a reset leaves them (the keypad's as most terminals know it).
         let (screen, mut modes) = (&self.screen, self.screen.modes);
-        let switches = modes.switches().into_iter().filter(|switch| *switch.2);
-        let switches = switches.map(|(mode, ..)| if mode == 66 { "\x1b=".into() } else { format!("\x1b[?{mode}h") });
+        for (mode, ..) in modes.switches().into_iter().filter(|switch| *switch.2) {
+            let _ = if mode == 66 { out.write_str("\x1b=") } else { write!(out, "\x1b[?{mode}h") };
+        }
+        let _ = screen.modes.mouse.number().map(|mouse| write!(out, "\x1b[?{mouse}h"));
+        let more = [(self.insert, "\x1b[4h"), (!screen.autowrap, "\x1b[?7l"), (!screen.cursor_shown, "\x1b[?25l")];
+        more.into_iter().filter(|more| more.0).for_each(|(_, more)| out.push_str(more));
         let shape = screen.cursor_shape.number();
-        let more = [
-            screen.modes.mouse.number().map(|mouse| format!("\x1b[?{mouse}h")),
-            self.insert.then(|| "\x1b[4h".into()),
-            (!screen.autowrap).then(|| "\x1b[?7l".into()),
-            (!screen.cursor_shown).then(|| "\x1b[?25l".into()),
-            (shape != 0).then(|| format!("\x1b[{shape} q")),
-            (!screen.sync).then(|| "\x1b[?2026l".into()),
-        ];
-        switches.chain(more.into_iter().flatten()).for_each(|mode| out.push_str(&mode));
+        let _ = (shape != 0).then(|| write!(out, "\x1b[{shape} q"));
+        out.push_str(if screen.sync { "" } else { "\x1b[?2026l" });
         if self.screen.links.active != 0 {
             self.screen.links.tell(self.screen.links.active, &mut out);
         }
@@ -153,7 +150,7 @@ impl Term {
                 Style::default()
             });
             // (The cells it has room for: not a wide character's first half, its second cut off.)
-            let end = used(row).min(cols);
+            let end = used(row.cells().get(..cols).unwrap_or(row.cells()));
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
             let odd = print(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
@@ -179,14 +176,13 @@ impl Term {
         for (i, (mode, _, on)) in modes.switches().into_iter().enumerate() {
             if olds.and_then(|olds| olds.get(i).copied()) != Some(*on) {
                 let _ = match mode {
-                    66 => write!(out, "{}", if *on { "\x1b=" } else { "\x1b>" }),
+                    66 => out.write_str(if *on { "\x1b=" } else { "\x1b>" }),
                     _ => write!(out, "\x1b[?{mode}{}", if *on { 'h' } else { 'l' }),
                 };
             }
         }
         if old.map(|old| old.mouse) != Some(modes.mouse) {
-            let off =
-                old.map_or([Some(9), Some(1000), Some(1002), Some(1003)], |old| [old.mouse.number(), None, None, None]);
+            let off = old.map_or(MouseMode::ALL.map(MouseMode::number), |old| [old.mouse.number(), None, None, None]);
             off.iter().flatten().for_each(|mode| _ = write!(out, "\x1b[?{mode}l"));
             if let Some(mode) = modes.mouse.number() {
                 let _ = write!(out, "\x1b[?{mode}h");
@@ -292,7 +288,7 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, 
         }
         let wide = grid.get(y + 1).and_then(|next| next.cells().first()).is_some_and(Cell::is_wide);
         let (cells, gap) = (row.cells(), goes_on && wide && row.gap() && !waits.iter().flatten().any(|at| at.0 == y));
-        let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(row) };
+        let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(cells) };
         // (Wrapped into, a row has a character at least.)
         let end = used.max(usize::from(wrapped));
         if print(row, end, row.cells().len(), &mut joiner, &mut style, links, out)
@@ -309,9 +305,9 @@ fn paint(grid: &[Row], waits: [Option<(usize, usize, bool)>; 2], links: &Links, 
     }
 }
 
-/// How many of a row's cells are up to its last that is not a blank of the default pen.
-fn used(row: &Row) -> usize {
-    row.cells().iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
+/// How many of `cells` are up to the last that is not a blank of the default pen.
+fn used(cells: &[Cell]) -> usize {
+    cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
 }
 
 /// The pen `to`, if `style` is not it already.

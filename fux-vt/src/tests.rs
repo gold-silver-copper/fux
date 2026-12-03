@@ -1005,6 +1005,11 @@ fn the_words_of_how_input_is_sent_read_back_and_wrapped_rows_and_lines_gone_are_
     assert_eq!(term.words(), "appcursor paste mousesgr mouse1002");
     let mut back = Term::new(12, 4);
     assert_eq!(crate::Modes::parse(&term.words()), term.screen.modes());
+    // Of the mouse reports, the first of 9, 1000, 1002, 1003, whatever their order, spelled as written; the first keys.
+    let modes = crate::Modes::parse("mouse1003 mouse+9 mouse1000 keysx keys5 keys7 mouse09 focus");
+    assert_eq!((modes.mouse, modes.keys, modes.focus), (crate::MouseMode::Normal, 5, true));
+    let modes = crate::Modes::parse("mouse1002 mouse9 mouse0 mouse 1000 paste");
+    assert_eq!((modes.mouse, modes.keys, modes.focus, modes.paste), (crate::MouseMode::X10, 0, false, true));
     // The styled rows, fed row by row, are the same screen.
     for (row, line) in term.styled().lines().enumerate() {
         back.feed(format!("\x1b[{};1H{line}", row + 1).as_bytes());
