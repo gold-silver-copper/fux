@@ -1232,7 +1232,8 @@ impl Probe {
     }
 
     /// When the terminal's size changes, the cell is none at once (any set out hears none either, even if the size
-    /// comes back: its font may have changed) and the questions are asked again. Returns whether to ask now.
+    /// comes back: its font may have changed) and the questions are asked again (not once a deadline was missed: its
+    /// cell stays none for good). Returns whether to ask now.
     pub(crate) fn seen(&mut self, size: Winsize, now: Instant) -> bool {
         if size == self.size {
             return false;
@@ -1339,7 +1340,8 @@ mod tests {
 
     #[test]
     fn a_pane_snapshot_commits_only_after_its_generation_check() {
-        let dir = Own(crate::unique(&std::env::temp_dir(), "fux-pane-read-").unwrap());
+        let base = crate::var("TMPDIR").or_else(|| Some(PathBuf::from(env!("OUT_DIR"))).filter(|p| p.is_dir()));
+        let dir = Own(crate::unique(&base.unwrap_or_else(std::env::temp_dir), "fux-pane-read-").unwrap());
         fs::create_dir(dir.0.join("shown")).unwrap();
         let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| fs::write(dir.0.join(f), t).unwrap());
         let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
