@@ -33,10 +33,10 @@ const TYPED_MAX: usize = 64 << 10;
 const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long the start of an escape sequence waits for the rest of it: after that an ESC by
 /// itself is the Escape key.
-const ESCAPE_WAIT: Duration = Duration::from_millis(4);
+pub(crate) const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
 /// begun (or, in the kitty protocol, any escape sequence) waits for its end.
-const PROBE_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(10);
 /// For how long after a key went to a pane its echo is looked for every millisecond.
 const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
@@ -102,14 +102,14 @@ impl Folder {
 
 /// A folder of the viewer's, which goes with all that is in it when it is let go, however that
 /// comes about: its own in the session, and in that one a key script's.
-struct Own(PathBuf);
+pub(crate) struct Own(pub(crate) PathBuf);
 impl Drop for Own {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-struct View {
+pub(crate) struct View {
     session: PathBuf,
     workspace: String,
     keys: PathBuf,
@@ -140,28 +140,28 @@ struct View {
     pane: Pane,
     message: String,
     /// The questions about the terminal's colours, asked one set at a time.
-    asking: Probe,
+    pub(crate) asking: Probe,
     /// The terminal's colours, as far as it answered the last set of them; none before the first is over.
-    colours: Option<Colours>,
+    pub(crate) colours: Option<Colours>,
     /// The terminal's cell in pixels, as it answered `CSI 16 t` in the last set over, if it did and no change of the
     /// terminal's size was seen since that set was asked; and its size when last seen (when that is another, the cell
     /// may be: its font, so it is none until a set asked after the change is over).
-    cell: Option<CellPx>,
+    pub(crate) cell: Option<CellPx>,
     asked_at: Winsize,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole), and how many.
-    held: Option<(Instant, usize)>,
+    pub(crate) held: Option<(Instant, usize)>,
     /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
     /// out), and whether it said its keys come in that protocol's form (flag 1): no key is then a lone ESC.
     flags: u8,
-    kitty: bool,
+    pub(crate) kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
     /// If the terminal joins characters into clusters as fux does (its mode 2027): whether
     /// this viewer was the one to turn that on.
-    joins: Option<bool>,
+    pub(crate) joins: Option<bool>,
     /// The pane that was told it has the keys (it asked to be told: mode 1004).
-    told_focus: Option<PathBuf>,
+    pub(crate) told_focus: Option<PathBuf>,
     /// Each tab's `notice` as it was last looked at: the file's stamp, and whether it has one
     /// this viewer has not shown while that tab was shown yet.
     notices: HashMap<String, (Stamp, bool)>,
@@ -169,16 +169,16 @@ struct View {
     /// What the terminal was last asked to report (the mouse, its window's focus).
     modes: String,
     /// Whether the terminal's window has the keys, as far as it told.
-    window: bool,
+    pub(crate) window: bool,
     /// The pane shown at the last look, and its `clipboard` file as it was then.
     copied: Option<(PathBuf, Stamp)>,
     /// The title this viewer gave its own terminal, if any.
     title: Option<String>,
-    carry: Vec<u8>,
+    pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
     /// When a key last went to a pane: its echo is looked for often for a moment after.
     keyed: Option<Instant>,
-    pasting: Option<bool>,
+    pub(crate) pasting: Option<bool>,
     /// The key scripts that still run, each with its folder, with when it started while the keys
     /// wait for it (two seconds, or while a pane it showed is shown), and whether it showed a pane:
     /// the keys wait for it again when that pane has ended. And how many were given a folder: the next one's is that number.
@@ -187,6 +187,8 @@ struct View {
     /// The viewer's folder in the session, `.view.XXXXXX`: its FIFO (`ctl`), where it was started (`cwd`).
     own: Own,
     ctl_line: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) hook: Option<Vec<PathBuf>>,
 }
 
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
@@ -238,49 +240,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         })
     };
     let writer = writer.map_err(|e| format!("cannot start a thread: {e}"))?;
-    let mut view = View {
-        session,
-        workspace,
-        asking: Probe::default(),
-        cell: None,
-        asked_at: size,
-        held: None,
-        flags: 0,
-        kitty: false,
-        keys,
-        tty,
-        out,
-        unwritten: 0,
-        size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
-        front: Vec::new(),
-        back: Vec::new(),
-        links: HashSet::new(),
-        from: None,
-        tabs: Vec::new(),
-        listed: None,
-        focus: None,
-        shown: Vec::new(),
-        pane: Pane::default(),
-        message: String::new(),
-        down: Vec::new(),
-        colours: None,
-        joins: None,
-        told_focus: None,
-        notices: HashMap::new(),
-        cursor: String::new(),
-        modes: String::new(),
-        window: true,
-        title: None,
-        copied: None,
-        carry: Vec::new(),
-        typed: Vec::new(),
-        keyed: None,
-        pasting: None,
-        scripts: Vec::new(),
-        ran: 0,
-        own,
-        ctl_line: Vec::new(),
-    };
+    let mut view = View::new((session, workspace, keys, own), tty, out, size);
     // (The terminal is asked to say when its theme turns, mode 2031, its colours and its cell, the device attributes last.)
     view.asking.ask(Instant::now());
     let asks = format!("\x1b[?2027$p\x1b[?2031h{}", questions());
@@ -302,6 +262,53 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
 }
 
 impl View {
+    pub(crate) fn new(d: (PathBuf, String, PathBuf, Own), tty: File, out: mpsc::Sender<String>, size: Winsize) -> Self {
+        Self {
+            session: d.0,
+            workspace: d.1,
+            asking: Probe::default(),
+            cell: None,
+            asked_at: size,
+            held: None,
+            flags: 0,
+            kitty: false,
+            keys: d.2,
+            tty,
+            out,
+            unwritten: 0,
+            size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
+            front: Vec::new(),
+            back: Vec::new(),
+            links: HashSet::new(),
+            from: None,
+            tabs: Vec::new(),
+            listed: None,
+            focus: None,
+            shown: Vec::new(),
+            pane: Pane::default(),
+            message: String::new(),
+            down: Vec::new(),
+            colours: None,
+            joins: None,
+            told_focus: None,
+            notices: HashMap::new(),
+            cursor: String::new(),
+            modes: String::new(),
+            window: true,
+            title: None,
+            copied: None,
+            carry: Vec::new(),
+            typed: Vec::new(),
+            keyed: None,
+            pasting: None,
+            scripts: Vec::new(),
+            ran: 0,
+            own: d.3,
+            ctl_line: Vec::new(),
+            #[cfg(test)]
+            hook: None,
+        }
+    }
     /// Hands the terminal's writer something to write.
     fn write(&mut self, text: String) {
         self.unwritten += 1;
@@ -333,7 +340,7 @@ impl View {
                     Some(line) => self.command(line),
                 }
             }
-            self.probed(false);
+            self.probed(false, Instant::now());
             if self.frame()? || n > 0 {
                 active = Instant::now();
             }
@@ -371,14 +378,17 @@ impl View {
             // (Keys wait for the first look at a workspace: one with no pane gets its shell there, and they are its.)
             if !self.waiting() && !self.carry.is_empty() && self.listed.is_some() {
                 // When the terminal sent nothing more for a moment, a lone ESC is the Escape key.
-                self.keys(heard.elapsed() >= ESCAPE_WAIT);
+                self.keys(heard.elapsed() >= ESCAPE_WAIT, Instant::now());
             }
         }
     }
 
     /// Whether the keys wait: for every script started that neither ended, showed a pane nor ran two seconds.
     fn waiting(&self) -> bool {
-        self.scripts.iter().any(|(_, _, since, _)| since.is_some())
+        let active = self.scripts.iter().any(|(_, _, since, _)| since.is_some());
+        #[cfg(test)]
+        let active = active || self.hook.as_ref().is_some_and(|ran| !ran.is_empty());
+        active
     }
 
     /// The pane the keys go to and the terminal shows: the one a script showed, else the focused tab.
@@ -493,7 +503,7 @@ impl View {
 
     /// Takes the keys out of what was typed. With `whole`, nothing more came
     /// for a moment, so a lone ESC is the Escape key.
-    fn keys(&mut self, whole: bool) {
+    pub(crate) fn keys(&mut self, whole: bool, now: Instant) {
         let bytes = std::mem::take(&mut self.carry);
         // The keys are for the pane shown now, which a command may have changed since it was last drawn.
         self.list(false);
@@ -506,7 +516,7 @@ impl View {
         // Bytes held past their deadline are judged as they stand, by themselves (whole), before any that came
         // after them: those are judged on their own, never taken as their rest. (What would wait even so, a key's
         // sequence cut short, goes on with them.)
-        let mut old = since.filter(|(at, _)| at.elapsed() >= PROBE_WAIT).map(|(_, length)| length);
+        let mut old = since.filter(|(at, _)| now.duration_since(*at) >= PROBE_WAIT).map(|(_, length)| length);
         let (mut at, mut waits) = (0, false);
         while let Some(all) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if old.is_some_and(|old| at >= old) {
@@ -593,7 +603,7 @@ impl View {
                     self.mouse((button, x, y, release), has.as_deref());
                 }
                 // (It was asked last of a set of questions: its answer ends that set.)
-                Input::Report(Report::Attributes) => self.probed(true),
+                Input::Report(Report::Attributes) => self.probed(true, now),
                 // The window's own focus: for the pane shown, if it asked to be told.
                 Input::Report(Report::Focus(window)) => {
                     self.window = window;
@@ -613,7 +623,7 @@ impl View {
                 // The kitty protocol's flags in force on the terminal: from here on its keys come so.
                 Input::Report(Report::Keys(kitty)) => self.kitty = kitty,
                 // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
-                Input::Report(Report::Theme) => self.ask(),
+                Input::Report(Report::Theme) => self.ask(now),
                 // (Any other report, or one cut short that a key ended, is no key either.)
                 Input::Report(_) => {}
             }
@@ -627,7 +637,7 @@ impl View {
             (Some(old), Some((since, _))) => Some((since, old - at)),
             _ if waits => {
                 let since = since.map(|(since, _)| since).filter(|_| at == 0);
-                Some((since.unwrap_or_else(Instant::now), bytes.len() - at))
+                Some((since.unwrap_or(now), bytes.len() - at))
             }
             _ => None,
         };
@@ -637,8 +647,8 @@ impl View {
 
     /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
     /// at its deadline: its answers are the terminal's colours and cell, and a set asked meanwhile is asked now.
-    fn probed(&mut self, answered: bool) {
-        if let Some((colours, cell, again)) = self.asking.over(answered, Instant::now()) {
+    pub(crate) fn probed(&mut self, answered: bool, now: Instant) {
+        if let Some((colours, cell, again)) = self.asking.over(answered, now) {
             (self.colours, self.cell) = (Some(colours), cell);
             if again {
                 self.write(questions());
@@ -647,8 +657,8 @@ impl View {
     }
 
     /// Asks the terminal its questions, at the size it was last seen to have: now, or once the set out is over.
-    fn ask(&mut self) {
-        if self.asking.ask(Instant::now()) {
+    pub(crate) fn ask(&mut self, now: Instant) {
+        if self.asking.ask(now) {
             self.write(questions());
         }
     }
@@ -783,6 +793,10 @@ impl View {
 
     fn script(&mut self, file: &Path) {
         self.send();
+        #[cfg(test)]
+        if let Some(ran) = &mut self.hook {
+            return ran.push(file.to_path_buf());
+        }
         if self.scripts.len() >= SCRIPTS_MAX {
             self.message = format!("{SCRIPTS_MAX} key scripts are still running: {} was not started", file.display());
             return;
@@ -879,7 +893,7 @@ impl View {
         if size != self.asked_at {
             (self.asked_at, self.cell) = (size, None);
             self.asking.resized();
-            self.ask();
+            self.ask(Instant::now());
         }
         let cell = self.cell;
         // A terminal larger than the largest pane is drawn in its top left corner.
