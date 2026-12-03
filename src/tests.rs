@@ -77,6 +77,10 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         colours.palette[1] = palette1;
         colours
     };
+    // (A set over is told by what the probe found then, and whether it asks again.)
+    let over = |probe: &mut Probe, answered, at| {
+        probe.over(answered, at).map(|again| (probe.colours().unwrap_or_default(), probe.cell(), again))
+    };
     let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx { w: 9, h: 20 });
     // One set out at most: fifty turns (or changes of the terminal's size) while it is out ask once more, at its
     // device attributes' answer, which tells what it heard (the colours, the cell); the set asked then hears only
@@ -88,37 +92,38 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     probe.hear(Answer::Colour(Slot::Indexed(1), p1));
     probe.hear(Answer::Cell(cell));
     assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
-    assert!(probe.over(false, t0 + s(9)).is_none());
-    assert_eq!(probe.over(true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some(cell), true)));
+    assert!(over(&mut probe, false, t0 + s(9)).is_none());
+    assert_eq!(over(&mut probe, true, t0 + s(9)), Some((told(Some(dark), Some(p1)), Some(cell), true)));
     probe.hear(background(light));
-    assert_eq!(probe.over(true, t0 + s(10)), Some((told(Some(light), None), None, false)));
-    assert!(probe.over(true, t0 + s(10)).is_none());
+    assert_eq!(over(&mut probe, true, t0 + s(10)), Some((told(Some(light), None), None, false)));
+    assert!(over(&mut probe, true, t0 + s(10)).is_none());
     probe.hear(background(dark));
     probe.hear(Answer::Cell(cell));
     assert!(probe.ask(t0 + s(11)));
-    assert_eq!(probe.over(true, t0 + s(11)), Some((Colours::default(), None, false)));
+    assert_eq!(over(&mut probe, true, t0 + s(11)), Some((Colours::default(), None, false)));
     // A set out while the terminal's size changed hears no cell (the size may come back; its font may not).
     assert!(probe.ask(t0 + s(12)));
     probe.hear(Answer::Cell(cell));
-    probe.resized();
-    assert_eq!(probe.over(true, t0 + s(12)), Some((Colours::default(), None, false)));
+    assert!(!probe.seen(crate::sys::Winsize { cols: 1, ..Default::default() }, t0 + s(12)));
+    assert!(!probe.seen(Default::default(), t0 + s(12)) && probe.cell().is_none());
+    assert_eq!(over(&mut probe, true, t0 + s(12)), Some((Colours::default(), None, true)));
     // Past its deadline a set is told as far as it was answered, and the questions are asked no more: not the
     // turn that waited, nor a later one; its late answers and device attributes' answer are no set's.
     let mut probe = Probe::default();
     probe.ask(t0);
     probe.hear(background(dark));
     assert!(!probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(false, t0 + s(10)), Some((told(Some(dark), None), None, false)));
+    assert_eq!(over(&mut probe, false, t0 + s(10)), Some((told(Some(dark), None), None, false)));
     probe.hear(background(light));
-    assert!(probe.over(true, t0 + s(11)).is_none());
+    assert!(over(&mut probe, true, t0 + s(11)).is_none());
     assert!(!probe.ask(t0 + s(12)));
-    assert!(probe.over(true, t0 + s(30)).is_none() && probe.over(false, t0 + s(30)).is_none());
+    assert!(over(&mut probe, true, t0 + s(30)).is_none() && over(&mut probe, false, t0 + s(30)).is_none());
     // The deadline wins: a device attributes' answer read after it (before the turn that would see it) ends the set
     // as missed, and the set that waited is not asked.
     let mut probe = Probe::default();
     assert!(probe.ask(t0) && !probe.ask(t0 + s(1)));
-    assert_eq!(probe.over(true, t0 + s(10)), Some((Colours::default(), None, false)));
-    assert!(!probe.ask(t0 + s(11)) && probe.over(true, t0 + s(11)).is_none());
+    assert_eq!(over(&mut probe, true, t0 + s(10)), Some((Colours::default(), None, false)));
+    assert!(!probe.ask(t0 + s(11)) && over(&mut probe, true, t0 + s(11)).is_none());
     // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
     // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
@@ -516,7 +521,7 @@ fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii
 mod input_prop {
     use crate::sys::Winsize;
     use crate::term::{CellPx, Colours, Slot};
-    use crate::view::{ESCAPE_WAIT, Own, Probe, View};
+    use crate::view::{ESCAPE_WAIT, Own, View};
     use std::fs::{self, File};
     use std::io::{self, Read};
     use std::{path::PathBuf, sync::atomic, sync::mpsc, time::Duration, time::Instant};
@@ -664,8 +669,8 @@ mod input_prop {
                 pump(&mut view, &mut pane, &mut scripts, heard, now, true);
             }
             let asks = rx.try_iter().collect::<String>().matches("\x1b[16t\x1b[c").count();
-            let stopped = matches!(view.asking, Probe::Stopped);
-            Out { pane, scripts, asks, colours: view.colours, cell: view.cell, stopped, carry: view.carry }
+            let (colours, cell, stopped) = (view.asking.colours(), view.asking.cell(), view.asking.stopped);
+            Out { pane, scripts, asks, colours, cell, stopped, carry: view.carry }
         }
     }
 

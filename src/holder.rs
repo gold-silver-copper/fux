@@ -404,8 +404,7 @@ impl Holder {
                 };
                 sys::set_winsize(master, winsize(cols, rows, cell)).map_err(|e| e.to_string())?;
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
-                self.term.told().cell = cell;
-                self.term.resize(usize::from(cols), usize::from(rows));
+                self.term.resize(usize::from(cols), usize::from(rows), cell);
             }
             // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
             Ctl::Colours(colours) => self.term.tell_colours(colours),
