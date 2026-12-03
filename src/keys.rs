@@ -262,9 +262,11 @@ pub enum Answer {
 /// The terminal's answer at the start of `bytes`. A colour's is begun by `ESC ] 10;`, `11;` or `4;N;` (N 0 to 255);
 /// before that, what may still become one waits for more only while the terminal sends more at once (`whole`: it did
 /// not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end however its bytes come, to its deadline (`late`:
-/// past it, it is dropped, and an ESC after it is a key): `rgb:` and three parts of 1 to 4 hex digits parted by `/`,
-/// `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits, then BEL or ST. The first byte that cannot go on with it
-/// ends it: what came before is dropped, and that byte and those after it are keys. The cell's (`CSI 16 t`) is read as
+/// past it, it is dropped, and an ESC after it is a key), read as the control string it is (ECMA-48): to BEL or ST
+/// (`ESC \`; a lone ESC ends it too, and begins what follows), then judged: `rgb:` and three parts of 1 to 4 hex
+/// digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits is the colour, anything else is dropped
+/// whole. Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is dropped, and that byte and those
+/// after it are keys; so is a value past `OSC_MAX` bytes, at that many. The cell's (`CSI 16 t`) is read as
 /// the control sequence it is (ECMA-48), to its last byte, as fux-vt reads one (a 0 before a number allowed; the first
 /// ends at `;`, `:` or an intermediate byte), and then judged: one whose first number is 6 and last byte `t` is
 /// `6 ; H ; W`, H and W 1 to 65535, or it is dropped whole; one of another last byte is a key (Ctrl-PgDn is
@@ -282,16 +284,22 @@ pub fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply {
             Ok(head) => head,
             Err(maybe) => return if maybe && !whole { Reply::Maybe } else { Reply::Key },
         };
-        let (fits, whole) = value(text.get(start..).unwrap_or_default());
-        let (value, rest) = text.split_at_checked(start + fits).unwrap_or_default();
-        if let Some(end) = [&b"\x07"[..], b"\x1b\\"].into_iter().find(|end| whole && rest.starts_with(end)) {
-            let value = value.get(start..).and_then(|value| std::str::from_utf8(value).ok());
-            return Reply::Taken(
-                2 + start + fits + end.len(),
-                value.and_then(rgb).map(|rgb| Answer::Colour(slot, rgb)),
-            );
+        // (Its value: what comes before BEL, ESC or another control, `OSC_MAX` bytes at most.)
+        let body = text.get(start..).unwrap_or_default();
+        let fits = body.iter().take(OSC_MAX + 1).take_while(|b| **b >= 0x20).count();
+        let at = 2 + start + fits.min(OSC_MAX);
+        let value = || {
+            let rgb = std::str::from_utf8(body.get(..fits)?).ok().and_then(rgb);
+            rgb.map(|rgb| Answer::Colour(slot, rgb))
+        };
+        match body.get(fits..).unwrap_or_default() {
+            _ if fits > OSC_MAX => return Reply::Taken(at, None),
+            [0x07, ..] => return Reply::Taken(at + 1, value()),
+            [0x1b, b'\\', ..] => return Reply::Taken(at + 2, value()),
+            // (A lone ESC ends it, and begins what comes next.)
+            [0x1b, _, ..] => return Reply::Taken(at, value()),
+            rest => (at, rest, true),
         }
-        (2 + start + fits, rest, whole)
     } else {
         let length = text.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
         let (body, rest) = text.split_at_checked(length).unwrap_or_default();
@@ -325,30 +333,16 @@ pub fn reply(bytes: &[u8], whole: bool, late: bool) -> Reply {
     }
 }
 
-/// A colour's value as `value` takes it, the alpha of `rgba:` passed over.
+/// A colour's value: `colour`'s, or `rgba:` and four parts of 1 to 4 hex digits, the alpha passed over.
 fn rgb(value: &str) -> Option<[u8; 3]> {
     let Some(parts) = value.strip_prefix("rgba:") else { return colour(value) };
-    colour(&format!("rgb:{}", parts.rsplit_once('/')?.0))
+    let (parts, alpha) = parts.rsplit_once('/')?;
+    let alpha = (1..=4).contains(&alpha.len()) && alpha.bytes().all(|b| b.is_ascii_hexdigit());
+    colour(&format!("rgb:{parts}")).filter(|_| alpha)
 }
 
-/// How many bytes at the start of `text` are a colour's value as `reply` takes it, or its start; and if whole.
-fn value(text: &[u8]) -> (usize, bool) {
-    let forms: [(&[u8], usize, usize); 3] = [(b"rgba:", 4, 4), (b"rgb:", 3, 4), (b"#", 1, 12)];
-    let Some(&(form, parts, most)) = forms.iter().find(|(form, ..)| text.starts_with(form)) else {
-        return (text.iter().zip(b"rgba:").take_while(|(a, b)| a == b).count(), false);
-    };
-    let mut at = form.len();
-    for part in 1..=parts {
-        let digits = text.iter().skip(at).take(most).take_while(|b| b.is_ascii_hexdigit()).count();
-        at += digits;
-        match (digits, part == parts, text.get(at)) {
-            (1.., true, _) => return (at, most == 4 || digits % 3 == 0),
-            (1.., false, Some(b'/')) => at += 1,
-            _ => break,
-        }
-    }
-    (at, false)
-}
+/// How many bytes of a colour's answer after its head are read for its value at most: past them it is dropped.
+const OSC_MAX: usize = 64;
 
 /// A number of a control sequence's, as fux-vt reads it: its digits (none is 0), a 0 before them allowed; none if
 /// it is past 65535, or has anything but digits.

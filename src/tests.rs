@@ -102,17 +102,26 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         (with(b"\x1b"), true, false, Reply::Begun),
         (with(b"\x1b"), true, true, Reply::Taken(23, None)),
         (with(b""), true, true, Reply::Taken(23, None)),
-        // The first byte that cannot go on with it ends it: it and those after it are keys. A key after a
-        // reply cut short; another ESC; a control byte; a 5th digit; a 4th part; a bad alpha; a value not whole.
-        (with(b"q"), true, false, Reply::Taken(23, None)),
+        // It is read to its end, then judged: a value that is none is dropped whole (a 5th digit; a 4th part; a bad
+        // alpha; a value not whole; another form), and a lone ESC ends it as ST does (its value judged, the ESC next).
+        // A key typed after a reply cut short is its value, and waits with it.
+        (with(b"q"), true, false, Reply::Begun),
         (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Reply::Taken(16, None)),
+        (with(b"\x1b[A"), true, false, Reply::Taken(23, white)),
+        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), false, false, Reply::Taken(19, None)),
+        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Reply::Taken(17, None)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Reply::Taken(30, None)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Reply::Taken(25, None)),
+        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Reply::Taken(11, None)),
+        (b"\x1b]11;red\x1b\\".to_vec(), false, false, Reply::Taken(10, None)),
+        (b"\x1b]11;rgbx".to_vec(), false, false, Reply::Begun),
+        // Another control byte breaks it off: it and those after it are keys (Enter, Ctrl-A, CAN); so do 64 bytes
+        // of value with no end, at the 64th.
+        (with(b"q\r"), false, false, Reply::Taken(24, None)),
         (with(b"\x01\x07"), false, false, Reply::Taken(23, None)),
-        (b"\x1b]11;rgb:fffff/0/0\x07".to_vec(), false, false, Reply::Taken(13, None)),
-        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Reply::Taken(14, None)),
-        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Reply::Taken(25, None)),
-        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Reply::Taken(24, None)),
-        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Reply::Taken(10, None)),
-        (b"\x1b]11;rgbx".to_vec(), false, false, Reply::Taken(8, None)),
+        (with(b"\x18"), false, false, Reply::Taken(23, None)),
+        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), false, false, Reply::Begun),
+        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), false, false, Reply::Taken(69, None)),
         // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
         (b"\x1b]4;25".to_vec(), false, false, Reply::Maybe),
         (b"\x1b]4;25".to_vec(), true, false, Reply::Key),

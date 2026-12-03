@@ -2219,8 +2219,9 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
     until("the pane is told the colours", || screen().contains(&told));
     // What the terminal sends, each in one write unless parted (300 ms between): answers (whenever they come,
-    // however slowly), answers cut short or malformed (the first byte that cannot go on with one, and those after
-    // it, are keys), an Escape just before an answer or a report, Alt-], 997 that is no theme and a burst of them.
+    // however slowly), answers cut short (a control byte, Enter among them, and those after it are keys) or
+    // malformed (dropped to their end), an Escape just before an answer or a report, Alt-], 997 that is no theme
+    // and a burst of them.
     // Each key reaches the pane in order, and at once: not held for a probe (10 s), and no answer with it.
     let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
     let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
@@ -2231,10 +2232,10 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
         (&["\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07"], "^G"),
         (&["\x1b]11;rgb:ffff/", "ffff/ffff\x1b\\a"], "a"),
         (&[&format!("{answer}\x1b"), "\\b"], "b"),
-        (&[&format!("{answer}k\x07m")], "k^Gm"),
-        (&[answer, "q"], "q"),
-        (&["\x1b]11;rgb:fffff/0/0\x07"], "f/0/0^G"),
-        (&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07"], "junk^G"),
+        (&[&format!("{answer}k\x07m")], "m"),
+        (&[answer, "q\r"], "^M"),
+        (&["\x1b]11;rgb:fffff/0/0\x07t"], "t"),
+        (&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07j"], "j"),
         (&[&format!("{answer}\x01n")], "^An"),
         (&["\x1b]11;rgba:0000/0000/0000/dddd\x1b\\r"], "r"),
         (&["\x1b]11;rgba:0000/", "0000/0000/dddd\x07s"], "s"),
@@ -2491,17 +2492,17 @@ fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_
     let fake = Fake::new("kittyslow", program, (0, 0));
     let asked = || fake.written().split_once("\x1b[=1u").is_some_and(|(_, after)| after.contains("\x1b[?u"));
     until("the viewer puts flag 1 in force and asks", || asked() && fake.screen().contains("ready"));
-    // An answer parted anywhere (50 ms between) is an answer still (dark). One cut short, and one whose alpha is
-    // not hex, end at the first byte that cannot go on with them: that byte and those after it are keys.
+    // An answer parted anywhere (50 ms between) is an answer still (dark). One cut short is broken off by Enter
+    // (a letter typed into it is its value), and one whose alpha is not hex is dropped whole.
     fake.send(&["\x1b[?1u\x1b]11", ";rgb:0000/00", "00/0000\x1b", "\\k"]);
     until("k is shown", || fake.screen().contains("readyk"));
-    fake.send(&["\x1b]10;rgb:ffff/ffff/ffff", "q"]);
-    fake.send(&["\x1b]11;rgba:ffff/ffff/ffff/junk"]);
-    until("q and junk are shown", || fake.screen().contains("readykqjunk"));
+    fake.send(&["\x1b]10;rgb:ffff/ffff/ffff", "q\r"]);
+    fake.send(&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07j"]);
+    until("Enter and j are shown", || fake.screen().contains("readyk^Mj"));
     // An ESC before an ESC is Escape, and the device attributes' answer parted from its ESC is that answer: it
     // ends the set (dark). A turn asks once more; its answer (light) is told the pane as a turn.
     fake.send(&["\x1b\x1b", "[?62;22ce"]);
-    until("e is shown", || fake.screen().contains("readykqjunk^[e"));
+    until("e is shown", || fake.screen().contains("readyk^Mj^[e"));
     fake.send(&["\x1b[?997;2n"]);
     until("the turn is asked", || fake.written().matches("\x1b]10;?").count() == 2);
     fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
@@ -2513,7 +2514,7 @@ fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_
     until("the Escape is shown", || fake.screen().contains("^[[?997;2n^["));
     let took = since.elapsed();
     assert!(took > Duration::from_secs(9) && took < Duration::from_secs(12), "the Escape took {took:?}");
-    assert_eq!(fake.quit(), "readykqjunk^[e^[[?997;2n^[");
+    assert_eq!(fake.quit(), "readyk^Mj^[e^[[?997;2n^[");
 }
 
 #[test]
