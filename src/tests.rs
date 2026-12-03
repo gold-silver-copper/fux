@@ -2,22 +2,22 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::keys::{Answer, Input, Read, Report, read};
+use crate::keys::{Answer, Event, Input, Phase, Read, Report, read};
 use crate::term::{CellPx, Slot, Term, files};
 
 /// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's none).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
-    crate::keys::next(bytes, whole).map(|(length, input)| (length, input.name()))
+    crate::keys::next(bytes, whole, false).map(|(length, input)| (length, input.name()))
 }
 
-/// The terminal's answer at the start of the bytes, as the viewer reads it: none where it reads a key or a report.
-fn reply(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
-    Some(read(bytes, whole, late)).filter(|read| !matches!(read, Read::Input(..)))
+/// A key as the viewer reads it: so many bytes, its name, and what more it says.
+fn key(length: usize, name: &str, event: Option<Event>) -> Read {
+    Read::Input(length, Input::Key(name.into(), event))
 }
 
 #[test]
 fn what_a_terminal_sends_is_read_in_one_order() {
-    let key = |length, name: &str| Read::Input(length, Input::Key(name.into(), None));
+    let up = Some(Event { key: (1, b'A'), shifted: None, phase: Phase::Press, alone: false });
     for (bytes, whole, late, is) in [
         // The terminal's answer first, whenever it comes; then a report cut short: dropped at a key, else it waits.
         (&b"\x1b]11;rgb:0/0/0\x07x"[..], false, false, Read::Answer(15, Answer::Colour(Slot::Background, [0; 3]))),
@@ -25,17 +25,22 @@ fn what_a_terminal_sends_is_read_in_one_order() {
         (b"\x1b[?62;", true, false, Read::Wait),
         (b"\x1b[?62;", true, true, Read::Drop(6)),
         // An ESC before the terminal's words is the Escape key; before `ESC [ 6` it waits for the last byte.
-        (b"\x1b\x1b]11;rgb:0/0/0\x07", false, false, key(1, "esc")),
-        (b"\x1b\x1b[?62", false, false, key(1, "esc")),
-        (b"\x1b\x1b[?62c", false, false, key(1, "esc")),
+        (b"\x1b\x1b]11;rgb:0/0/0\x07", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b[?62", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b[?62c", false, false, key(1, "esc", None)),
         (b"\x1b\x1b[6", true, false, Read::Wait),
-        (b"\x1b\x1b[6", true, true, key(1, "esc")),
-        (b"\x1b\x1b[6~", false, false, key(5, "M-pgdn")),
-        (b"\x1b\x1b[6;20;9t", false, false, key(1, "esc")),
+        (b"\x1b\x1b[6", true, true, key(1, "esc", None)),
+        (b"\x1b\x1b[6~", false, false, key(5, "M-pgdn", None)),
+        (b"\x1b\x1b[6;20;9t", false, false, key(1, "esc", None)),
         // Else a key; a control byte breaks off a key's sequence, and is a key of its own.
         (b"\x1b[1;5", true, false, Read::Wait),
-        (b"\x1b[1;5\x03A", false, false, key(5, "")),
-        (b"\x03A", false, false, key(1, "C-c")),
+        (b"\x1b[1;5\x03A", false, false, key(5, "", None)),
+        (b"\x03A", false, false, key(1, "C-c", None)),
+        (b"\x1b\x1b[1;5\x03A", false, false, key(6, "", None)),
+        // No other byte does: DEL waits, and what is no part of a sequence (UTF-8, 0x80) is read into it.
+        (b"\x1b[1\x7f", true, false, Read::Wait),
+        (b"\x1b[1;5\xc3\xa9A", false, false, key(8, "up", up)),
+        (b"\x1b[1\x80A", false, false, key(5, "up", up)),
     ] {
         assert_eq!(read(bytes, whole, late), is, "{:?}", String::from_utf8_lossy(bytes));
     }
@@ -43,7 +48,7 @@ fn what_a_terminal_sends_is_read_in_one_order() {
 
 #[test]
 fn terminal_mode_and_focus_reports_are_not_keys() {
-    let report = |bytes: &[u8]| crate::keys::next(bytes, false);
+    let report = |bytes: &[u8]| crate::keys::next(bytes, false, false);
     assert_eq!(next(b"\x1b]x\x07", false), Some((2, "M-]".into())));
     // The viewer reads its terminal's answer about a mode as an answer.
     assert_eq!(report(b"\x1b[?2027;2$y"), Some((11, Input::Report(Report::Mode(2027, 2)))));
@@ -116,7 +121,7 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     let with = |more: &[u8]| [&answer[..], more].concat();
     let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\";
     let taken = |bytes: &[u8], slot, value| {
-        (bytes.to_vec(), false, false, Some(Read::Answer(bytes.len(), Answer::Colour(slot, colour(value).unwrap()))))
+        (bytes.to_vec(), false, false, Read::Answer(bytes.len(), Answer::Colour(slot, colour(value).unwrap())))
     };
     let white = Answer::Colour(Slot::Background, [255; 3]);
     for (bytes, whole, late, is) in [
@@ -126,66 +131,69 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         taken(b"\x1b]10;#ffffff000000\x07", Slot::Foreground, "#ffffff000000"),
         taken(b"\x1b]4;255;rgb:0/0/0\x07", Slot::Indexed(255), "rgb:0/0/0"),
         taken(rgba, Slot::Background, "rgb:0000/0000/0000"),
-        (with(b"\x1b\\q"), false, false, Some(Read::Answer(25, white))),
+        (with(b"\x1b\\q"), false, false, Read::Answer(25, white)),
         // Begun, it waits for its end whatever the time between its bytes, to its deadline.
-        (b"\x1b]11;".to_vec(), true, false, Some(Read::Wait)),
-        (with(b"\x1b"), true, false, Some(Read::Wait)),
-        (with(b"\x1b"), true, true, Some(Read::Drop(23))),
-        (with(b""), true, true, Some(Read::Drop(23))),
+        (b"\x1b]11;".to_vec(), true, false, Read::Wait),
+        (with(b"\x1b"), true, false, Read::Wait),
+        (with(b"\x1b"), true, true, Read::Drop(23)),
+        (with(b""), true, true, Read::Drop(23)),
         // It is read to its end, then judged: a value that is none is dropped whole (a 5th digit; a 4th part; a bad
         // alpha; a value not whole; another form), and a lone ESC ends it as ST does (its value judged, the ESC next).
         // A key typed after a reply cut short is its value, and waits with it.
-        (with(b"q"), true, false, Some(Read::Wait)),
-        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Some(Read::Drop(16))),
-        (with(b"\x1b[A"), true, false, Some(Read::Answer(23, white))),
-        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), false, false, Some(Read::Drop(19))),
-        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Some(Read::Drop(17))),
-        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Some(Read::Drop(30))),
-        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Some(Read::Drop(25))),
-        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Some(Read::Drop(11))),
-        (b"\x1b]11;red\x1b\\".to_vec(), false, false, Some(Read::Drop(10))),
-        (b"\x1b]11;rgbx".to_vec(), false, false, Some(Read::Wait)),
+        (with(b"q"), true, false, Read::Wait),
+        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Read::Drop(16)),
+        (with(b"\x1b[A"), true, false, Read::Answer(23, white)),
+        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), false, false, Read::Drop(19)),
+        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Read::Drop(17)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Read::Drop(30)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Read::Drop(25)),
+        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Read::Drop(11)),
+        (b"\x1b]11;red\x1b\\".to_vec(), false, false, Read::Drop(10)),
+        (b"\x1b]11;rgbx".to_vec(), false, false, Read::Wait),
         // Another control byte breaks it off: it and those after it are keys (Enter, Ctrl-A, CAN); so do 64 bytes
         // of value with no end, at the 64th.
-        (with(b"q\r"), false, false, Some(Read::Drop(24))),
-        (with(b"\x01\x07"), false, false, Some(Read::Drop(23))),
-        (with(b"\x18"), false, false, Some(Read::Drop(23))),
-        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), false, false, Some(Read::Wait)),
-        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), false, false, Some(Read::Drop(69))),
+        (with(b"q\r"), false, false, Read::Drop(24)),
+        (with(b"\x01\x07"), false, false, Read::Drop(23)),
+        (with(b"\x18"), false, false, Read::Drop(23)),
+        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), false, false, Read::Wait),
+        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), false, false, Read::Drop(69)),
         // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
-        (b"\x1b]4;25".to_vec(), false, false, Some(Read::Wait)),
-        (b"\x1b]4;25".to_vec(), true, false, None),
-        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), false, false, None),
-        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), false, false, None),
-        (b"\x1b]xy".to_vec(), false, false, None),
-        (b"\x1b".to_vec(), true, false, None),
+        (b"\x1b]4;25".to_vec(), false, false, Read::Wait),
+        (b"\x1b]4;25".to_vec(), true, false, key(2, "M-]", None)),
+        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b]xy".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b".to_vec(), false, false, Read::Wait),
+        (b"\x1b".to_vec(), true, false, key(1, "esc", None)),
     ] {
-        assert_eq!(reply(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
+        assert_eq!(read(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
     }
     // Cut anywhere after its head, a whole one waits for the rest (the kitty protocol's keys: no quiet ends it).
     for cut in 5..rgba.len() {
-        assert_eq!(reply(&rgba[..cut], true, false), Some(Read::Wait), "{cut}");
+        assert_eq!(read(&rgba[..cut], true, false), Read::Wait, "{cut}");
     }
     // The answer about the cell (`CSI 16 t`) is a control sequence, read to its last byte as fux-vt reads one: one
     // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
     // last byte is a key (Ctrl-PgDn). Its first number is as fux-vt parts it from the rest (at `;`, `:` or an
-    // intermediate byte). Cut after its first byte it waits for the rest, whatever came before (no key reader's limit).
+    // intermediate byte). Cut after its first byte it waits for the rest, whatever came before (no key reader's limit);
+    // before, it is Alt-[ when no more comes at once.
     let whole = b"\x1b[6;20;9t";
     for cut in 2..whole.len() {
-        let is = || if cut < 3 { None } else { Some(Read::Wait) };
-        assert_eq!((reply(&whole[..cut], cut < 3, false), reply(&whole[..cut], true, false)), (is(), is()), "{cut}");
+        let quiet = if cut < 3 { key(2, "M-[", None) } else { Read::Wait };
+        assert_eq!((read(&whole[..cut], false, false), read(&whole[..cut], true, false)), (Read::Wait, quiet), "{cut}");
     }
+    let press = |code, last| Some(Event { key: (code, last), shifted: None, phase: Phase::Press, alone: false });
     let (sized, dropped) = (
-        |length, w, h| Some(Read::Answer(length, Answer::Cell(CellPx { w, h }))),
-        |bytes: &'static [u8]| (bytes, false, Some(Read::Drop(bytes.len()))),
+        |length, w, h| Read::Answer(length, Answer::Cell(CellPx { w, h })),
+        |bytes: &'static [u8]| (bytes, false, Read::Drop(bytes.len())),
     );
     for (bytes, late, is) in [
-        (&whole[..], false, Some(Read::Answer(9, Answer::Cell(cell)))),
+        (&whole[..], false, Read::Answer(9, Answer::Cell(cell))),
         (b"\x1b[6;65535;1tq", false, sized(12, 1, 65535)),
-        (b"\x1b[6;020;09t", false, Some(Read::Answer(11, Answer::Cell(cell)))),
+        (b"\x1b[6;020;09t", false, Read::Answer(11, Answer::Cell(cell))),
         // Broken off by a byte that cannot be in it (it and those after it are keys), or its deadline.
-        (b"\x1b[6;20;\r", false, Some(Read::Drop(7))),
-        (b"\x1b[6;20;9", true, Some(Read::Drop(8))),
+        (b"\x1b[6;20;\r", false, Read::Drop(7)),
+        (b"\x1b[6;20;9", true, Read::Drop(8)),
         // Junk, dropped whole: a number past 65535, a 0, a fourth number, a sign, none.
         dropped(b"\x1b[6;20;65536t"),
         dropped(b"\x1b[6;0;9t"),
@@ -195,17 +203,17 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         // (Read as fux-vt parts them: an intermediate byte, a part after a colon.)
         dropped(b"\x1b[6$t"),
         dropped(b"\x1b[6:0;20;9t"),
-        (b"\x1b[6$tq", false, Some(Read::Drop(5))),
-        (b"\x1b[006;20;9t", false, Some(Read::Answer(11, Answer::Cell(cell)))),
-        (b"\x1b[00", false, Some(Read::Wait)),
+        (b"\x1b[6$tq", false, Read::Drop(5)),
+        (b"\x1b[006;20;9t", false, Read::Answer(11, Answer::Cell(cell))),
+        (b"\x1b[00", false, Read::Wait),
         // Keys (Ctrl-PgDn, PgDn, Up, a sequence of another last byte), and another first number.
-        (b"\x1b[6;5~", false, None),
-        (b"\x1b[6~", false, None),
-        (b"\x1b[A", false, None),
-        (b"\x1b[6;20;9q", false, None),
-        (b"\x1b[4;20;9t", false, None),
+        (b"\x1b[6;5~", false, key(6, "C-pgdn", press(6, b'~'))),
+        (b"\x1b[6~", false, key(4, "pgdn", press(6, b'~'))),
+        (b"\x1b[A", false, key(3, "up", press(1, b'A'))),
+        (b"\x1b[6;20;9q", false, key(9, "", None)),
+        (b"\x1b[4;20;9t", false, key(9, "", None)),
     ] {
-        assert_eq!(reply(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(read(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
     }
 }
 
@@ -226,25 +234,30 @@ fn a_program_says_how_it_wants_keys_told() {
     assert_eq!(asked("\x1b[>31u\x1b[?u\x1b[=256u\x1b[?u\x1b[=127u\x1b[?u").0, "\x1b[?31u\x1b[?0u\x1b[?31u");
     // What a key's sequence says beyond its name: which key, pressed, held or let go, and
     // whether it is a modifier by itself. Bytes in the old form say none of it.
-    let event = |raw: &[u8]| match crate::keys::next(raw, true) {
+    let event = |raw: &[u8]| match crate::keys::next(raw, true, false) {
         Some((_, Input::Key(_, event))) => event,
         _ => None,
     };
-    assert_eq!(event(b"\x1b[97;1:3u"), Some(((97, b'u'), None, 3, false)));
-    assert_eq!(event(b"\x1b[98;5u"), Some(((98, b'u'), None, 1, false)));
-    assert_eq!(event(b"\x1b[97:65;2:2;65u"), Some(((97, b'u'), Some((65, b'u')), 2, false)));
+    let is = |key, shifted, phase, alone| Some(Event { key, shifted, phase, alone });
+    assert_eq!(event(b"\x1b[97;1:3u"), is((97, b'u'), None, Phase::Release, false));
+    assert_eq!(event(b"\x1b[98;5u"), is((98, b'u'), None, Phase::Press, false));
+    assert_eq!(event(b"\x1b[97:65;2:2;65u"), is((97, b'u'), Some((65, b'u')), Phase::Repeat, false));
+    // (A phase that is no number is a press; a number not 1 to 3 is another phase.)
+    let phase = |raw: &[u8]| event(raw).map(|event| event.phase);
+    assert_eq!((phase(b"\x1b[97;1:999u"), phase(b"\x1b[97;1:4u")), (Some(Phase::Press), Some(Phase::Other)));
     // (A sign let go is told by its key's number and its own: pressed, it was told by its own alone.)
-    assert_eq!(event(b"\x1b[49:33;2:3u").map(|key| (key.0, key.1)), event(b"!").map(|key| ((49, b'u'), Some(key.0))));
-    assert_eq!(event(b"\x1b[57358u"), Some(((57358, b'u'), None, 1, true)));
+    let sign = |event: Event| (event.key, event.shifted);
+    assert_eq!(event(b"\x1b[49:33;2:3u").map(sign), event(b"!").map(|event| ((49, b'u'), Some(event.key))));
+    assert_eq!(event(b"\x1b[57358u"), is((57358, b'u'), None, Phase::Press, true));
     // A key with much text is one key, also when it comes in two pieces.
     let long = format!("\x1b[97;;{}", "97:".repeat(24));
     assert_eq!(next(long.as_bytes(), false), None);
     assert_eq!(next(format!("{long}97u").as_bytes(), false), Some((long.len() + 3, "a".into())));
-    assert_eq!(event(b"\x1b[57441;2u"), Some(((57441, b'u'), None, 1, true)));
-    assert_eq!(event(b"\x1b[1;5:3A"), Some(((1, b'A'), None, 3, false)));
+    assert_eq!(event(b"\x1b[57441;2u"), is((57441, b'u'), None, Phase::Press, true));
+    assert_eq!(event(b"\x1b[1;5:3A"), is((1, b'A'), None, Phase::Release, false));
     assert_eq!(
         (event(b"A"), event(b"\x1b[<0;1;1M"), event(b"\x1ba")),
-        (Some(((97, b'u'), None, 1, false)), None, None)
+        (is((97, b'u'), None, Phase::Press, false), None, None)
     );
     // Text with no key (number 0, the text after it) is no key: nothing is down, nothing to let go.
     assert_eq!((event(b"\x1b[0;;229u"), next(b"\x1b[0;;229u", true)), (None, Some((9, String::new()))));
@@ -313,11 +326,18 @@ fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
         (b"\x1b[93;69u", "C-]", true),
         (b"\x1b[93;5:2u", "C-]", true),
         (b"\x1b[93;5:3u", "C-]", false),
+        (b"\x1b[93;5:4u", "C-]", true),
         (b".", "dot", true),
         (b"\x1b[46u", "dot", true),
         (b"\x1b[46;1:3u", "dot", false),
         (b"\x1b[57442;5u", "", false),
         (b"\x1b[200~", "paste-start", true),
+        // No byte breaks off what it reads to the sequence's last byte: a report (the mouse no key going down), or a
+        // key with what is no part of one in it.
+        (b"\x1b[?1\x03c", "", true),
+        (b"\x1b[<0;1;1;\x03M", "", false),
+        (b"\x1b[1;5\xc3\xa9A", "up", true),
+        (b"\x1b[1\x80A", "up", true),
     ] {
         assert_eq!(crate::key(bytes, false), Some((bytes.len(), name.to_string(), down)), "{bytes:?}");
     }
@@ -325,6 +345,7 @@ fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
     assert_eq!(crate::key(b"\x1d.", false), Some((1, "C-]".into(), true)));
     assert_eq!((crate::key(b"\x1b[93;", false), crate::key(b"\x1b", false)), (None, None));
     assert_eq!(crate::key(b"\x1b", true), Some((1, "esc".into(), true)));
+    assert_eq!(crate::key(b"\x1b[1\x7f", true), None);
 }
 
 #[test]
@@ -362,7 +383,7 @@ fn keys_have_the_names_of_their_files() {
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }
-    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true), Some((8, Input::Report(Report::Attributes))));
+    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true, false), Some((8, Input::Report(Report::Attributes))));
     assert_eq!(next(b"\x1b[20", true), None, "half a sequence waits for the rest, however long");
     // Alt with a character of several bytes, of which not all have come yet, waits for the rest
     // as the character by itself does.
@@ -850,24 +871,29 @@ mod input_prop {
     }
 
     /// A control byte breaks off a key's sequence as it does an answer's (ECMA-48): in `ESC [ 1 ; 5`, Ctrl-C, `A`
-    /// Ctrl-C is a key of its own, which a binding sees, in one read or two; the bytes around it go on as typed.
+    /// Ctrl-C is a key of its own, which a binding sees, in one read, two or three (`A` after its script); the bytes
+    /// around it go on as typed. No other byte breaks it: `é` in it is no key of its own.
     #[test]
     fn a_control_byte_breaks_off_a_keys_sequence() {
         let mut bench = Bench::new("break");
         fs::create_dir_all(bench.root.join("k4")).unwrap();
-        fs::write(bench.root.join("k4/C-c"), "").unwrap();
-        for kitty in [false, true] {
-            let mut steps = if kitty { vec![feed(b"\x1b[?1u")] } else { Vec::new() };
-            let split = [feed(b"\x1b[1;5"), wait(10), feed(b"\x03A"), Step::FinishScript, wait(10)];
-            for steps in [[steps.clone(), vec![feed(b"\x1b[1;5\x03A"), Step::FinishScript]].concat(), {
-                steps.extend(split);
-                steps
-            }] {
-                let out = bench.run("", 4, false, &steps);
+        ["C-c", "\u{e9}"].iter().for_each(|name| fs::write(bench.root.join("k4").join(name), "").unwrap());
+        for kitty in [&b""[..], b"\x1b[?1u"] {
+            for steps in [
+                vec![feed(b"\x1b[1;5\x03A"), Step::FinishScript],
+                vec![feed(b"\x1b[1;5"), wait(10), feed(b"\x03A"), Step::FinishScript, wait(10)],
+                vec![feed(b"\x1b[1;5"), wait(10), feed(b"\x03"), Step::FinishScript, wait(10), feed(b"A"), wait(10)],
+            ] {
+                let out = bench.run("", 4, false, &[vec![feed(kitty)], steps].concat());
                 let want = (b"\x1b[1;5A".to_vec(), vec!["C-c".to_string()], Vec::new());
-                assert_eq!((out.pane, out.scripts, out.carry), want, "kitty={kitty}");
+                assert_eq!((out.pane, out.scripts, out.carry), want, "kitty={kitty:?}");
             }
+            let out = bench.run("", 4, false, &[feed(kitty), feed("\x1b[1;5\u{e9}A".as_bytes()), wait(10)]);
+            assert_eq!((out.pane, out.scripts), ("\x1b[1;5\u{e9}A".into(), Vec::<String>::new()), "kitty={kitty:?}");
         }
+        // A phase that is no press, repeat or release lets the key go: neither it nor a release after it is the pane's.
+        let other = bench.run("keys2", 0, false, &[feed(b"\x1b[97u\x1b[97;1:4u\x1b[97;1:3u"), wait(10)]);
+        assert_eq!((other.pane, other.carry), (b"\x1b[97u".to_vec(), Vec::new()));
     }
 
     #[test]

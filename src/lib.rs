@@ -243,9 +243,9 @@ pub fn lines(kept: &mut Vec<u8>, read: &[u8], most: usize) -> Vec<Option<String>
 /// are a pane's: koh, which leaves a session by one. (The terminal's words are no key: its mouse and its window's
 /// focus no key going down, any other a sequence that is no key.)
 pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
-    Some(match keys::next(bytes, whole)? {
+    Some(match keys::next(bytes, whole, false)? {
         (length, keys::Input::Key(name, event)) => {
-            (length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone))
+            (length, name, event.is_none_or(|event| event.phase != keys::Phase::Release && !event.alone))
         }
         (length, keys::Input::Report(report)) => {
             (length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_)))

@@ -51,30 +51,33 @@ pub enum Report {
 
 /// The key at the start of `bytes`, or the terminal's report: how many bytes it is, and what. `None` when more bytes
 /// are needed to tell; with `whole`, no more are coming, and what is there is taken as it stands, but for a character
-/// not all of whose bytes have come: it waits for the next, which is its own or shows that it is none.
-pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, Input)> {
+/// not all of whose bytes have come: it waits for the next, which is its own or shows that it is none. With `breaks`
+/// (the viewer's reading) a control byte breaks off a key's sequence (ECMA-48): what came is a sequence that is no
+/// key, and that byte begins what follows.
+pub fn next(bytes: &[u8], whole: bool, breaks: bool) -> Option<(usize, Input)> {
     let key = |length: usize, name: &str| Some((length, Input::Key(name.into(), None)));
     let first = *bytes.first()?;
     if first == 0x1b {
         return match bytes.get(1) {
             None if whole => key(1, "esc"),
             None => None,
-            Some(b'[') => match csi(bytes.get(2..)?) {
-                (parameters, Some(last @ 0x40..0x7f)) => {
-                    Some((parameters.len() + 3, sequence(&String::from_utf8_lossy(parameters), last)))
+            Some(b'[') => {
+                // A sequence not yet whole waits for its end, however long that takes to come.
+                let end = bytes.iter().skip(2).position(|b| (0x40..=0x7e).contains(b) || (breaks && *b < 0x20));
+                let Some(end) = end else {
+                    // Alt-[ alone, with nothing after it for a moment, is that key; more than that waits, until it
+                    // is too long to be a key (the kitty protocol's text of a key can be many numbers long).
+                    return match bytes.len() {
+                        2 if whole => key(2, "M-["),
+                        1025.. => key(bytes.len(), ""),
+                        _ => None,
+                    };
+                };
+                match *bytes.get(end + 2)? {
+                    last @ 0x40.. => Some((end + 3, sequence(&String::from_utf8_lossy(bytes.get(2..end + 2)?), last))),
+                    _ => key(end + 2, ""),
                 }
-                // A byte that can be in no sequence (a control) breaks it off (ECMA-48): what came is a sequence that
-                // is no key, and that byte begins what follows.
-                (parameters, Some(_)) => key(parameters.len() + 2, ""),
-                // A sequence not yet whole waits for its end, however long that takes to come. Alt-[ alone, with
-                // nothing after it for a moment, is that key; more than that waits, until it is too long to be a key
-                // (the kitty protocol's text of a key can be many numbers long).
-                (_, None) => match bytes.len() {
-                    2 if whole => key(2, "M-["),
-                    1025.. => key(bytes.len(), ""),
-                    _ => None,
-                },
-            },
+            }
             // The short forms of the arrows, Home, End and F1 to F4. Others (the keypad's) are not keys of ours.
             Some(b'O') => match bytes.get(2) {
                 None if whole => key(2, "M-S-o"),
@@ -87,7 +90,8 @@ pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, Input)> {
             // (With Alt a key is in the old form, of which no more than its name is told.)
             Some(_) => {
                 // (The terminal's words after an ESC are no words of its: a sequence that is no key.)
-                let (length, name) = next(bytes.get(1..)?, whole).map(|(length, input)| (length, input.name()))?;
+                let (length, name) =
+                    next(bytes.get(1..)?, whole, breaks).map(|(length, input)| (length, input.name()))?;
                 // (Held keys are named in one order, Ctrl, Alt, Shift, whatever form a key came in.)
                 let named = match name.strip_prefix("C-") {
                     _ if name.is_empty() => name,
@@ -110,7 +114,8 @@ pub fn next(bytes: &[u8], whole: bool) -> Option<(usize, Input)> {
         _ => character.map(|c| format!("{}{}", if c.is_uppercase() { "S-" } else { "" }, small(c))).unwrap_or_default(),
     };
     // A character by itself is a press of its key.
-    let event = character.filter(|c| !c.is_control()).map(|c| ((u32::from(small(c)), b'u'), None, 1, false));
+    let press = |c| Event { key: (u32::from(small(c)), b'u'), shifted: None, phase: Phase::Press, alone: false };
+    let event = character.filter(|c| !c.is_control()).map(press);
     Some((length, Input::Key(name, event)))
 }
 
@@ -136,14 +141,27 @@ fn small(c: char) -> char {
 /// A key as the kitty protocol tells of it: its number and its sequence's last byte.
 pub type Key = (u32, u8);
 
-/// What a key's sequence says beyond its name, in the kitty protocol's forms: which key it is
-/// (its number and the sequence's last byte), the same for the sign it gives with Shift if that
-/// is told, whether it is pressed (1), held and repeating (2) or let go (3), and whether it is a
-/// modifier key by itself (Shift, Ctrl and their like, and the locks).
-/// A character by itself is a press of its key (a terminal may send a letter's press so and its
-/// release as a sequence: a sign is then known by its own number first and by its key's after).
-/// None for other bytes: a key in the old form, of which no more is told.
-pub type Event = (Key, Option<Key>, u8, bool);
+/// What a key's sequence says beyond its name, in the kitty protocol's forms: which key it is (its number and the
+/// sequence's last byte), the same for the sign it gives with Shift if that is told, its phase, and whether it is a
+/// modifier key by itself (Shift, Ctrl and their like, and the locks). A character by itself is a press of its key (a
+/// terminal may send a letter's press so and its release as a sequence: a sign is then known by its own number first
+/// and by its key's after). None for other bytes: a key in the old form, of which no more is told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Event {
+    pub key: Key,
+    pub shifted: Option<Key>,
+    pub phase: Phase,
+    pub alone: bool,
+}
+
+/// Whether a key is pressed (1, or none told), held and repeating (2), let go (3), or another number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Press,
+    Repeat,
+    Release,
+    Other,
+}
 
 /// The key of an escape sequence with these parameters and last byte, or the terminal's report.
 fn sequence(parameters: &str, last: u8) -> Input {
@@ -177,9 +195,14 @@ fn sequence(parameters: &str, last: u8) -> Input {
     let (code, sign, standard) = (faces.next().flatten(), faces.next().flatten(), faces.next().flatten());
     let mut second = numbers.next().unwrap_or_default().split(':');
     let held = second.next().and_then(|n| n.parse::<u16>().ok()).unwrap_or(1).saturating_sub(1);
-    let kind = second.next().and_then(|n| n.parse::<u8>().ok()).unwrap_or(1);
+    let phase = match second.next().and_then(|n| n.parse::<u8>().ok()) {
+        None | Some(1) => Phase::Press,
+        Some(2) => Phase::Repeat,
+        Some(3) => Phase::Release,
+        Some(_) => Phase::Other,
+    };
     let alone = last == b'u' && matches!(code, Some(57358..=57360 | 57441..=57454));
-    let event = ((code.unwrap_or(1), last), sign.map(|sign| (sign, last)), kind, alone);
+    let event = Event { key: (code.unwrap_or(1), last), shifted: sign.map(|sign| (sign, last)), phase, alone };
     // (Number 0 is text with no key: nothing that is pressed, held or let go.)
     let event = (code != Some(0) && matches!(last, b'u' | b'~' | b'A'..=b'H' | b'P'..=b'S')).then_some(event);
     // Caps Lock and Num Lock (64, 128) are no part of a key's name.
@@ -248,9 +271,8 @@ const KEYPAD: [&str; 28] = [
     "right", "up", "down", "pgup", "pgdn", "home", "end", "insert", "delete",
 ];
 
-/// What the start of the terminal's bytes is to the viewer: so many bytes of a key or a report; of an answer to its
-/// questions, and what it says; or dropped (an answer that says nothing asked, or one or a report cut short); or
-/// none yet, until more bytes come.
+/// What the start of the terminal's bytes is to the viewer: so many bytes of a key or a report, of an answer to its
+/// questions and what it says, or dropped (an answer that says nothing asked, one or a report cut short); or none yet.
 #[derive(Debug, PartialEq)]
 pub enum Read {
     Wait,
@@ -280,33 +302,32 @@ pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
     if !late && matches!(after, [0x1b, b'[', b'0'..=b'9', ..]) && words(after, whole, false) == Some(Read::Wait) {
         return Read::Wait;
     }
-    let alone = words(after, whole, late).is_some() || matches!(next(after, whole), Some((_, Input::Report(_))));
-    next(if alone { b"\x1b" } else { bytes }, whole || alone)
+    let alone = words(after, whole, late).is_some() || matches!(next(after, whole, true), Some((_, Input::Report(_))));
+    next(if alone { b"\x1b" } else { bytes }, whole || alone, true)
         .map_or(Read::Wait, |(length, input)| Read::Input(length, input))
 }
 
 /// The terminal's words at the start of `bytes` (an answer to the viewer's questions, or a report cut short), or none.
-/// A colour's is begun by `ESC ] 10;`, `11;` or `4;N;` (N 0 to
-/// 255); before that, what may still become one waits for more only while the terminal sends more at once (`whole`: it
-/// did not), else it is keys (`ESC ]`: Alt-]). Begun, it waits for its end however its bytes come, to its deadline
-/// (`late`: past it, it is dropped, and an ESC after it is a key), read as the control string it is (ECMA-48): to BEL
-/// or ST (`ESC \`; a lone ESC ends it too, and begins what follows), then judged: `rgb:` and three parts of 1 to 4 hex
-/// digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits is the colour, anything else is dropped
-/// whole. Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is dropped, and that byte and those
-/// after it are keys; so is a value past `OSC_MAX` bytes, at that many. The cell's (`CSI 16 t`) is read as the control
-/// sequence it is (ECMA-48), to its last byte, as fux-vt reads one (a 0 before a number allowed; the first ends at `;`,
-/// `:` or an intermediate byte), and then judged: one whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W
-/// 1 to 65535, or it is dropped whole; one of another last byte is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Begun by
-/// `ESC [ 6` (or 0s, which a 6 may follow), it waits as a colour's does, however long, and a byte that can be in no
-/// control sequence (a control) breaks it off as it does a colour's. So does a report that has not ended (`ESC [ ?` or
-/// `ESC [ <`, then parameters): no byte of it is a key, and no key waits behind it.
+/// A colour's is begun by `ESC ] 10;`, `11;` or `4;N;` (N 0 to 255); before that, what may still become one waits for
+/// more only while the terminal sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it
+/// waits for its end however its bytes come, to its deadline (`late`: past it, it is dropped, and an ESC after it is a
+/// key), read as the control string it is (ECMA-48): to BEL or ST (`ESC \`; a lone ESC ends it too, and begins what
+/// follows), then judged: `rgb:` and three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6,
+/// 9 or 12 hex digits is the colour, anything else is dropped whole. Another control byte (Enter, Ctrl-C, CAN, SUB)
+/// breaks it off: what came is dropped, and that byte and those after it are keys; so is a value past `OSC_MAX` bytes,
+/// at that many. The cell's (`CSI 16 t`) is read as the control sequence it is (ECMA-48), to its last byte, as fux-vt
+/// reads one (a 0 before a number allowed; the first ends at `;`, `:` or an intermediate byte), and then judged: one
+/// whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or it is dropped whole; one of another
+/// last byte is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Begun by `ESC [ 6` (or 0s, which a 6 may follow), it waits as a
+/// colour's does, however long, and a byte that can be in no control sequence (a control) breaks it off as it does a
+/// colour's. So does a report that has not ended (`ESC [ ?` or `ESC [ <`, then parameters): no byte of it is a key, and
+/// no key waits behind it.
 fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
     // (How many bytes of it can go on, and whether it waits for more.)
     let (at, waits) = if let Some(text) = bytes.strip_prefix(b"\x1b]") {
         let (start, slot) = match head(text) {
-            Head::Is(start, slot) => (start, slot),
-            Head::Maybe if !whole => return Some(Read::Wait),
-            Head::Maybe | Head::Not => return None,
+            Ok(head) => head,
+            Err(maybe) => return (maybe && !whole).then_some(Read::Wait),
         };
         // (Its value: what comes before BEL, ESC or another control, `OSC_MAX` bytes at most.)
         let body = text.get(start..).unwrap_or_default();
@@ -325,7 +346,9 @@ fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
             rest => (at, matches!(rest, [] | [0x1b])),
         }
     } else {
-        let (body, last) = csi(bytes.strip_prefix(b"\x1b[")?);
+        let text = bytes.strip_prefix(b"\x1b[")?;
+        let length = text.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
+        let (body, last) = (text.get(..length).unwrap_or_default(), text.get(length).copied());
         // (Its first number ends at a `;`, a `:` (a part of it) or an intermediate byte, as fux-vt reads it.)
         let first = body.split(|b| matches!(b, b';' | b':' | 0x20..0x30)).next().unwrap_or_default();
         let six = number(first) == Some(6);
@@ -342,23 +365,13 @@ fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
             }
             Some(0x40..0x7f) => return None,
             // (Begun: a report, or its first number 6, or so far no more than 0s, which a 6 may follow.)
-            _ if matches!(body, [b'?' | b'<', ..])
-                || six
-                || (first.len() == body.len() && !first.is_empty() && number(first) == Some(0)) =>
-            {
+            _ if matches!(body, [b'?' | b'<', ..]) || six || (!body.is_empty() && number(body) == Some(0)) => {
                 (at, last.is_none())
             }
             _ => return None,
         }
     };
     Some(if waits && !late { Read::Wait } else { Read::Drop(at) })
-}
-
-/// A control sequence's parameter and intermediate bytes at the start of `text` (ECMA-48), and the byte after them,
-/// if one came: its last byte, or one that can be in none and breaks it off.
-fn csi(text: &[u8]) -> (&[u8], Option<u8>) {
-    let length = text.iter().take_while(|b| (0x20..0x40).contains(*b)).count();
-    (text.get(..length).unwrap_or_default(), text.get(length).copied())
 }
 
 /// A colour's value: `colour`'s, or `rgba:` and four parts of 1 to 4 hex digits, the alpha passed over.
@@ -380,28 +393,20 @@ fn number(digits: &[u8]) -> Option<u16> {
     u16::try_from(value?).ok()
 }
 
-/// What begins an answer about a colour: so many bytes, and which colour; what may yet; or what never will.
-enum Head {
-    Is(usize, Slot),
-    Maybe,
-    Not,
-}
-
-/// What `text` begins with, of an answer about a colour.
-fn head(text: &[u8]) -> Head {
+/// The length of what begins an answer about a colour at the start of `text`, and which colour; else whether it may yet.
+fn head(text: &[u8]) -> Result<(usize, Slot), bool> {
     const HEADS: [(&[u8], Slot); 2] = [(b"10;", Slot::Foreground), (b"11;", Slot::Background)];
     let Some(rest) = text.strip_prefix(b"4;") else {
-        return match HEADS.iter().find(|(head, _)| text.starts_with(head)) {
-            Some((head, slot)) => Head::Is(head.len(), *slot),
-            None if [&b"4;"[..], b"10;", b"11;"].iter().any(|head| head.starts_with(text)) => Head::Maybe,
-            None => Head::Not,
-        };
+        let head = HEADS.iter().find(|(head, _)| text.starts_with(head));
+        return head
+            .map(|(head, slot)| (head.len(), *slot))
+            .ok_or_else(|| [&b"4;"[..], b"10;", b"11;"].iter().any(|head| head.starts_with(text)));
     };
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     let number = std::str::from_utf8(rest.get(..digits).unwrap_or_default()).ok().and_then(|n| n.parse::<u8>().ok());
     match (number.filter(|_| digits <= 3), rest.get(digits)) {
-        (Some(n), Some(b';')) => Head::Is(2 + digits + 1, Slot::Indexed(n)),
-        (number, None) if digits == 0 || number.is_some() => Head::Maybe,
-        _ => Head::Not,
+        (Some(n), Some(b';')) => Ok((2 + digits + 1, Slot::Indexed(n))),
+        (number, None) => Err(digits == 0 || number.is_some()),
+        _ => Err(false),
     }
 }

@@ -4,7 +4,7 @@
 //! sends what is typed to its `in`, and runs the script `keys/KEY` for a key that has one. It
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
-use crate::keys::{self, Answer, Input, Report};
+use crate::keys::{self, Answer, Input, Phase, Report};
 use crate::sys::{self, Winsize};
 use crate::term::files::{Ctl, Shown};
 use crate::term::{
@@ -690,16 +690,16 @@ impl View {
         // is let go, to whoever got its press, and only a press makes it someone's: a repeat or a
         // release with no press goes nowhere, nor does one of a key that ran a script.
         // (A sign may be told by its own number when pressed and by its key's when let go.)
-        let same = |key: &(u32, u8)| event.is_some_and(|(id, sign, ..)| *key == id || Some(*key) == sign);
-        if let Some((_, _, kind, _)) = event {
+        if let Some(event) = event {
+            let same = |key: &keys::Key| *key == event.key || Some(*key) == event.shifted;
             let went = self.down.iter().find(|(key, _)| same(key)).map(|(_, went)| went.clone());
-            if kind != 2 {
+            if event.phase != Phase::Repeat {
                 self.down.retain(|(key, _)| !same(key));
             }
-            match (kind, went) {
-                (1, _) => {}
-                (2 | 3, Some((directory, folder))) => return self.pass(&directory, &folder, raw),
-                _ => return,
+            match (event.phase, went) {
+                (Phase::Press, _) => {}
+                (Phase::Repeat | Phase::Release, Some((pane, folder))) => return self.pass(&pane, &folder, raw),
+                (Phase::Repeat | Phase::Release | Phase::Other, _) => return,
             }
         }
         self.message.clear();
@@ -714,10 +714,10 @@ impl View {
         // a key typed to one that does not is typed, and no more.)
         let went = has.filter(|pane| releases(pane)).and_then(|pane| Some((pane.to_path_buf(), Folder::of(pane)?)));
         // Which keys are down is remembered for their repeats and releases: the last 64.
-        if let Some(((id, ..), went)) = event.zip(went) {
+        if let Some((event, went)) = event.zip(went) {
             let extra = (self.down.len() + 1).saturating_sub(64);
             self.down.drain(..extra);
-            self.down.push((id, went));
+            self.down.push((event.key, went));
         }
     }
 
