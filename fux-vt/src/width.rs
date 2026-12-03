@@ -95,12 +95,17 @@ impl Joiner {
     /// Takes in the character `text`, printed after those given before: whether it would join them, and so is to be
     /// kept apart from them (it then begins anew).
     pub fn apart(&mut self, text: &str) -> bool {
-        let apart = text.chars().next().is_some_and(|first| self.joins(first));
+        if let &[b @ 0x20..0x7f] = text.as_bytes() {
+            let apart = self.before.is_some_and(|before| before & KIND == PREPEND);
+            *self = Joiner { before: Some(class(char::from(b))), ..Joiner::default() };
+            return apart;
+        }
         let mut chars = text.chars();
+        let Some(first) = chars.next() else { return false };
+        let apart = self.joins(first);
         if apart {
             *self = Joiner::default();
-        } else {
-            chars.next();
+            self.joins(first);
         }
         chars.for_each(|c| _ = self.joins(c));
         apart

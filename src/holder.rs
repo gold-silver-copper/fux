@@ -271,7 +271,7 @@ impl Holder {
                 let mut state = String::new();
                 let _ = ended.read_to_string(&mut state);
                 // What the program wrote last is still in the pty: read it, up to 4 MiB.
-                self.drain(4 << 20);
+                self.drain(&mut buffer, 4 << 20);
                 self.pty = None;
                 // (What cannot be written of the last screen is said in the log.)
                 if let Err(e) = self.publish(Some(&state)) {
@@ -296,7 +296,7 @@ impl Holder {
                         Some(line) if line.trim().is_empty() => {}
                         Some(line) => {
                             dirty.get_or_insert_with(Instant::now);
-                            self.command(&line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
+                            self.command(&line, &mut buffer).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
                         }
                     }
                 }
@@ -350,9 +350,8 @@ impl Holder {
     }
 
     /// Reads what the program has written and was not read yet, `most` bytes of it at most.
-    fn drain(&mut self, mut most: usize) {
-        let mut buffer = vec![0u8; 64 << 10];
-        while most > 0 && self.read_program(&mut buffer, &mut most) {}
+    fn drain(&mut self, buffer: &mut [u8], mut most: usize) {
+        while most > 0 && self.read_program(buffer, &mut most) {}
     }
 
     /// Takes what the emulator produced: answers go to the program and refusals to the log now,
@@ -380,7 +379,7 @@ impl Holder {
         out
     }
 
-    fn command(&mut self, line: &str) -> Result<(), String> {
+    fn command(&mut self, line: &str, buffer: &mut [u8]) -> Result<(), String> {
         match line.parse::<Ctl>()? {
             // Anyone may have something noticed, as a program's own notice.
             Ctl::Notify(text) => self.term.notice(&text),
@@ -398,7 +397,7 @@ impl Holder {
                 let cell = cell.map(|CellPx { w, h }| CellPx { w: w.min(u16::MAX / cols), h: h.min(u16::MAX / rows) });
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
-                self.drain(1 << 20);
+                self.drain(buffer, 1 << 20);
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
@@ -473,7 +472,8 @@ impl Holder {
         let owed = self.history();
         let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
         // Every file is written when it changes.
-        let words = files::modes(&self.term);
+        let mut words = files::modes(&self.term);
+        words.push('\n');
         let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));
@@ -484,7 +484,7 @@ impl Holder {
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
             ("size", Some(format!("{} {}\n", screen.cols(), screen.rows()))),
-            ("modes", Some(format!("{}\n", words))),
+            ("modes", Some(words)),
             ("state", state),
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program

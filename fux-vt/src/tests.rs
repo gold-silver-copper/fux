@@ -5,8 +5,9 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
-    MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Color, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC,
+    Joiner, Mark, MarkKind, Modes, MouseMode, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline,
+    Which, Width, files, with_next,
 };
 
 impl Term {
@@ -2741,5 +2742,75 @@ fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
     let wrong = ["resize 501 2", "resize 08 2", "resize +8 2", "resize 8 2 0 9", "resize 8 2 9", "resize 8 2 9 9 9"];
     for wrong in wrong.into_iter().chain(["colours -", &format!("colours{}", " -".repeat(19)), "kill 0"]) {
         assert!(wrong.parse::<Ctl>().is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn frame_bounded_to_visible_columns_leaves_identical_terminal_state() {
+    let mut src = Term::new(16, 6);
+    src.feed(
+        b"\x1b[1;10Hfar\x1b[2;1H\x1b[41m   \x1b[m\x1b[2;10Hfar\x1b[3;6H\xe6\x97\xa5x\x1b[4;5H\xe6\x97\xa5x\
+          \x1b[5;1H\x1b]8;;http://a.example/1\x1b\\e\xcc\x81\x1b]8;;\x1b\\\x1b[5;10Hfar\
+          \x1b[6;1H\x1b]8;;http://a.example/old\x1b\\L\x1b]8;;\x1b\\",
+    );
+    let check = |src: &Term, client: &Term| {
+        for (y, x) in (0..6).flat_map(|y| (0..6).map(move |x| (y, x))) {
+            let mut want = src.shown().cell_at(y, x).unwrap();
+            if x == 5 && src.shown().cell_at(y, 6).is_some_and(|n| n.width == Width::Tail) {
+                want = CellRef { text: " ", width: Width::One, style: Style::default(), link: None };
+            }
+            assert_eq!(client.shown().cell_at(y, x), Some(want), "row {y} col {x}");
+        }
+    };
+    let (mut client, mut sent) = (Term::new(6, 6), Frame::default());
+    let first = src.frame(&mut sent, (6, 6));
+    assert!(std::str::from_utf8(&first).unwrap().contains("\x1b[1;1H\x1b[K"));
+    client.feed(&first);
+    check(&src, &client);
+    src.feed(b"\x1b[6;1H \x1b[6;1H\x1b]8;;http://a.example/new\x1b\\L\x1b]8;;\x1b\\");
+    src.sweep();
+    src.feed(b"\x1b[6;1H\x1b]8;;http://a.example/reused\x1b\\L\x1b]8;;\x1b\\");
+    client.feed(&src.frame(&mut sent, (6, 6)));
+    check(&src, &client);
+}
+
+#[test]
+fn modes_ctl_and_underline_sgr_preserve_edge_cases() {
+    use files::Ctl;
+    assert_eq!(Modes::parse("mouse1003 mouse1000").mouse, MouseMode::Normal);
+    assert_eq!(Modes::parse("mouse1002 mouse9 mouse1003").mouse, MouseMode::X10);
+    assert_eq!(Modes::parse("mouse09 mouse+9 mouse1001").mouse, MouseMode::Off);
+    assert_eq!((Modes::parse("keys0 keys5").keys, Modes::parse("keysbad keys5 keys3").keys), (0, 5));
+    for text in ["", "a\r", "a\r\n", "a\r\r\n", "a\r\nb\rc\nd"] {
+        let want = format!("notify {}", text.replace("\r\n", "\n").split(['\n', '\r']).collect::<Vec<_>>().join(" "));
+        assert_eq!(Ctl::Notify(text.into()).to_string(), want, "{text:?}");
+    }
+    let curly = Some(Underline::Curly);
+    for (style, want) in [
+        (Style::default(), "\x1b[0m"),
+        (Style { underline: curly, ..Style::default() }, "\x1b[0;4m\x1b[4:3m"),
+        (Style { ul: Color::Indexed(1), ..Style::default() }, "\x1b[0m\x1b[58:5:1m"),
+        (Style { underline: curly, ul: Color::Rgb(1, 2, 3), ..Style::default() }, "\x1b[0;4m\x1b[4:3;58:2::1:2:3m"),
+    ] {
+        let mut s = String::new();
+        style.sgr(&mut s);
+        assert_eq!((s.as_str(), term(4, 1, &format!("{s}x")).shown().cell_at(0, 0).unwrap().style), (want, style));
+    }
+}
+
+#[test]
+fn joiner_apart_ascii_fast_path_matches_joins() {
+    for prefix in ["", "a", "\u{0600}", "\u{1f1fa}", "\u{1f468}\u{200d}", "\u{0915}\u{094d}"] {
+        for b in 0x20u8..0x7f {
+            let (mut fast, mut slow) = (Joiner::default(), Joiner::default());
+            prefix.chars().for_each(|c| _ = (fast.joins(c), slow.joins(c)));
+            let got = fast.apart(std::str::from_utf8(&[b]).unwrap());
+            let want = slow.joins(char::from(b));
+            if want {
+                slow = Joiner::default();
+                slow.joins(char::from(b));
+            }
+            assert_eq!((got, fast), (want, slow), "prefix={prefix:?} b={b:#x}");
+        }
     }
 }

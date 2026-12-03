@@ -97,35 +97,29 @@ impl Cell {
         matches!(self.glyph, Glyph::WideTail | Glyph::Narrow(Text::Char([b' ', 0, 0, 0])))
     }
 
-    /// Its text is in its row's (a cluster).
-    pub fn is_cluster(&self) -> bool {
-        matches!(self.glyph, Glyph::Narrow(Text::Cluster(..)) | Glyph::Wide(Text::Cluster(..)))
-    }
-
     /// The first column of a wide character.
     pub fn is_wide(&self) -> bool {
         matches!(self.glyph, Glyph::Wide(_))
     }
 
+    fn text(&self) -> Option<&Text> {
+        if let Glyph::Narrow(text) | Glyph::Wide(text) = &self.glyph { Some(text) } else { None }
+    }
+
     fn text_mut(&mut self) -> Option<&mut Text> {
-        match &mut self.glyph {
-            Glyph::Narrow(text) | Glyph::Wide(text) => Some(text),
-            Glyph::WideTail => None,
-        }
+        if let Glyph::Narrow(text) | Glyph::Wide(text) = &mut self.glyph { Some(text) } else { None }
     }
 
     /// Its text, a cluster's being in `text` (its row's).
     pub fn str<'a>(&'a self, text: &'a str) -> &'a str {
-        let bytes = match &self.glyph {
-            Glyph::Narrow(Text::Char(bytes)) | Glyph::Wide(Text::Char(bytes)) => {
-                bytes.get(..bytes.iter().position(|byte| *byte == 0).unwrap_or(4))
+        match self.text() {
+            Some(Text::Char(bytes)) => {
+                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(4);
+                bytes.get(..end).and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or_default()
             }
-            Glyph::Narrow(Text::Cluster(at, len)) | Glyph::Wide(Text::Cluster(at, len)) => {
-                return text.get(start(*at)..start(*at) + usize::from(*len)).unwrap_or_default();
-            }
-            Glyph::WideTail => None,
-        };
-        bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or_default()
+            Some(Text::Cluster(at, len)) => text.get(start(*at)..start(*at) + usize::from(*len)).unwrap_or_default(),
+            None => "",
+        }
     }
 }
 
@@ -176,6 +170,10 @@ impl Row {
         &self.cells
     }
 
+    pub(crate) fn same_text(&self, other: &Row) -> bool {
+        self.text == other.text
+    }
+
     /// The text of `cell`, one of its cells.
     pub(crate) fn str<'a>(&'a self, cell: &'a Cell) -> &'a str {
         cell.str(&self.text)
@@ -196,25 +194,24 @@ impl Row {
         self.linked(col, None)
     }
 
-    /// The cell at `col`, with its link's target as `links` has it.
-    pub(crate) fn linked<'a>(&'a self, col: usize, links: Option<&'a Links>) -> Option<CellRef<'a>> {
-        let cell = self.cells.get(col)?;
+    /// `cell`, one of its cells, as a `CellRef` with its link's target from `links`.
+    pub(crate) fn cell_ref<'a>(&'a self, cell: &'a Cell, links: Option<&'a Links>) -> CellRef<'a> {
         let width = match cell.glyph {
             Glyph::Narrow(_) => Width::One,
             Glyph::Wide(_) => Width::Two,
             Glyph::WideTail => Width::Tail,
         };
-        Some(CellRef {
-            text: self.str(cell),
-            width,
-            style: cell.style,
-            link: links.and_then(|links| links.get(cell.link)),
-        })
+        CellRef { text: self.str(cell), width, style: cell.style, link: links.and_then(|links| links.get(cell.link)) }
+    }
+
+    /// The cell at `col`, with its link's target as `links` has it.
+    pub(crate) fn linked<'a>(&'a self, col: usize, links: Option<&'a Links>) -> Option<CellRef<'a>> {
+        self.cells.get(col).map(|cell| self.cell_ref(cell, links))
     }
 
     /// The row's cells, from its first column (with no link: `CellRef`).
     pub fn iter(&self) -> impl Iterator<Item = CellRef<'_>> {
-        (0..self.cells.len()).filter_map(|col| self.cell(col))
+        self.cells.iter().map(|cell| self.cell_ref(cell, None))
     }
 
     /// Cell `col` taken out: if it has a cluster, that is put in `text` (which it then reads from).
@@ -262,12 +259,8 @@ impl Row {
     /// Where in its text a cluster of `len` bytes would go as the text of cell `col` (in place
     /// of that cell's cluster, if that ends the text), if it has room there.
     fn room(&self, col: usize, len: usize) -> Option<u16> {
-        let at = match self.cells.get(col).map(|cell| cell.glyph) {
-            Some(Glyph::Narrow(Text::Cluster(at, old)) | Glyph::Wide(Text::Cluster(at, old)))
-                if start(at) + usize::from(old) == self.text.len() =>
-            {
-                start(at)
-            }
+        let at = match self.cells.get(col).and_then(Cell::text) {
+            Some(Text::Cluster(at, old)) if start(*at) + usize::from(*old) == self.text.len() => start(*at),
             _ => self.text.len(),
         };
         u16::try_from(at).ok().filter(|_| at + len <= row_text_max())
@@ -280,10 +273,7 @@ impl Row {
     pub(crate) fn kept<'t>(&self, text: &'t str, wide: bool, gone: impl Fn(usize) -> bool) -> (&'t str, bool) {
         let first = text.char_indices().nth(1).map_or(text, |(end, _)| text.get(..end).unwrap_or(text));
         let live = self.cells.iter().enumerate().filter(|(col, _)| !gone(*col));
-        let live = live.map(|(_, cell)| match cell.glyph {
-            Glyph::Narrow(Text::Cluster(_, len)) | Glyph::Wide(Text::Cluster(_, len)) => usize::from(len),
-            _ => 0,
-        });
+        let live = live.map(|(_, c)| if let Some(Text::Cluster(_, n)) = c.text() { usize::from(*n) } else { 0 });
         // (What the row's text has room for after all it has, dead text too, fits: no cell is looked at.)
         let fits = |live: usize| live + text.len() <= row_text_max();
         match first.len() == text.len() || text.len() <= CLUSTER_MAX && (fits(self.text.len()) || fits(live.sum())) {
@@ -329,16 +319,14 @@ impl Row {
     /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
     /// says what has). A gap written over is none.
     fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
-        if col + usize::from(wide) >= self.cells.len() {
-            return false;
-        }
+        let Some(end) = col.checked_add(usize::from(wide)).filter(|end| *end < self.cells.len()) else { return false };
         let Some(text) = self.keep(col, text) else { return false };
-        let Some(cells) = self.cells.get_mut(col..=col + usize::from(wide)) else { return false };
+        let Some(cells) = self.cells.get_mut(col..=end) else { return false };
         cells.fill(Cell { glyph: Glyph::WideTail, style, link });
         if let Some(lead) = cells.first_mut() {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
-        self.gaps.retain(|gap| !(col..=col + usize::from(wide)).contains(gap));
+        self.gaps.retain(|gap| !(col..=end).contains(gap));
         true
     }
 
@@ -356,8 +344,8 @@ impl Row {
                 Cell { glyph: if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }, ..*cell }
             }
         };
+        let now = self.str(&new).len();
         self.cells.push(new);
-        let now = self.cells.last().map_or(0, |cell| self.str(cell).len());
         now as isize - text.len() as isize
     }
 
@@ -431,14 +419,14 @@ impl Grid {
     /// Writes the printable ASCII `bytes` in `style` and link `link` from `col` of row `row` on, one character a
     /// cell (`Row::put` of each), if they fit there.
     pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], (style, link): (Style, u16)) {
-        let cols = col..col + bytes.len();
-        if let Some(row) = self.rows.get_mut(row)
-            && let Some(cells) = row.cells.get_mut(cols.clone())
+        if let Some(end) = col.checked_add(bytes.len())
+            && let Some(row) = self.rows.get_mut(row)
+            && let Some(cells) = row.cells.get_mut(col..end)
         {
             for (cell, byte) in cells.iter_mut().zip(bytes) {
                 *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style, link };
             }
-            row.gaps.retain(|gap| !cols.contains(gap));
+            row.gaps.retain(|gap| !(col..end).contains(gap));
         }
     }
 
@@ -478,7 +466,11 @@ impl Grid {
         {
             let n = n.min(rest.len());
             let keep = rest.len() - n;
-            rest.rotate_left(if on { keep } else { n });
+            if on {
+                rest.copy_within(..keep, n)
+            } else {
+                rest.copy_within(n.., 0)
+            };
             rest.get_mut(if on { 0..n } else { keep..keep + n }).into_iter().for_each(|gone| gone.fill(blank));
             row.gaps.retain(|gap| *gap < col);
             row.tidy();
