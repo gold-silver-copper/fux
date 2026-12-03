@@ -4,7 +4,7 @@
 //! sends what is typed to its `in`, and runs the script `keys/KEY` for a key that has one. It
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
-use crate::keys::{self, Answer, Input, Reply, Report};
+use crate::keys::{self, Answer, Input, Report};
 use crate::sys::{self, Winsize};
 use crate::term::files::{Ctl, Shown};
 use crate::term::{
@@ -520,9 +520,7 @@ impl View {
         let mut old = since.filter(|(at, _)| now().duration_since(*at) >= PROBE_WAIT).map(|(_, length)| length);
         let (mut at, mut waits) = (0, false);
         while let Some(all) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
-            if old.is_some_and(|old| at >= old) {
-                old = None;
-            }
+            old = old.filter(|&old| at < old);
             let rest = all.get(..old.map_or(all.len(), |old| old - at)).unwrap_or(all);
             if let Some(marked) = self.pasting {
                 let rest = all;
@@ -547,48 +545,22 @@ impl View {
             // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
             // ESC held in it is let go.)
             let late = old.is_some();
-            let whole = late || (whole && !self.kitty);
-            // The terminal's answer to its questions, whenever it comes, is no key.
-            match keys::reply(rest, whole, late) {
-                Reply::Key => {}
-                Reply::Maybe | Reply::Begun => {
+            let (length, input) = match keys::read(rest, late || (whole && !self.kitty), late) {
+                keys::Read::Input(length, input) => (length, input),
+                keys::Read::Wait if old.take().is_some() => continue,
+                keys::Read::Wait => {
                     waits = true;
                     break;
                 }
-                Reply::Taken(length, answer) => {
-                    if let Some(answer) = answer {
-                        self.asking.hear(answer);
-                    }
+                keys::Read::Answer(length, answer) => {
+                    self.asking.hear(answer);
                     at += length;
                     continue;
                 }
-            }
-            // A report cut short is dropped at the first byte that cannot go on with it (which is a key), else at
-            // its deadline: no byte of it is a key, and no key waits behind it.
-            match keys::unended(rest) {
-                Some(length) if length < rest.len() || late => {
+                keys::Read::Drop(length) => {
                     at += length;
                     continue;
                 }
-                Some(_) => {
-                    waits = true;
-                    break;
-                }
-                None => {}
-            }
-            // An ESC just before the terminal's own words (an answer, a report) is the Escape key by itself. Before
-            // what may be the cell's answer (`ESC [ 6`), it waits with it for its last byte: `ESC ESC [ 6 ~` is
-            // Alt-PgDn, one key. At their deadline, the ESC is the Escape key and the answer begun is dropped.
-            let after = rest.get(1..).filter(|_| rest.starts_with(b"\x1b\x1b"));
-            let begun = |after: &[u8]| after.starts_with(b"\x1b[") && keys::reply(after, whole, false) == Reply::Begun;
-            let alone = after.is_some_and(|after| reported(after, whole, late));
-            let next = keys::next(if alone { b"\x1b" } else { rest }, whole || alone);
-            let Some((length, input)) = next.filter(|_| late || !after.is_some_and(begun)) else {
-                if old.take().is_some() {
-                    continue;
-                }
-                waits = true;
-                break;
             };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
@@ -1306,13 +1278,6 @@ impl Probe {
         *self = if missed { Probe::Stopped } else { Probe::Idle };
         Some((request.colours, request.cell.filter(|_| !request.stale), request.again && self.ask(now)))
     }
-}
-
-/// Whether `bytes` begin with the terminal's own words: an answer (or what may become one), or a report.
-fn reported(bytes: &[u8], whole: bool, late: bool) -> bool {
-    keys::reply(bytes, whole, late) != Reply::Key
-        || keys::unended(bytes).is_some()
-        || matches!(keys::next(bytes, whole), Some((_, Input::Report(_))))
 }
 
 /// Writes to a pane's FIFO (`in`, `ctl`) without waiting: to the FIFO that has the name, and to
