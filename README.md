@@ -362,7 +362,8 @@ lone ESC ends it, `rgb:ffff/ffff/ff` is the colour, and Up is a key. It waits fo
 its end however slowly its bytes come, for 10 seconds at most and 64 bytes after its head, and is then
 dropped (what follows the 64 is keys; an ESC at its end, held as the start of `ESC \`, is the Escape
 key at the 10 seconds; bytes that come after the 10 seconds are never its rest, but keys and answers
-of their own). Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is
+of their own, also when the keys waited for a key script between).
+Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is
 dropped, and that byte and what follows are keys. The answer about the cell is read as the control
 sequence it is, to its last byte (ECMA-48), its numbers as fux reads a program's (a 0 before one is
 that number, one past 65535 is none; the first ends at `;`, at `:` or at an intermediate byte such as

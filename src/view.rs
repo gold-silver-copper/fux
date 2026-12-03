@@ -507,11 +507,10 @@ impl View {
         // after them: those are judged on their own, never taken as their rest. (What would wait even so, a key's
         // sequence cut short, goes on with them.)
         let mut old = since.filter(|(at, _)| at.elapsed() >= PROBE_WAIT).map(|(_, length)| length);
-        let mut at = 0;
-        let (mut expired, mut waits) = (false, false);
+        let (mut at, mut waits) = (0, false);
         while let Some(all) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
             if old.is_some_and(|old| at >= old) {
-                (old, expired) = (None, false);
+                old = None;
             }
             let rest = all.get(..old.map_or(all.len(), |old| old - at)).unwrap_or(all);
             if let Some(marked) = self.pasting {
@@ -534,20 +533,18 @@ impl View {
             }
             // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
             // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
-            // (What follows bytes dropped at their deadline has waited as long: an ESC held after them is let go.)
-            let late = expired || (at == 0 && old.is_some());
-            expired = false;
-            let whole = if self.kitty && old.is_none() { late } else { whole || old.is_some() };
+            // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
+            // ESC held in it is let go.)
+            let late = old.is_some();
+            let whole = late || (whole && !self.kitty);
             // The terminal's answer to its questions, whenever it comes, is no key.
             match keys::reply(rest, whole, late) {
                 Reply::Key => {}
-                Reply::Maybe | Reply::Begun if old.take().is_some() => continue,
                 Reply::Maybe | Reply::Begun => {
                     waits = true;
                     break;
                 }
                 Reply::Taken(length, answer) => {
-                    expired = late && answer.is_none();
                     if let Some(answer) = answer {
                         self.asking.hear(answer);
                     }
@@ -562,7 +559,6 @@ impl View {
                     at += length;
                     continue;
                 }
-                Some(_) if old.take().is_some() => continue,
                 Some(_) => {
                     waits = true;
                     break;
@@ -585,7 +581,6 @@ impl View {
             };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
-            expired = alone && late;
             match input {
                 Input::Key(name, _) if name == "paste-start" => {
                     // (Whether its program wants a paste marked is read when the paste begins, and kept: it ends as it began.)
@@ -626,11 +621,16 @@ impl View {
                 break;
             }
         }
-        // (What waits for more has waited since it first did.)
-        if waits {
-            let since = since.map(|(since, _)| since).filter(|_| at == 0);
-            self.held = Some((since.unwrap_or_else(Instant::now), bytes.len() - at));
-        }
+        // What was held past its deadline and is not judged yet (a script runs) is past it still, whatever comes
+        // after it; what waits for more has waited since it first did.
+        self.held = match (old.filter(|&old| at < old), since) {
+            (Some(old), Some((since, _))) => Some((since, old - at)),
+            _ if waits => {
+                let since = since.map(|(since, _)| since).filter(|_| at == 0);
+                Some((since.unwrap_or_else(Instant::now), bytes.len() - at))
+            }
+            _ => None,
+        };
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
     }

@@ -2508,18 +2508,34 @@ p=$(fux start "$ui/" -- sh -c 'echo shown''-p; exec cat') || exit 1
 echo "show $p"; echo "$p" > "$s/.p"; fux wait "$p" > /dev/null; sleep 2; rm -rf "$ui"
 "#;
     let program = "stty raw -echo; printf r''eady; exec cat -v";
-    // A colour's answer begun (then a letter and BEL, or a letter), an ESC before what may be the cell's answer.
+    // A colour's answer begun (then a letter and BEL, or a letter), an ESC before what may be the cell's answer
+    // (Escape a key script too, which the keys then wait for: what is left of what was held is past its deadline
+    // still, and the fresh `q` no part of it). With keys in the kitty protocol's form, a whole colour, then an ESC:
+    // the ESC is Escape, not Alt and the fresh `x`.
     let fakes = [
         ("lateq", "\x1b]11;", "q\x07", "q^G"),
         ("lateq1", "\x1b]11;", "q", "q"),
         ("lateesc", "\x1b\x1b[6", "q", "^[q"),
+        ("latescript", "\x1b\x1b[6", "q", "escq"),
+        ("latekitty", "\x1b]11;rgb:ffff/ffff/ffff\x1b", "x", "escx"),
     ];
     let fakes = fakes.map(|(name, held, fresh, shown)| {
-        let fake = Fake::after(name, program, (0, 0), |session| key_script(&session.0.join(".keys"), "k", script));
-        (fake, held, fresh, shown)
+        let program = if name == "latekitty" { &format!("printf '\\033[>1u'; {program}") } else { program };
+        let fake = Fake::after(name, program, (0, 0), |session| {
+            let keys = session.0.join(".keys");
+            key_script(&keys, "k", script);
+            if matches!(name, "latescript" | "latekitty") {
+                key_script(&keys, "esc", "#!/bin/sh\nsleep 0.3; printf esc 1<>pane/in\n");
+            }
+        });
+        (fake, held, fresh, shown, name == "latekitty")
     });
-    for (fake, ..) in &fakes {
+    for (fake, .., kitty) in &fakes {
         until("the pane is ready", || fake.screen().contains("ready"));
+        if *kitty {
+            until("the viewer asks for flag 1", || fake.written().contains("\x1b[?u"));
+            fake.send(&["\x1b[?1u"]);
+        }
         fake.send(&["k"]);
         until("the script's pane is shown", || fake.written().contains("shown-p"));
     }
@@ -2532,11 +2548,11 @@ echo "show $p"; echo "$p" > "$s/.p"; fux wait "$p" > /dev/null; sleep 2; rm -rf 
         send(&Path::new(read(&fake.inner.0.join(".p")).trim()).join("ctl"), "kill\n");
     }
     until("the deadline is past", || since.elapsed() > Duration::from_millis(10_600));
-    for (fake, _, fresh, _) in &fakes {
+    for (fake, _, fresh, ..) in &fakes {
         fake.send(&[fresh]);
     }
     // What was held is dropped at its deadline (an ESC before it is Escape), and what came after it is keys.
-    for (fake, _, _, shown) in fakes {
+    for (fake, _, _, shown, _) in fakes {
         until_or(&format!("{shown} is shown"), || fake.screen(), || fake.screen().contains(&format!("ready{shown}")));
         assert_eq!(fake.quit(), format!("ready{shown}"));
     }
