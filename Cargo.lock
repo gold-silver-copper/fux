@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "fux"
-version = "0.47.0"
+version = "0.47.1"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -16,4 +16,4 @@ version = "0.22.0"
 
 [[package]]
 name = "fuxix"
-version = "0.13.0"
+version = "0.13.1"

@@ -1,6 +1,6 @@
 [package]
 name = "fuxix"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 description = "The system calls std does not give: a pty, poll, a FIFO, a new session, a signal, window size, raw mode"
 license = "MIT"

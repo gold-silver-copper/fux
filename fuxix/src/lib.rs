@@ -1,8 +1,9 @@
 //! The system calls std does not give. The only crate with `unsafe`.
 //! Every `extern` is declared by hand after the C prototypes; the constants
-//! are those of Linux (x86-64 and arm64) and of macOS, and differ where the two differ.
+//! are those of Linux (x86-64 and arm64; Android, as Termux runs it, is Linux with bionic's C
+//! types) and of macOS, and differ where they differ.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -12,9 +13,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod os {
-    use std::ffi::{c_int, c_ulong};
+    use std::ffi::c_int;
     pub const O_NONBLOCK: c_int = 0o4000;
     // (Of the numbers here the one that differs between x86-64 and arm64, the two of Linux's
     // processors these numbers are for. It is given for the others too, as it is what keeps a link
@@ -29,11 +30,22 @@ mod os {
     ));
     pub const O_NOFOLLOW: c_int = if AS_ARM { 0o100000 } else { 0o400000 };
     pub const SIGCHLD: c_int = 17;
-    pub const TIOCSCTTY: c_ulong = 0x540E;
-    pub const TIOCGWINSZ: c_ulong = 0x5413;
-    pub const TIOCSWINSZ: c_ulong = 0x5414;
-    pub type Nfds = c_ulong;
+    pub const TIOCSCTTY: Request = 0x540E;
+    pub const TIOCGWINSZ: Request = 0x5413;
+    pub const TIOCSWINSZ: Request = 0x5414;
+    // bionic (Android's C library) types these as the kernel does, glibc as its own.
+    #[cfg(target_os = "linux")]
+    pub type Request = std::ffi::c_ulong;
+    #[cfg(target_os = "android")]
+    pub type Request = c_int;
+    #[cfg(target_os = "linux")]
+    pub type Nfds = std::ffi::c_ulong;
+    #[cfg(target_os = "android")]
+    pub type Nfds = std::ffi::c_uint;
+    #[cfg(any(target_os = "linux", target_pointer_width = "64"))]
     pub type Mode = u32;
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    pub type Mode = u16;
 }
 #[cfg(target_os = "macos")]
 mod os {
@@ -41,9 +53,10 @@ mod os {
     pub const O_NONBLOCK: c_int = 0x0004;
     pub const O_NOFOLLOW: c_int = 0x0100;
     pub const SIGCHLD: c_int = 20;
-    pub const TIOCSCTTY: c_ulong = 0x2000_7461;
-    pub const TIOCGWINSZ: c_ulong = 0x4008_7468;
-    pub const TIOCSWINSZ: c_ulong = 0x8008_7467;
+    pub const TIOCSCTTY: Request = 0x2000_7461;
+    pub const TIOCGWINSZ: Request = 0x4008_7468;
+    pub const TIOCSWINSZ: Request = 0x8008_7467;
+    pub type Request = c_ulong;
     pub type Nfds = c_uint;
     pub type Mode = u16;
 }
@@ -87,7 +100,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn setsid() -> c_int;
     fn signal(signal: c_int, handler: usize) -> usize;
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn ioctl(fd: c_int, request: os::Request, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: os::Nfds, timeout: c_int) -> c_int;
     fn mkfifo(path: *const c_char, mode: os::Mode) -> c_int;
