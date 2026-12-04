@@ -39,7 +39,7 @@ pub fn closed_world(session: &Path, config: Option<&Path>, strict: bool) -> Vec<
             _ if made(&name, ".ui.") => world.workspace(&path, true),
             _ if made(&name, ".closed.") => world.closed(&path),
             _ if made(&name, ".text.") => {
-                if !path.is_file() {
+                if not_a(&path, fs::Metadata::is_file) {
                     world.stranger(&path, "a script's scratch that is no file");
                 }
             }
@@ -63,6 +63,18 @@ fn made(name: &str, prefix: &str) -> bool {
 /// The name a `.F.new` is being written for.
 fn staged(name: &str) -> Option<&str> {
     name.strip_prefix('.').and_then(|name| name.strip_suffix(".new"))
+}
+
+/// Whether a name listed is something other than `is` says (a folder, a file; links followed). Only one
+/// that is gone since it was listed, by both lookups, is passed over (a program may remove its own pane
+/// while it is looked at); a dangling link, or anything in its place by the second lookup, is not.
+fn not_a(path: &Path, is: fn(&fs::Metadata) -> bool) -> bool {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match fs::metadata(path) {
+        Ok(metadata) => !is(&metadata),
+        Err(e) if gone(&e) => fs::symlink_metadata(path).map_or_else(|e| !gone(&e), |metadata| !is(&metadata)),
+        Err(_) => true,
+    }
 }
 
 fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -105,7 +117,7 @@ impl World {
 
     /// A workspace (or a script's own, `.ui.X/`): its entries are panes.
     fn workspace(&mut self, dir: &Path, strict: bool) {
-        if !dir.is_dir() {
+        if not_a(dir, fs::Metadata::is_dir) {
             return self.stranger(dir, "a file where a workspace would be");
         }
         for (_, path) in entries(dir).into_iter().filter(|(name, _)| !name.starts_with('.')) {
@@ -115,7 +127,7 @@ impl World {
 
     /// A pane: its rows, and those being written; and a test's scratch, unless `strict`.
     fn pane(&mut self, dir: &Path, strict: bool) {
-        if !dir.is_dir() {
+        if not_a(dir, fs::Metadata::is_dir) {
             return self.stranger(dir, "a file where a pane would be");
         }
         for (name, path) in entries(dir) {
@@ -144,12 +156,13 @@ impl World {
     fn view(&mut self, dir: &Path) {
         for (name, path) in entries(dir) {
             let pick = made(&name, ".pick.");
-            if (pick || name.bytes().all(|b| b.is_ascii_digit())) && path.is_dir() {
+            let script = pick || name.bytes().all(|b| b.is_ascii_digit());
+            if script && !not_a(&path, fs::Metadata::is_dir) {
                 let known = |link: &str| LINKS.contains(&link) || (pick && link == SHOWN);
                 for (link, path) in entries(&path).into_iter().filter(|(link, _)| !known(link)) {
                     self.stranger(&path, &format!("a name {link} in a key script's folder"));
                 }
-            } else if !VIEW.contains(&staged(&name).unwrap_or(&name)) {
+            } else if script || !VIEW.contains(&staged(&name).unwrap_or(&name)) {
                 self.stranger(&path, "a name in a viewer's folder");
             }
         }

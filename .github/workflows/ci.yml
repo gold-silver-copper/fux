@@ -31,6 +31,16 @@ jobs:
       - run: tools/help-agents.sh
         timeout-minutes: 3
       - run: ./sizes.sh
+  esctest:
+    # xterm's conformance suite against fux-vt: fails on any outcome that differs from tools/esctest/expected.txt.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked -p fux-vt --example vtpipe
+      - run: tools/esctest/run.py --jobs "$(nproc)"
+        timeout-minutes: 5
   referee:
     # The same bytes to fux, xterm, tmux and the old emulator: fails on a difference the README's table lacks.
     # The table's rows depend on the witnesses' versions: this image's, until someone moves it on purpose.

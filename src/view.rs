@@ -4,17 +4,21 @@
 //! sends what is typed to its `in`, and runs the script `keys/KEY` for a key that has one. It
 //! keeps nothing the files do not say, except which workspace it shows and which tab has the focus.
 
+use crate::keys::{self, Answer, Input, Phase, Report};
 use crate::sys::{self, Winsize};
-use crate::term::{Cell, Color, MORE, SIZE_MAX, Screen, Style, Term, base64_encode, files};
-use crate::width::Joiner;
-use crate::{Stamp, is_name, keys, stamp, text};
-use std::collections::HashMap;
+use crate::term::files::{Ctl, Shown};
+use crate::term::{CellPx, CellRef, Colours, Modes, MouseMode, SIZE_MAX, Slot, Style, Term, Width, base64_encode};
+use crate::width::{Joiner, plain, spread, width};
+use crate::{Stamp, is_name, stamp, text};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -27,31 +31,50 @@ const TYPED_MAX: usize = 64 << 10;
 const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long the start of an escape sequence waits for the rest of it: after that an ESC by
 /// itself is the Escape key.
-const ESCAPE_WAIT: Duration = Duration::from_millis(4);
+pub(crate) const ESCAPE_WAIT: Duration = Duration::from_millis(4);
+/// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
+/// begun (or, in the kitty protocol, any escape sequence) waits for its end.
+const PROBE_WAIT: Duration = Duration::from_secs(10);
 /// For how long after a key went to a pane its echo is looked for every millisecond.
 const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-/// What a frame is drawn from, other than the terminal's size: the pane shown, whether there is
-/// a tab at all, the message, what the terminal is like and whether its window has the keys, the
-/// pane's `generation` file (a holder writes it last in each round) and whether its holder lives,
-/// and its `clipboard` file.
-type From = (Option<PathBuf>, bool, String, (bool, bool), Stamp, bool, Stamp);
+/// What a frame is drawn from, other than the terminal's size.
+#[derive(PartialEq)]
+struct From {
+    /// The pane shown, and whether there is a tab at all.
+    pane: Option<PathBuf>,
+    tabless: bool,
+    message: String,
+    /// Whether the terminal joins characters as fux does, and whether its window has the keys.
+    joins: bool,
+    window: bool,
+    /// The pane's `generation` file (a holder writes it last in each round), and whether its holder lives.
+    seen: Stamp,
+    held: bool,
+    clipboard: Stamp,
+    /// The terminal's cell in pixels (the pane is told it with its size).
+    cell: Option<CellPx>,
+}
 
-/// What the viewer knows of the pane it shows: its last screen, read from the files.
+/// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
+/// screen, read from the files.
 #[derive(Default)]
 struct Pane {
+    path: PathBuf,
+    folder: Option<Folder>,
     /// The pane's `generation` file when its files were last read (none: they never were).
     seen: Option<Stamp>,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
     looked: (Stamp, bool),
-    screen: Screen,
-    /// The size the pane says it has (`size`), if it says one.
-    size: (usize, usize),
+    screen: Shown,
     state: String,
-    /// The size last asked for: asked once, not fought over.
-    asked: Option<(usize, usize)>,
+    /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
+    /// another (or the pane is come back to), not fought over.
+    asked: Option<Ctl>,
+    /// The colours last sent to it.
+    colours: Option<Colours>,
     /// The title its program set (the `title` file), without control characters.
     title: String,
 }
@@ -75,14 +98,14 @@ impl Folder {
 
 /// A folder of the viewer's, which goes with all that is in it when it is let go, however that
 /// comes about: its own in the session, and in that one a key script's.
-struct Own(PathBuf);
+pub(crate) struct Own(pub(crate) PathBuf);
 impl Drop for Own {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-struct View {
+pub(crate) struct View {
     session: PathBuf,
     workspace: String,
     keys: PathBuf,
@@ -91,10 +114,14 @@ struct View {
     /// reads slowly holds up the frames and not the keys: the way to it, and how much of what
     /// was sent there it has not said it has written yet.
     out: mpsc::Sender<String>,
-    unwritten: usize,
+    pub(crate) unwritten: usize,
     size: Winsize,
-    /// What the terminal shows now, to send only what changes.
-    front: Vec<Cell>,
+    /// What the terminal shows now, to send only what changes; and what it is to show (kept, so
+    /// that its cells' text is written over and not made again every frame).
+    front: Vec<Drawn>,
+    back: Vec<Drawn>,
+    /// The targets of the links (OSC 8) their cells have, each kept once however many cells have it.
+    links: HashSet<Rc<str>>,
     /// What the last frame was drawn from.
     from: Option<From>,
     /// The workspace's panes, in birth order, as last looked at; the stamp of its folder then and
@@ -106,10 +133,16 @@ struct View {
     /// shown until it ends, and then the one beneath it if that still lives.
     shown: Vec<(PathBuf, Folder)>,
     /// The pane drawn last, and what is known of it.
-    pane: (PathBuf, Pane, Option<Folder>),
+    pane: Pane,
     message: String,
-    /// While waiting for the device attributes reply, even a lone ESC may start an answer.
-    asking: Option<Instant>,
+    /// The questions about the terminal's colours and cell, asked one set at a time, and what they last found.
+    pub(crate) asking: Probe,
+    /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole), and how many.
+    held: Option<(Instant, usize)>,
+    /// The kitty protocol's flags last put in force on the terminal (asked back, `CSI ? u`, with flag 1 in or
+    /// out), and whether it said its keys come in that protocol's form (flag 1): no key is then a lone ESC.
+    flags: u8,
+    kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
@@ -117,7 +150,7 @@ struct View {
     /// this viewer was the one to turn that on.
     joins: Option<bool>,
     /// The pane that was told it has the keys (it asked to be told: mode 1004).
-    told_focus: Option<PathBuf>,
+    pub(crate) told_focus: Option<PathBuf>,
     /// Each tab's `notice` as it was last looked at: the file's stamp, and whether it has one
     /// this viewer has not shown while that tab was shown yet.
     notices: HashMap<String, (Stamp, bool)>,
@@ -130,7 +163,7 @@ struct View {
     copied: Option<(PathBuf, Stamp)>,
     /// The title this viewer gave its own terminal, if any.
     title: Option<String>,
-    carry: Vec<u8>,
+    pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
     /// When a key last went to a pane: its echo is looked for often for a moment after.
     keyed: Option<Instant>,
@@ -143,34 +176,17 @@ struct View {
     /// The viewer's folder in the session, `.view.XXXXXX`: its FIFO (`ctl`), where it was started (`cwd`).
     own: Own,
     ctl_line: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) hook: Option<Vec<PathBuf>>,
 }
 
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
 /// its mode is put back after it. (The cursor's shape is put to the terminal's own, not to what
 /// another program may have made it before.)
-const LEAVING: &[u8] = b"\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
+const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2031l\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l\x1b[23;2t";
 
 /// What a viewer with no terminal says: here, and before a folder is made for a path it was given.
 pub const NO_TERMINAL: &str = "the viewer needs a terminal on its standard input";
-
-/// Makes `SESSION/.view.XXXXXX`, a folder no other has, as mkdtemp does.
-fn own_folder(session: &Path) -> io::Result<Own> {
-    let mut bits = [0u8; 64];
-    sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
-    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-    for six in bits.as_chunks::<6>().0 {
-        let name: String =
-            six.iter().map(|b| char::from(*LETTERS.get(usize::from(*b) % LETTERS.len()).unwrap_or(&b'x'))).collect();
-        let path = session.join(format!(".view.{name}"));
-        match fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => return Ok(Own(path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last)
-}
 
 pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), String> {
     let tty = io::stdin().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("standard input: {e}"))?;
@@ -192,7 +208,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
             made.map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    let own = own_folder(&session).map_err(|e| format!("{}: {e}", session.display()))?;
+    let own = crate::unique(&session, ".view.").map(Own).map_err(|e| format!("{}: {e}", session.display()))?;
     let ctl = sys::fifo(own.0.join("ctl")).map_err(|e| format!("{}: {e}", own.0.display()))?;
     // (Where it was started: a new shell that has no pane to follow starts there.)
     let cwd = std::env::current_dir().map(|cwd| [cwd.as_os_str().as_encoded_bytes(), b"\n"].concat());
@@ -213,42 +229,11 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
         })
     };
     let writer = writer.map_err(|e| format!("cannot start a thread: {e}"))?;
-    let mut view = View {
-        session,
-        workspace,
-        asking: Some(Instant::now()),
-        keys,
-        tty,
-        out,
-        unwritten: 0,
-        size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
-        front: Vec::new(),
-        from: None,
-        tabs: Vec::new(),
-        listed: None,
-        focus: None,
-        shown: Vec::new(),
-        pane: (PathBuf::new(), Pane::default(), None),
-        message: String::new(),
-        down: Vec::new(),
-        joins: None,
-        told_focus: None,
-        notices: HashMap::new(),
-        cursor: String::new(),
-        modes: String::new(),
-        window: true,
-        title: None,
-        copied: None,
-        carry: Vec::new(),
-        typed: Vec::new(),
-        keyed: None,
-        pasting: None,
-        scripts: Vec::new(),
-        ran: 0,
-        own,
-        ctl_line: Vec::new(),
-    };
-    view.write("\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u\x1b[?2027$p\x1b[c".into());
+    let mut view = View::new((session, workspace, keys, own), tty, out, size);
+    // (The terminal is asked to say when its theme turns, mode 2031, its colours and its cell, the device attributes last.)
+    view.asking.ask(Instant::now());
+    let asks = format!("\x1b[?2027$p\x1b[?2031h{}", questions());
+    view.write(format!("\x1b[22;2t\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[?7l\x1b[>u{asks}"));
     let result = view.run(&ctl, &wrote);
     // The keys leave with the viewer: a key that is down in a pane is let go there.
     view.leave(None);
@@ -259,12 +244,57 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     }
     // All of it is written before the terminal is put back; what could not be is why the viewer stopped.
     drop(view.out);
-    let result = result.and(writer.join().unwrap_or(Ok(())));
+    let result =
+        result.and(writer.join().unwrap_or_else(|_| Err(io::Error::other("its writer to the terminal failed"))));
     drop(restore);
     result.map_err(|e| format!("the viewer stopped: {e}"))
 }
 
 impl View {
+    pub(crate) fn new(d: (PathBuf, String, PathBuf, Own), tty: File, out: mpsc::Sender<String>, size: Winsize) -> Self {
+        Self {
+            session: d.0,
+            workspace: d.1,
+            asking: Probe::new(size),
+            held: None,
+            flags: 0,
+            kitty: false,
+            keys: d.2,
+            tty,
+            out,
+            unwritten: 0,
+            size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
+            front: Vec::new(),
+            back: Vec::new(),
+            links: HashSet::new(),
+            from: None,
+            tabs: Vec::new(),
+            listed: None,
+            focus: None,
+            shown: Vec::new(),
+            pane: Pane::default(),
+            message: String::new(),
+            down: Vec::new(),
+            joins: None,
+            told_focus: None,
+            notices: HashMap::new(),
+            cursor: String::new(),
+            modes: String::new(),
+            window: true,
+            title: None,
+            copied: None,
+            carry: Vec::new(),
+            typed: Vec::new(),
+            keyed: None,
+            pasting: None,
+            scripts: Vec::new(),
+            ran: 0,
+            own: d.3,
+            ctl_line: Vec::new(),
+            #[cfg(test)]
+            hook: None,
+        }
+    }
     /// Hands the terminal's writer something to write.
     fn write(&mut self, text: String) {
         self.unwritten += 1;
@@ -296,7 +326,8 @@ impl View {
                     Some(line) => self.command(line),
                 }
             }
-            if self.frame()? || n > 0 {
+            self.probed(false, Instant::now());
+            if self.frame(Instant::now)? || n > 0 {
                 active = Instant::now();
             }
             // Files are looked at often just after something happened and seldom at rest.
@@ -333,15 +364,19 @@ impl View {
             // (Keys wait for the first look at a workspace: one with no pane gets its shell there, and they are its.)
             if !self.waiting() && !self.carry.is_empty() && self.listed.is_some() {
                 // When the terminal sent nothing more for a moment, a lone ESC is the Escape key.
-                self.keys(heard.elapsed() >= ESCAPE_WAIT);
+                self.keys(heard.elapsed() >= ESCAPE_WAIT, Instant::now);
             }
         }
     }
 
     /// Whether the keys wait: for every script started that neither ended, showed a pane nor ran two seconds.
     fn waiting(&self) -> bool {
+        #[cfg(test)]
+        let false = self.hook.as_ref().is_some_and(|ran| !ran.is_empty()) else { return true };
         self.scripts.iter().any(|(_, _, since, _)| since.is_some())
     }
+    #[cfg(test)]
+    pub(crate) const WAITING: fn(&Self) -> bool = Self::waiting;
 
     /// The pane the keys go to and the terminal shows: the one a script showed, else the focused tab.
     fn current(&self) -> Option<PathBuf> {
@@ -455,7 +490,7 @@ impl View {
 
     /// Takes the keys out of what was typed. With `whole`, nothing more came
     /// for a moment, so a lone ESC is the Escape key.
-    fn keys(&mut self, whole: bool) {
+    pub(crate) fn keys(&mut self, whole: bool, now: impl Fn() -> Instant) {
         let bytes = std::mem::take(&mut self.carry);
         // The keys are for the pane shown now, which a command may have changed since it was last drawn.
         self.list(false);
@@ -464,9 +499,17 @@ impl View {
         // (And a key still down in the pane that had them is let go there, before what comes
         // of it now is looked at.)
         self.leave(has.as_deref());
-        let mut at = 0;
-        while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        let since = self.held.take();
+        // Bytes held past their deadline are judged as they stand, by themselves (whole), before any that came
+        // after them: those are judged on their own, never taken as their rest. (What would wait even so, a key's
+        // sequence cut short, goes on with them.)
+        let mut old = since.filter(|(at, _)| now().duration_since(*at) >= PROBE_WAIT).map(|(_, length)| length);
+        let (mut at, mut waits) = (0, false);
+        while let Some(all) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+            old = old.filter(|&old| at < old);
+            let rest = all.get(..old.map_or(all.len(), |old| old - at)).unwrap_or(all);
             if let Some(marked) = self.pasting {
+                let rest = all;
                 // Pasted text is never keys: it goes to the pane as it is, up to the end mark.
                 const END: &[u8] = b"\x1b[201~";
                 let end = rest.windows(END.len()).position(|window| window == END);
@@ -483,28 +526,46 @@ impl View {
                 at += END.len();
                 continue;
             }
-            let Some((length, name, event)) =
-                keys::next(rest, whole && !self.asking.is_some_and(|since| since.elapsed() < Duration::from_secs(10)))
-            else {
-                break;
+            // With keys in the kitty protocol's form, what begins with ESC is a key's sequence or the terminal's
+            // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
+            // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
+            // ESC held in it is let go.)
+            let late = old.is_some();
+            let (length, input) = match keys::read(rest, late || (whole && !self.kitty), late) {
+                keys::Read::Input(length, input) => (length, input),
+                keys::Read::Wait if old.take().is_some() => continue,
+                keys::Read::Wait => {
+                    waits = true;
+                    break;
+                }
+                keys::Read::Answer(length, answer) => {
+                    self.asking.hear(answer);
+                    at += length;
+                    continue;
+                }
+                keys::Read::Drop(length) => {
+                    at += length;
+                    continue;
+                }
             };
             let raw = rest.get(..length).unwrap_or(&[]);
             at += length;
-            match name.split_once(':').unwrap_or((&name, "")) {
-                ("paste-start", _) => {
+            match input {
+                Input::Key(name, _) if name == "paste-start" => {
                     // (Whether its program wants a paste marked is read when the paste begins, and kept: it ends as it began.)
                     let marked = has.as_deref().is_some_and(|pane| asks(pane).paste);
                     self.pasting = Some(marked);
                     self.typed.extend_from_slice(if marked { raw } else { &[] });
                 }
-                ("mouse", report) => self.mouse(report, has.as_deref()),
-                // (It was asked last: its answer ends the wait for the one about mode 2027.)
-                ("terminal", _) => {
-                    self.asking = None;
+                Input::Key(name, event) => self.key(&name, raw, event, has.as_deref()),
+                Input::Report(Report::Mouse { button, x, y, release }) => {
+                    self.mouse((button, x, y, release), has.as_deref());
                 }
+                // (It was asked last of a set of questions: its answer ends that set.)
+                Input::Report(Report::Attributes) => self.probed(true, now()),
                 // The window's own focus: for the pane shown, if it asked to be told.
-                ("focus", way) => {
-                    self.window = way == "I";
+                Input::Report(Report::Focus(window)) => {
+                    self.window = window;
                     if let Some(pane) = self.told_focus.clone().filter(|pane| asks(pane).focus) {
                         self.send();
                         put(&pane, raw);
@@ -512,22 +573,50 @@ impl View {
                 }
                 // The terminal's answer about joining characters into clusters (mode 2027): set (1,
                 // or 3 for good) or not set but known (2), which is then turned on.
-                ("mode", state) if self.joins.is_none() => {
-                    let state = state.strip_prefix("2027;").and_then(|state| state.parse::<u8>().ok()).unwrap_or(0);
+                Input::Report(Report::Mode(2027, state)) if self.joins.is_none() => {
                     self.joins = matches!(state, 1..=3).then_some(state == 2);
                     if self.joins == Some(true) {
                         self.write("\x1b[?2027h".into());
                     }
                 }
-                ("mode", _) => {}
-                _ => self.key(&name, raw, event, has.as_deref()),
+                // The kitty protocol's flags in force on the terminal: from here on its keys come so.
+                Input::Report(Report::Keys(kitty)) => self.kitty = kitty,
+                // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
+                Input::Report(Report::Theme) => self.ask(now()),
+                // (Any other report, or one cut short that a key ended, is no key either.)
+                Input::Report(_) => {}
             }
             if self.waiting() {
                 break;
             }
         }
+        // What was held past its deadline and is not judged yet (a script runs) is past it still, whatever comes
+        // after it; what waits for more has waited since it first did.
+        self.held = match (old.filter(|&old| at < old), since) {
+            (Some(old), Some((since, _))) => Some((since, old - at)),
+            _ if waits => {
+                let since = since.map(|(since, _)| since).filter(|_| at == 0);
+                Some((since.unwrap_or_else(now), bytes.len() - at))
+            }
+            _ => None,
+        };
         self.carry = bytes.get(at..).unwrap_or(&[]).to_vec();
         self.send();
+    }
+
+    /// The set of questions that waits is over when the device attributes' answer came (`answered`) or
+    /// at its deadline: a set asked meanwhile is asked now.
+    pub(crate) fn probed(&mut self, answered: bool, now: Instant) {
+        if self.asking.over(answered, now) {
+            self.write(questions());
+        }
+    }
+
+    /// Asks the terminal its questions, at the size it was last seen to have: now, or once the set out is over.
+    pub(crate) fn ask(&mut self, now: Instant) {
+        if self.asking.ask(now) {
+            self.write(questions());
+        }
     }
 
     /// Tells the pane shown that it has the keys, if it asked to be told (mode 1004), and the one
@@ -584,16 +673,16 @@ impl View {
         // is let go, to whoever got its press, and only a press makes it someone's: a repeat or a
         // release with no press goes nowhere, nor does one of a key that ran a script.
         // (A sign may be told by its own number when pressed and by its key's when let go.)
-        let same = |key: &(u32, u8)| event.is_some_and(|(id, sign, ..)| *key == id || Some(*key) == sign);
-        if let Some((_, _, kind, _)) = event {
+        if let Some(event) = event {
+            let same = |key: &keys::Key| *key == event.key || Some(*key) == event.shifted;
             let went = self.down.iter().find(|(key, _)| same(key)).map(|(_, went)| went.clone());
-            if kind != 2 {
+            if event.phase != Phase::Repeat {
                 self.down.retain(|(key, _)| !same(key));
             }
-            match (kind, went) {
-                (1, _) => {}
-                (2 | 3, Some((directory, folder))) => return self.pass(&directory, &folder, raw),
-                _ => return,
+            match (event.phase, went) {
+                (Phase::Press, _) => {}
+                (Phase::Repeat | Phase::Release, Some((pane, folder))) => return self.pass(&pane, &folder, raw),
+                (Phase::Repeat | Phase::Release | Phase::Other, _) => return,
             }
         }
         self.message.clear();
@@ -608,10 +697,10 @@ impl View {
         // a key typed to one that does not is typed, and no more.)
         let went = has.filter(|pane| releases(pane)).and_then(|pane| Some((pane.to_path_buf(), Folder::of(pane)?)));
         // Which keys are down is remembered for their repeats and releases: the last 64.
-        if let Some(((id, ..), went)) = event.zip(went) {
+        if let Some((event, went)) = event.zip(went) {
             let extra = (self.down.len() + 1).saturating_sub(64);
             self.down.drain(..extra);
-            self.down.push((id, went));
+            self.down.push((event.key, went));
         }
     }
 
@@ -636,18 +725,15 @@ impl View {
         }
     }
 
-    /// A mouse report from the terminal: for the pane shown, in the form it asked for, if it asked.
-    fn mouse(&mut self, report: &str, has: Option<&Path>) {
-        let release = report.ends_with('m');
-        let mut numbers = report.trim_end_matches(['M', 'm']).split(';').filter_map(|n| n.parse::<usize>().ok());
-        let (Some(button), Some(x), Some(y), Some(pane)) = (numbers.next(), numbers.next(), numbers.next(), has) else {
-            return;
-        };
+    /// A mouse report from the terminal (its button, its column and row, whether a release): for the pane shown, in
+    /// the form it asked for, if it asked.
+    fn mouse(&mut self, (button, x, y, release): (usize, usize, usize, bool), has: Option<&Path>) {
+        let Some(pane) = has else { return };
         // A press: not a move (32), not the wheel (64), a button down; Shift, Alt and Ctrl (4, 8, 16) aside.
         let press = !release && button & 0x60 == 0 && button & 3 != 3;
         let term = asks(pane);
         // The oldest kind of report (9) knows only presses of the three buttons.
-        if term.mouse == 0 || (term.mouse == 9 && !press) {
+        if term.mouse == MouseMode::Off || (term.mouse == MouseMode::X10 && !press) {
             return;
         }
         if term.mouse_sgr {
@@ -663,6 +749,10 @@ impl View {
 
     fn script(&mut self, file: &Path) {
         self.send();
+        #[cfg(test)]
+        if let Some(ran) = &mut self.hook {
+            return ran.push(file.to_path_buf());
+        }
         if self.scripts.len() >= SCRIPTS_MAX {
             self.message = format!("{SCRIPTS_MAX} key scripts are still running: {} was not started", file.display());
             return;
@@ -746,22 +836,25 @@ impl View {
     // ---- drawing ---------------------------------------------------------
 
     /// Looks at the files and draws what changed. Says whether anything did.
-    fn frame(&mut self) -> io::Result<bool> {
+    pub(crate) fn frame(&mut self, now: impl Fn() -> Instant) -> io::Result<bool> {
         // One frame at a time: while the terminal is still reading the last, the next one waits
         // (and is then of what the pane shows by then), and the keys do not.
         if self.unwritten > 0 {
             return Ok(false);
         }
         let mut size = sys::winsize(&self.tty)?;
+        if self.asking.seen(size, now()) {
+            self.write(questions());
+        }
+        let cell = self.asking.cell();
         // A terminal larger than the largest pane is drawn in its top left corner.
         (size.cols, size.rows) = (size.cols.min(SIZE_MAX as u16), size.rows.min(SIZE_MAX as u16));
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
-        let mut out = String::new();
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
-        if size != self.size || self.front.len() != w * h {
+        let cleared = size != self.size || self.front.len() != w * h;
+        if cleared {
             self.size = size;
-            self.front = vec![Cell { ch: '\u{1}', ..Cell::blank(Style::default()) }; w * h];
-            out.push_str("\x1b[m\x1b[2J");
+            self.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
         }
         self.list(false);
         self.end_show();
@@ -774,30 +867,44 @@ impl View {
         self.copied = self.copied.take().filter(|_| current.is_some());
         // Another folder under the path, or another path: another pane, of which nothing is known yet.
         let folder = current.as_deref().and_then(Folder::of);
-        if current.as_ref() != Some(&self.pane.0) || folder != self.pane.2 {
-            self.pane = (current.clone().unwrap_or_default(), Pane::default(), folder);
+        if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
+            self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
             self.from = None;
         }
-        let directory = self.pane.0.clone();
+        let directory = self.pane.path.clone();
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
         // writing, a pane is as it was last read.)
         let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
-        let pane = &mut self.pane.1;
+        // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
+        // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
+        if held
+            && let Some(colours) = self.asking.colours().filter(|c| self.pane.colours != Some(*c))
+            && order(&directory, &Ctl::Colours(colours))
+        {
+            self.pane.colours = Some(colours);
+        }
+        let pane = &mut self.pane;
         pane.looked = generation(&directory, pane.looked);
         let seen = pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0);
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
-        let terminal = (self.joins.is_some(), self.window);
-        let from = (current.clone(), self.tabs.is_empty(), self.message.clone(), terminal, seen, held, clipboard);
-        if out.is_empty() && self.from.as_ref() == Some(&from) {
+        let (pane, tabless, message, joins) =
+            (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins.is_some());
+        let from = From { pane, tabless, message, joins, window: self.window, seen, held, clipboard, cell };
+        if !cleared && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
-        let colour = |fg: u8, bg: Option<u8>, flags: u16| Style {
-            fg: Color::Indexed(fg),
-            bg: bg.map_or(Color::Default, Color::Indexed),
-            ul: Color::Default,
-            flags,
-        };
-        let mut back = vec![Cell::blank(Style::default()); w * h];
+        // (All of it in one synchronized update, the cursor hidden meanwhile.)
+        const BEGIN: &str = "\x1b[?2026h\x1b[?25l";
+        let mut out = String::from(BEGIN);
+        if cleared {
+            out.push_str("\x1b[m\x1b[2J");
+        }
+        let mut back = std::mem::take(&mut self.back);
+        back.resize_with(w * h, || Drawn::of(blank(Style::default())));
+        // (With a pane, every cell is written below; with none, they are blanks.)
+        if current.is_none() {
+            back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
+        }
         let mut cursor = String::new();
         let mut title = None;
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
@@ -805,52 +912,54 @@ impl View {
         let mut keys = 0;
         let mut resize_pending = false;
         if current.is_some() {
-            let pane = &mut self.pane.1;
-            pane.read(&directory, seen, held);
-            // The pane shown is asked once to take the whole terminal's size.
-            if pane.asked != Some((w, h)) {
-                if pane.size != (w, h) {
-                    let resize = format!("resize {w} {h}\n");
-                    if matches!(send_to(&directory.join("ctl"), resize.as_bytes()), Ok(n) if n == resize.len()) {
-                        pane.asked = Some((w, h));
-                    } else if held {
-                        resize_pending = true;
-                    }
-                } else {
-                    pane.asked = Some((w, h));
+            let pane = &mut self.pane;
+            pane.read(seen, held);
+            // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
+            // may have another's, of the same size: it is asked all the same), once each time that is another.
+            // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
+            let resize = Ctl::Resize { cols: size.cols, rows: size.rows, cell };
+            if size.cols > 0 && size.rows > 0 && pane.asked.as_ref() != Some(&resize) {
+                if order(&directory, &resize) {
+                    pane.asked = Some(resize);
+                } else if held {
+                    resize_pending = true;
                 }
             }
-            for y in 0..h {
-                for x in 0..w {
-                    let mut cell = pane.screen.cell_at(y, x).copied().unwrap_or(Cell::blank(Style::default()));
+            for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let here = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
                     // Half a wide character at the terminal's edge is drawn as a blank.
-                    let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.ch == '\0');
-                    cell = if cut { Cell::blank(cell.style) } else { cell };
+                    let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail);
+                    let mut cell = if cut { blank(here.style) } else { here };
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
-                    let first = x - usize::from(cell.ch == '\0' && x > 0);
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
-                    if let Some(whole) = pane.screen.cell_at(y, first).filter(|c| c.spill() > 0 && self.joins.is_none())
-                        && first + 1 + usize::from(whole.wide()) + whole.spill() > w
+                    let first = x - usize::from(cell.width == Width::Tail && x > 0);
+                    if self.joins.is_none()
+                        && let Some(whole) = if first == x { Some(cell) } else { pane.screen.cell_at(y, first) }
+                        && let spill @ 1.. = spill(whole.text)
+                        && first + 1 + usize::from(whole.width == Width::Two) + spill > w
                     {
-                        cell = Cell { ch: '?', more: ['\0'; MORE], ..cell };
+                        cell = CellRef { text: "?", width: Width::One, ..cell };
                     }
-                    if let Some(slot) = back.get_mut(y * w + x) {
-                        *slot = cell;
-                    }
+                    slot.set(cell);
+                    slot.link = cell.link.map(|uri| {
+                        self.links.get(uri).cloned().unwrap_or_else(|| {
+                            let target: Rc<str> = uri.into();
+                            self.links.insert(target.clone());
+                            target
+                        })
+                    });
                 }
             }
             // A pane whose program ended, or whose holder is gone, says so in its last row's corner.
             // (No `state` is a program that runs; with no holder, and no final word, the pane is lost.)
             let state = match (held, pane.state.as_str()) {
-                (true, "") => String::new(),
-                (false, "" | "hungup") => " lost ".into(),
-                (_, state) => format!(" {state} "),
+                (true, "") => "",
+                (false, "" | "hungup") => "lost",
+                (_, state) => state,
             };
-            let state = cells(&state, colour(11, Some(236), 0));
-            let room = state.len().min(w);
-            let last = h.saturating_sub(1);
-            put_cells(back.get_mut(last * w..(last + 1) * w).unwrap_or_default(), w - room, room, &state);
+            note(&mut back, w, state, 0);
             // What the pane's program copies goes to this terminal's clipboard, once: when its `clipboard`
             // file is another than at the last look, the pane having been shown then too. Coming to a pane only
             // notes what is there. (Which copy it is is asked of the open file its bytes are then read from.)
@@ -861,47 +970,36 @@ impl View {
                 if seen.is_some_and(|(before, old)| before == directory && old != stamp)
                     && let (bytes, Ok(_)) = crate::read(file, 1 << 20)
                 {
-                    out.push_str(&format!("\x1b]52;c;{}\x07", base64_encode(&bytes)));
+                    let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
                 }
             }
             title = Some(pane.title.clone()).filter(|title| !title.is_empty());
-            if pane.screen.cursor_shown && pane.screen.cursor.row < h && pane.screen.cursor.col < w {
-                let (row, col) = (pane.screen.cursor.row + 1, pane.screen.cursor.col + 1);
-                cursor = format!("\x1b[{row};{col}H\x1b[{} q\x1b[?25h", pane.screen.cursor_shape);
+            if let Some((row, col)) = pane.screen.cursor.filter(|(row, col)| *row < h && *col < w) {
+                let _ = write!(cursor, "\x1b[{};{}H\x1b[{} q\x1b[?25h", row + 1, col + 1, pane.screen.shape.number());
             }
             // The outer terminal sends cursor and keypad keys the way the program asked for.
-            cursor.push_str(if pane.screen.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
-            cursor.push_str(if pane.screen.app_keypad { "\x1b=" } else { "\x1b>" });
+            cursor.push_str(if pane.screen.modes.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
+            cursor.push_str(if pane.screen.modes.app_keypad { "\x1b=" } else { "\x1b>" });
             // And reports the mouse when, and as far as, a living program asked (always in the SGR form),
             // tells it when this terminal's window gains and loses the keys, and tells keys as it asked
             // (the kitty protocol), if the terminal can.
             if held {
-                if pane.screen.mouse != 0 {
-                    modes.push_str(&format!("\x1b[?{}h\x1b[?1006h", pane.screen.mouse.max(1000)));
+                if let Some(mouse) = pane.screen.modes.mouse.number() {
+                    let _ = write!(modes, "\x1b[?{}h\x1b[?1006h", mouse.max(1000));
                 }
-                wants_focus = pane.screen.focus.then(|| directory.clone());
-                keys = pane.screen.keys();
+                wants_focus = pane.screen.modes.focus.then(|| directory.clone());
+                keys = pane.screen.modes.keys;
             }
         }
         self.from = (!resize_pending).then_some(from);
         // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
-        let hint = format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display());
-        let note = if current.is_none() && self.message.is_empty() { &hint } else { &self.message };
-        if !note.is_empty() {
-            let last = h.saturating_sub(1);
-            let note = cells(&format!(" {note} "), colour(11, Some(236), 0));
-            let room = note.len().min(w.saturating_sub(1));
-            put_cells(
-                back.get_mut(last * w..(last + 1) * w).unwrap_or_default(),
-                w.saturating_sub(room + 1),
-                room,
-                &note,
-            );
-        }
+        let hint = (current.is_none() && self.message.is_empty())
+            .then(|| format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display()));
+        note(&mut back, w, hint.as_deref().unwrap_or(&self.message), 1);
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
         self.leave(current.as_deref());
-        cursor.push_str(&format!("\x1b[={keys}u"));
+        let _ = write!(cursor, "\x1b[={keys}u");
         let mut style = None;
         let mut at = None;
         // The cells from here to `again` are sent whether they changed or not: a character before
@@ -911,31 +1009,38 @@ impl View {
         // other half, anything to U+0600) is kept apart from it by U+200B, as in `screen.styled`:
         // a move of the cursor to where it is parts nothing. So every cell is its own character.
         let mut joiner = Joiner::default();
+        // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
+        // ends before a cell of another link or none, at its row's end and at the frame's.
+        let mut link: Option<(&str, usize)> = None;
         for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
-            let apart = new.ch != '\0' && joiner.joins(new.ch);
-            if apart {
-                joiner = Joiner::default();
-                joiner.joins(new.ch);
-            }
-            new.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
+            let apart = joiner.apart(&new.text);
             let same = new == old;
-            *old = *new;
-            if same && i >= again {
+            if !same {
+                old.clone_from(new);
+            }
+            if (same && i >= again) || new.width == Width::Tail {
                 continue;
             }
-            if new.ch == '\0' {
-                continue;
+            let want = new.link.as_deref();
+            if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
+                out.push_str("\x1b]8;;\x1b\\");
+                link = None;
             }
-            let place = format!("\x1b[{};{}H", y + 1, x + 1);
-            // Anything but plain ASCII is placed by its row and column, and so is what follows it:
-            // your terminal's idea of a character's columns, or of what joins what, may not be fux's.
-            let ascii = new.ch.is_ascii() && new.more.first() == Some(&'\0');
+            if let Some(uri) = want.filter(|_| link.is_none()) {
+                let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
+                link = Some((uri, y));
+            }
+            let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+            // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
+            // so is what follows it: your terminal's idea of a character's columns, or of what joins
+            // what, may not be fux's.
+            let ascii = new.text.len() == 1;
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
             if at != Some(i) || !ascii || x == 0 {
-                out.push_str(&place);
+                place(&mut out);
             }
             if style != Some(new.style) {
                 new.style.sgr(&mut out);
@@ -946,59 +1051,210 @@ impl View {
             }
             // A wide character that may come out narrower (one of several parts, an emoji) is
             // drawn over two blanks; the cells one may come out over are sent after it.
-            if new.wide() && !new.plain() {
+            if new.width == Width::Two && !plain(&new.text) {
                 out.push_str("  ");
-                out.push_str(&place);
+                place(&mut out);
             }
-            out.extend(new.chars());
-            again = again.max(i + 1 + usize::from(new.wide()) + new.spill());
+            out.push_str(&new.text);
+            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
             at = ascii.then_some(i + 1);
         }
+        if link.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
+        self.back = back;
+        self.links.retain(|uri| Rc::strong_count(uri) > 1);
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
         if title != self.title {
-            out.push_str(&title.as_ref().map_or("\x1b[23;2t\x1b[22;2t".into(), |title| format!("\x1b]2;{title}\x07")));
+            let _ = match &title {
+                Some(title) => write!(out, "\x1b]2;{title}\x07"),
+                None => out.write_str("\x1b[23;2t\x1b[22;2t"),
+            };
             self.title = title;
         }
-        if out.is_empty() && cursor == self.cursor && modes == self.modes {
+        if out.len() == BEGIN.len() && cursor == self.cursor && modes == self.modes {
             return Ok(false);
         }
         // (What the terminal is to report is said when it changes, not with every frame: a
         // terminal may answer the asking itself.)
         let set = if modes == self.modes { "" } else { modes.as_str() };
-        self.write(format!("\x1b[?2026h\x1b[?25l{out}\x1b[m{cursor}{set}\x1b[?2026l"));
+        let _ = write!(out, "\x1b[m{cursor}{set}\x1b[?2026l");
+        self.write(out);
         (self.cursor, self.modes) = (cursor, modes);
+        // The terminal is asked which flags of the kitty protocol it put in force: its answer comes after its
+        // keys told the old way and before those told the new (one that knows none does not answer).
+        if self.flags != keys && (self.flags | keys) & 1 != 0 {
+            self.write("\x1b[?u".into());
+        }
+        self.flags = keys;
         Ok(true)
     }
 }
 
-/// Text of the viewer's own (a pane's state, a message) as cells: a control character becomes
-/// `?`, and the rest is cut into characters as a pane's text is, by the emulator. So nothing from
-/// a file's name or a script's words reaches the terminal as anything but text.
-fn cells(text: &str, style: Style) -> Vec<Cell> {
-    let mut bytes = String::new();
-    style.sgr(&mut bytes);
-    let text: Vec<char> = text.chars().take(SIZE_MAX / 2).collect();
-    bytes.extend(text.iter().map(|&c| if c.is_control() { '?' } else { c }));
-    // One row with room for all of it and a column to spare, so that nothing wraps.
-    let mut row = Term::new(2 * text.len() + 1, 1);
-    row.feed(bytes.as_bytes());
-    (0..row.shown().cursor.col).filter_map(|x| row.shown().cell_at(0, x).copied()).collect()
+/// A blank cell of `style`'s background.
+fn blank(style: Style) -> CellRef<'static> {
+    CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() }, link: None }
 }
 
-/// Puts cells on a row from column `x`, at most `room` of them and none past
-/// the row's end, which is all it can reach; a wide character that would be cut is a blank.
-fn put_cells(row: &mut [Cell], x: usize, room: usize, cells: &[Cell]) {
-    let room = room.min(row.len().saturating_sub(x));
+/// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (one
+/// copy, `View::links`, for every cell that has it; equal by the text).
+#[derive(Clone, PartialEq)]
+struct Drawn {
+    text: String,
+    width: Width,
+    style: Style,
+    link: Option<Rc<str>>,
+}
+
+impl Drawn {
+    /// A cell of no link.
+    fn of(cell: CellRef<'_>) -> Drawn {
+        Drawn { text: cell.text.into(), width: cell.width, style: cell.style, link: None }
+    }
+
+    /// It is `cell` with no link (its text written over its own).
+    fn set(&mut self, cell: CellRef<'_>) {
+        self.text.clear();
+        self.text.push_str(cell.text);
+        (self.width, self.style, self.link) = (cell.width, cell.style, None);
+    }
+}
+
+/// How many columns more than fux gives it another terminal may give a character (none to one of ASCII).
+fn spill(text: &str) -> usize {
+    if text.len() <= 1 { 0 } else { spread(text).saturating_sub(width(text)) }
+}
+
+/// Puts ` text ` (a pane's state, a message) in the viewer's own colours at the end of the last row of `back`, `w`
+/// wide, `margin` columns from its edge: as much as there is room for, a wide character that would be cut being a
+/// blank. A control character becomes `?`, and the rest is cut into characters as a pane's text is, by the
+/// emulator: so nothing from a file's name or a script's words reaches the terminal as anything but text.
+fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
+    if text.is_empty() {
+        return;
+    }
+    let mut bytes = String::from("\x1b[0;93;48;5;236m"); // (Colour 11 on 236.)
+    let (text, mut count) = ([' '].into_iter().chain(text.chars()).chain([' ']).take(SIZE_MAX / 2), 0);
+    bytes.extend(text.inspect(|_| count += 1).map(|c| if c.is_control() { '?' } else { c }));
+    // One row with room for all of it and a column to spare, so that nothing wraps.
+    let mut term = Term::new(2 * count + 1, 1);
+    term.feed(bytes.as_bytes());
+    let cell = |x: usize| term.shown().cell_at(0, x);
+    let row = back.len().checked_sub(w).and_then(|at| back.get_mut(at..)).unwrap_or_default();
+    let room = term.shown().cursor().col().min(row.len().saturating_sub(margin));
+    let x = row.len().saturating_sub(room + margin);
     // What is written over the right half of a wide character takes its left half with it.
     if room > 0
-        && row.get(x).is_some_and(|c| c.ch == '\0')
+        && row.get(x).is_some_and(|c| c.width == Width::Tail)
         && let Some(left) = row.get_mut(x.wrapping_sub(1))
     {
-        *left = Cell::blank(left.style);
+        left.set(blank(left.style));
     }
-    for (i, (slot, cell)) in row.iter_mut().skip(x).zip(cells).take(room).enumerate() {
-        let cut = i + 1 == room && cells.get(i + 1).is_some_and(|next| next.ch == '\0');
-        *slot = if cut { Cell::blank(cell.style) } else { *cell };
+    for (i, slot) in row.iter_mut().skip(x).take(room).enumerate() {
+        let cut = i + 1 == room && cell(i + 1).is_some_and(|next| next.width == Width::Tail);
+        let here = cell(i).unwrap_or_else(|| blank(Style::default()));
+        slot.set(if cut { blank(here.style) } else { here });
+    }
+}
+
+/// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
+fn order(pane: &Path, ctl: &Ctl) -> bool {
+    let line = format!("{ctl}\n");
+    matches!(send_to(&pane.join("ctl"), line.as_bytes()), Ok(n) if n == line.len())
+}
+
+/// What a viewer asks its terminal, at its start, when its theme turns and when its size changes: the
+/// default foreground and background (OSC 10, 11), palette 0 to 15 (OSC 4) and its cell in pixels (`CSI 16 t`),
+/// then the device attributes, whose answer comes after theirs (a terminal that does not know one says nothing).
+fn questions() -> String {
+    let palette: String = (0..16).map(|n| format!("\x1b]4;{n};?\x1b\\")).collect();
+    format!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\{palette}\x1b[16t\x1b[c")
+}
+
+/// The viewer's questions about its terminal's colours and cell, one set out at most, and what they last found.
+/// A set is over at the device attributes' answer, asked last, or at its deadline (`PROBE_WAIT`): a terminal that
+/// missed it cannot tell where its answers end, so it is asked no more. An answer when no set is out is no set's.
+pub(crate) struct Probe {
+    state: State,
+    size: Winsize,
+    colours: Option<Colours>,
+    cell: Option<CellPx>,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Idle,
+    Out { since: Instant, colours: Colours, cell: Option<CellPx>, stale: bool, again: bool },
+    Stopped,
+}
+
+impl Probe {
+    pub(crate) fn new(size: Winsize) -> Self {
+        Probe { state: State::Idle, size, colours: None, cell: None }
+    }
+    pub(crate) fn colours(&self) -> Option<Colours> {
+        self.colours
+    }
+    pub(crate) fn cell(&self) -> Option<CellPx> {
+        self.cell
+    }
+    #[cfg(test)]
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self.state, State::Stopped)
+    }
+
+    /// Whether to ask now: not while a set is out (then once when it is over), nor once one missed its deadline.
+    pub(crate) fn ask(&mut self, now: Instant) -> bool {
+        if let State::Out { again, .. } = &mut self.state {
+            *again = true;
+        }
+        let idle = matches!(self.state, State::Idle);
+        if idle {
+            self.state = State::Out { since: now, colours: Default::default(), cell: None, stale: false, again: false };
+        }
+        idle
+    }
+
+    /// When the terminal's size changes, the cell is none at once (any set out hears none either, even if the size
+    /// comes back: its font may have changed) and the questions are asked again (not once a deadline was missed: its
+    /// cell stays none for good). Returns whether to ask now.
+    pub(crate) fn seen(&mut self, size: Winsize, now: Instant) -> bool {
+        if size == self.size {
+            return false;
+        }
+        (self.size, self.cell) = (size, None);
+        if let State::Out { stale, .. } = &mut self.state {
+            *stale = true;
+        }
+        self.ask(now)
+    }
+
+    /// Keeps what the terminal answered for the set out (palette 16 to 255 passed over).
+    pub(crate) fn hear(&mut self, answer: Answer) {
+        let State::Out { colours, cell, .. } = &mut self.state else { return };
+        let (slot, rgb) = match answer {
+            Answer::Cell(heard) => return *cell = Some(heard),
+            Answer::Colour(Slot::Foreground, rgb) => (Some(&mut colours.foreground), rgb),
+            Answer::Colour(Slot::Background, rgb) => (Some(&mut colours.background), rgb),
+            Answer::Colour(Slot::Indexed(n), rgb) => (colours.palette.get_mut(usize::from(n)), rgb),
+        };
+        if let Some(slot) = slot {
+            *slot = Some(rgb);
+        }
+    }
+
+    /// Ends the set out at the device attributes' answer (`answered`) or its deadline, publishing its colours and
+    /// (unless the size changed since) cell. Returns whether a set asked meanwhile is to be asked now. At or past the
+    /// deadline it missed it, even if the answer is what tells of it.
+    pub(crate) fn over(&mut self, answered: bool, now: Instant) -> bool {
+        let State::Out { since, colours, cell, stale, again } = self.state else { return false };
+        let missed = now.duration_since(since) >= PROBE_WAIT;
+        if !answered && !missed {
+            return false;
+        }
+        (self.colours, self.cell) = (Some(colours), cell.filter(|_| !stale));
+        self.state = if missed { State::Stopped } else { State::Idle };
+        again && self.ask(now)
     }
 }
 
@@ -1015,16 +1271,14 @@ fn put(pane: &Path, bytes: &[u8]) {
 
 /// How a pane's program asks for its input (pastes marked, the mouse, the focus, keys), as its
 /// `modes` file says now: what is typed is sent by this, not by what was last drawn.
-fn asks(directory: &Path) -> Screen {
-    let mut screen = Screen::default();
-    files::parse_modes(&mut screen, &text(&directory.join("modes"), 256));
-    screen
+fn asks(directory: &Path) -> Modes {
+    Modes::parse(&text(&directory.join("modes"), 256))
 }
 
 /// Whether a pane's program asks to be told of keys let go and held (flag 2 of the `keys` word in
 /// `modes`), as the file says now.
 fn releases(directory: &Path) -> bool {
-    asks(directory).keys() & 2 != 0
+    asks(directory).keys & 2 != 0
 }
 
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
@@ -1039,40 +1293,77 @@ impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)
-    fn read(&mut self, directory: &Path, seen: Stamp, held: bool) {
+    fn read(&mut self, seen: Stamp, held: bool) {
         if self.seen == Some(seen) {
             return;
         }
-        let new = Pane { seen: Some(seen), looked: self.looked, asked: self.asked, ..Pane::default() };
-        let last = std::mem::replace(self, new);
-        let fact = |name: &str, most: u64| text(&directory.join(name), most);
-        let numbers = |text: &str| {
-            text.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(SIZE_MAX + 1)).collect::<Vec<_>>()
-        };
+        let fact = |name: &str, most: u64| text(&self.path.join(name), most);
         let styled = fact("shown/screen.styled", STYLED_MAX);
-        self.size = match numbers(&fact("size", 64)).as_slice() {
-            [cols @ 1..=SIZE_MAX, rows @ 1..=SIZE_MAX] => (*cols, *rows),
-            _ => (0, 0),
+        let size = fact("size", 64);
+        let mut words = size.split_whitespace().map(|n| n.parse::<usize>().ok().filter(|n| (1..=SIZE_MAX).contains(n)));
+        let cols = match [words.next(), words.next(), words.next()] {
+            [Some(Some(cols)), Some(Some(_)), None] => cols,
+            _ => SIZE_MAX,
         };
-        let cols = if self.size.0 == 0 { SIZE_MAX } else { self.size.0 };
-        self.screen = files::read_screen(&styled, cols);
-        files::parse_modes(&mut self.screen, &fact("modes", 256));
-        let cursor = fact("shown/cursor", 64);
-        let mut cursor = cursor.split_whitespace();
-        let mut place = || cursor.next().and_then(|n| n.parse::<usize>().ok());
-        let at = (place(), place());
-        self.screen.cursor_shown = cursor.next() == Some("shown") && at.0.is_some_and(|row| row < self.screen.rows);
-        (self.screen.cursor.row, self.screen.cursor.col) =
-            (at.0.unwrap_or(0).min(self.screen.rows.saturating_sub(1)), at.1.unwrap_or(0).min(cols.saturating_sub(1)));
-        self.screen.cursor_shape =
-            cursor.next().and_then(|shape| shape.parse().ok()).filter(|shape| *shape <= 6).unwrap_or(0);
-        self.state = fact("state", 64).trim_end().to_string();
+        let screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
+        let state = fact("state", 64).trim_end().to_string();
         let title = fact("title", 1024);
-        self.title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
+        let title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)
-        let now = generation(directory, last.looked);
-        if now.0 != seen || now.1 && held {
-            *self = last;
+        let now = generation(&self.path, self.looked);
+        if now.0 == seen && !(now.1 && held) {
+            (self.seen, self.screen, self.state, self.title) = (Some(seen), screen, state, title);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_snapshot_commits_only_after_its_generation_check() {
+        let base = crate::var("TMPDIR").or_else(|| Some(PathBuf::from(env!("OUT_DIR"))).filter(|p| p.is_dir()));
+        let dir = Own(crate::unique(&base.unwrap_or_else(std::env::temp_dir), "fux-pane-read-").unwrap());
+        fs::create_dir(dir.0.join("shown")).unwrap();
+        let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| fs::write(dir.0.join(f), t).unwrap());
+        let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
+        fn snap(p: &Pane, col: usize) -> (Option<Stamp>, &str, &str, Option<&str>) {
+            (p.seen, &p.state, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
+        }
+        let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
+        let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
+        // Absent generation commits seen = Some(None); bad `size` rows fall back to SIZE_MAX.
+        put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
+        pane.looked = generation(&dir.0, pane.looked);
+        pane.read(pane.looked.0, false);
+        assert_eq!(snap(&pane, 5), (Some(None), "done", "hi!", Some("f")));
+        // Torn read keeps prior snapshot (including screen cells) and sent controls untouched.
+        mark("2\n");
+        pane.looked = generation(&dir.0, pane.looked);
+        put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
+        mark("40\n");
+        pane.read(pane.looked.0, true);
+        assert_eq!((snap(&pane, 5), &pane.asked), ((Some(None), "done", "hi!", Some("f")), &asked));
+        // Matching even generation commits and clips to `size.0`; extra or non-numeric token falls back to SIZE_MAX.
+        pane.looked = generation(&dir.0, pane.looked);
+        pane.read(pane.looked.0, true);
+        assert_eq!((snap(&pane, 1), pane.screen.cell_at(0, 2)), ((Some(pane.looked.0), "new", "new", Some("E")), None));
+        for (size, gen_text) in [("2 2 1\n", "600\n"), ("2 bad\n", "6002\n")] {
+            put(&[("size", size)]);
+            mark(gen_text);
+            pane.looked = generation(&dir.0, pane.looked);
+            pane.read(pane.looked.0, true);
+            assert_eq!((pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)), (Some(pane.looked.0), Some("W")));
+        }
+        // Odd generation with no snapshot yet: rejected while held, accepted once dead.
+        let mut fresh = Pane { path: dir.0.clone(), ..Pane::default() };
+        mark("70001\n");
+        fresh.looked = generation(&dir.0, fresh.looked);
+        fresh.read(fresh.looked.0, true);
+        assert_eq!((fresh.seen, fresh.title.as_str()), (None, ""));
+        fresh.read(fresh.looked.0, false);
+        assert_eq!((fresh.seen, fresh.title.as_str()), (Some(fresh.looked.0), "new"));
     }
 }

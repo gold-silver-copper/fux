@@ -3,13 +3,17 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
+use crate::grid::{Cell, Grid, Row};
 use crate::width::Joiner;
 use crate::{
-    BACKGROUND, Cell, Color, FOREGROUND, MARKS, Mark, MarkKind, Own, PAD, SIZE_MAX, Screen, Style, Term, continues,
-    text_cells, with_next,
+    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
+    Slot, Style, Term, URI_MAX, colour, with_next,
 };
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
+/// The most bytes of links (OSC 8) a row of `screen.styled` has: past them, its links are none.
+const LINKS_ROW_MAX: usize = 8 << 10;
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
 /// 0 on the alternate one, which is in no text), then the rows that go on; and its cursor, `ROW COL
@@ -23,75 +27,242 @@ pub struct Files {
 
 /// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
 pub fn render(term: &Term, alt: bool) -> Option<Files> {
-    let grid = match (alt, term.screen.alt) {
-        (false, true) => &term.other,
-        (true, false) => return None,
-        _ => &term.screen.grid,
-    };
+    let (grid, screen) = (grid(term, alt)?, text(term, alt)?);
     let top = if alt { 0 } else { term.tail.lines };
-    let (screen, lines) = (text(grid), format!("{top}\n{}\n", goes_on(term, grid, !alt)));
+    let (palette, links) = (&term.palette, &term.screen.links);
+    let styled = lines(grid, |row, goes_on, out| row_styled(row, goes_on, palette, links, out));
     // (Behind the alternate screen, the main one's cursor is the one saved for it to come back to.)
-    let at = if term.screen.alt && !alt { term.saved[0] } else { term.screen.cursor };
+    let at = if term.screen.is_alt() && !alt { term.screen.main.saved } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
-    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape);
-    Some(Files { screen, styled: looks(grid, &term.own), lines, cursor })
+    let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
+    Some(Files { screen, styled, lines: goes_on(format!("{top}\n"), term, grid, !alt), cursor })
 }
 
-/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines (a reader's
-/// side of `render`): cells and looks, and none of what `parse_modes` says.
-pub fn read_screen(styled: &str, cols: usize) -> Screen {
-    let mut term = Term::sized(cols, styled.lines().count(), false);
+/// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or (`alt`) the
+/// alternate one's while a program has it.
+pub fn text(term: &Term, alt: bool) -> Option<String> {
+    Some(lines(grid(term, alt)?, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out)))
+}
+
+/// The rows of the main screen, or (`alt`) of the alternate one while a program has it.
+fn grid(term: &Term, alt: bool) -> Option<&Grid> {
+    (!alt || term.screen.is_alt()).then_some(if alt { &term.screen.alt.grid } else { &term.screen.main.grid })
+}
+
+/// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its
+/// cursor (`cursor`) and how input is to be sent to its program (`modes`). A reader's side of
+/// `render` and `modes`.
+#[derive(Default)]
+pub struct Shown {
+    /// The rows of cells, with their looks, and the targets of their links.
+    rows: Vec<Row>,
+    links: Links,
+    /// Where the cursor is, if it is shown: on one of the rows, and inside `cols`.
+    pub cursor: Option<(usize, usize)>,
+    pub shape: CursorShape,
+    pub modes: Modes,
+}
+
+impl Shown {
+    pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
+        let Screen { main, links, .. } = read_screen(styled, cols);
+        let rows = main.grid.into_rows();
+        let mut words = cursor.split_whitespace();
+        let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
+        let (row, col) = (place(), place());
+        let shown = words.next() == Some("shown");
+        let cursor =
+            row.filter(|row| shown && *row < rows.len()).map(|row| (row, col.unwrap_or(0).min(cols.saturating_sub(1))));
+        let shape = words.next().and_then(|shape| CursorShape::of(shape.parse().ok()?)).unwrap_or_default();
+        Shown { rows, links, cursor, shape, modes: Modes::parse(modes) }
+    }
+
+    pub fn cell_at(&self, row: usize, col: usize) -> Option<CellRef<'_>> {
+        self.rows.get(row)?.linked(col, Some(&self.links))
+    }
+}
+
+/// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells, looks and links.
+pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
+    let mut term = Term::reader(cols, styled.lines().count());
+    let mut bytes = String::new();
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
-        // The rows are text and colours, as the holder writes them: anything else in a
-        // file of someone's own making is shown as `?`.
-        let mut text = String::with_capacity(line.len());
-        let mut rest = line;
-        while let Some(at) = rest.find(|c: char| c.is_control()) {
-            let (before, after) = rest.split_at(at);
-            let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
-                let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
-                sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
-            });
-            text.push_str(before);
-            text.push_str(colour.and_then(|length| after.get(..length)).unwrap_or("?"));
-            let length = colour.or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
-            rest = after.get(length..).unwrap_or_default();
-        }
-        text.push_str(rest);
-        term.feed(format!("\x1b[{};1H\x1b[m{text}", row + 1).as_bytes());
-        term.feed(format!("\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols).as_bytes());
+        // A row's links are kept if each is ended before the next opens and in its row, and they are
+        // within its bound (the terminal reads their targets as it reads a program's), else dropped.
+        let text = match read_row(line, true) {
+            (text, true) => text,
+            _ => read_row(line, false).0,
+        };
+        bytes.clear();
+        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1);
+        let _ = write!(bytes, "\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols());
+        term.feed(bytes.as_bytes());
     }
     if cols > 0 {
-        for row in &mut term.screen.grid {
-            row.pop();
-        }
-        term.screen.cols = term.screen.cols.saturating_sub(1);
+        let (cols, rows) = (term.screen.cols().saturating_sub(1), term.screen.rows());
+        term.grid().resize(cols, rows, Cell::blank(Style::default()));
     }
     term.screen
 }
 
+/// A row of `screen.styled` as text for a terminal to read, and whether its links are as the holder writes
+/// them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. The rows are text, colours
+/// and (`links`, else dropped) links: anything else in a file of someone's own making is shown as `?`.
+fn read_row(line: &str, links: bool) -> (String, bool) {
+    let (mut text, mut open, mut canonical, mut markup) = (String::with_capacity(line.len()), false, true, 0);
+    let (mut rest, mut previous, mut has_text) = (line, "", false);
+    while let Some(at) = rest.find(|c: char| c.is_control()) {
+        let (before, after) = rest.split_at(at);
+        let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
+            let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
+            sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
+        });
+        // (Its end is looked for no further than the longest target's: a row is read in one pass.)
+        let link = after.strip_prefix("\x1b]8;;").and_then(|uri| {
+            let end = uri.bytes().take(URI_MAX + 1).position(|b| b == 0x1b)?;
+            uri.get(end..)?.starts_with("\x1b\\").then(|| uri.get(..end)).flatten()
+        });
+        let link = link.filter(|uri| uri.bytes().all(|b| matches!(b, 0x21..=0x7e)));
+        has_text |= !before.is_empty();
+        if let Some(uri) = link {
+            canonical &= open == uri.is_empty()
+                && if open { has_text } else { Links::valid(uri) && (has_text || previous != uri) };
+            if !uri.is_empty() {
+                previous = uri;
+            }
+            has_text = false;
+            (open, markup) = (!uri.is_empty(), markup + uri.len() + 7);
+        } else if after.starts_with("\x1b]8") {
+            canonical = false;
+        }
+        let link = link.map(|uri| uri.len() + 7);
+        let kept = colour.or(link.filter(|_| links));
+        text.push_str(before);
+        text.push_str(kept.and_then(|length| after.get(..length)).unwrap_or(if link.is_some() { "" } else { "?" }));
+        let length = colour.or(link).or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
+        rest = after.get(length..).unwrap_or_default();
+    }
+    text.push_str(rest);
+    (text, canonical && !open && markup <= LINKS_ROW_MAX)
+}
+
+impl Modes {
+    /// The modes `words` says (a reader's side of `modes`): of the mouse reports, as `modes` spells them, the first
+    /// of `MouseMode::ALL` (whose numbers go up), whatever their order; of the keyboard flags, the first parseable
+    /// `keys` value.
+    pub fn parse(words: &str) -> Modes {
+        let (mut modes, mut mouse, mut keys) = (Modes::default(), None, None);
+        for word in words.split_whitespace() {
+            if let Some((.., on)) = modes.switches().into_iter().find(|switch| switch.1 == word) {
+                *on = true;
+            }
+            let number = word.strip_prefix("mouse").filter(|n| !n.starts_with(['+', '0'])).and_then(|n| n.parse().ok());
+            mouse = mouse.into_iter().chain(number.and_then(MouseMode::of)).min_by_key(|mouse| *mouse as u16);
+            keys = keys.or_else(|| word.strip_prefix("keys")?.parse().ok());
+        }
+        Modes { mouse: mouse.unwrap_or_default(), keys: keys.unwrap_or(0), ..modes }
+    }
+}
+
 /// How input is to be sent to the program, as words: what the `modes` file says.
-pub fn modes(term: &mut Term) -> String {
-    format_modes(&mut term.screen)
-}
-
-/// Formats a screen's input modes as space-separated words.
-pub fn format_modes(screen: &mut Screen) -> String {
-    let mouse = (screen.mouse != 0).then(|| format!("mouse{}", screen.mouse));
+pub fn modes(term: &Term) -> String {
+    let (mut modes, mut out) = (term.screen.modes(), String::new());
+    modes.switches().into_iter().filter(|switch| *switch.2).for_each(|(_, name, _)| _ = write!(out, "{name} "));
+    let _ = modes.mouse.number().map(|mouse| write!(out, "mouse{mouse} "));
     // And the keyboard flags a program asked for (the kitty protocol), as a number.
-    let keys = (screen.keys() != 0).then(|| format!("keys{}", screen.keys()));
-    let on = screen.switches().into_iter().filter(|s| *s.2 && !s.1.is_empty()).map(|s| s.1.to_string());
-    on.chain(mouse).chain(keys).collect::<Vec<String>>().join(" ")
+    let _ = (modes.keys != 0).then(|| write!(out, "keys{} ", modes.keys));
+    out.pop();
+    out
 }
 
-/// Takes the modes those words say (a reader's side of `format_modes`).
-pub fn parse_modes(screen: &mut Screen, words: &str) {
-    let has = |mode: &str| words.split_whitespace().any(|m| m == mode);
-    screen.switches().into_iter().filter(|s| !s.1.is_empty()).for_each(|(_, name, on)| *on = has(name));
-    screen.mouse = [9, 1000, 1002, 1003].into_iter().find(|m| has(&format!("mouse{m}"))).unwrap_or(0);
-    // (Whichever screen is shown has the keyboard flags.)
-    let keys = words.split_whitespace().find_map(|m| m.strip_prefix("keys")?.parse().ok()).unwrap_or(0);
-    screen.keys = [(keys, Vec::new()), (keys, Vec::new())];
+/// A line of a pane's `ctl` (FORMAT 3): what its holder is asked to do.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ctl {
+    /// `kill [SIGNAL]`: the program hung up, or (a number from 1) sent a signal.
+    Kill(Option<i32>),
+    /// `resize COLS ROWS [CELLW CELLH]`: the size, each 1 to `SIZE_MAX`, and the cell of the viewer's terminal,
+    /// each 1 to 65535, if it knows it; decimal digits, with no sign and no 0 before them.
+    Resize { cols: u16, rows: u16, cell: Option<CellPx> },
+    /// `colours FG BG C0 … C15`: each `#rrggbb`, or `-` when not known.
+    Colours(Colours),
+    /// `notify TEXT`: one line (a line break in it is written as a space).
+    Notify(String),
+}
+
+impl fmt::Display for Ctl {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ctl::Kill(None) => out.write_str("kill"),
+            Ctl::Kill(Some(n)) => write!(out, "kill {n}"),
+            Ctl::Resize { cols, rows, cell } => {
+                write!(out, "resize {cols} {rows}")?;
+                cell.map_or(Ok(()), |CellPx { w, h }| write!(out, " {w} {h}"))
+            }
+            Ctl::Colours(colours) => {
+                out.write_str("colours")?;
+                let all = [colours.foreground, colours.background].into_iter().chain(colours.palette);
+                all.into_iter().try_for_each(|c| match c {
+                    Some([r, g, b]) => write!(out, " #{r:02x}{g:02x}{b:02x}"),
+                    None => out.write_str(" -"),
+                })
+            }
+            Ctl::Notify(text) => {
+                out.write_str("notify")?;
+                // (A line break, `\r\n` as one, is a space.)
+                text.split("\r\n").flat_map(|text| text.split(['\n', '\r'])).try_for_each(|line| write!(out, " {line}"))
+            }
+        }
+    }
+}
+
+impl FromStr for Ctl {
+    type Err = &'static str;
+
+    fn from_str(line: &str) -> Result<Ctl, &'static str> {
+        let mut words = line.split_whitespace();
+        let number = |word: &str| word.parse::<u16>().ok().filter(|_| !word.starts_with(['+', '0']));
+        Ok(match words.next() {
+            // (The words after `notify`, as they are.)
+            Some("notify") => Ctl::Notify(line.trim_start().strip_prefix("notify").unwrap_or_default().trim().into()),
+            Some("kill") => match (words.next(), words.next()) {
+                (None, _) => Ctl::Kill(None),
+                (Some(n), None) => {
+                    Ctl::Kill(Some(n.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?))
+                }
+                _ => return Err("kill takes one SIGNAL, a number, or none"),
+            },
+            Some("resize") => {
+                // (The text says `SIZE_MAX`: it is 500.)
+                const _: () = assert!(SIZE_MAX == 500);
+                let wrong = "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none";
+                let side =
+                    |word: Option<&str>| word.and_then(number).filter(|n| usize::from(*n) <= SIZE_MAX).ok_or(wrong);
+                let (cols, rows) = (side(words.next())?, side(words.next())?);
+                let cell = match [(); 3].map(|()| words.next().map(number)) {
+                    [None, ..] => None,
+                    [Some(Some(w)), Some(Some(h)), None] => Some(CellPx { w, h }),
+                    _ => return Err(wrong),
+                };
+                Ctl::Resize { cols, rows, cell }
+            }
+            Some("colours") => {
+                let wrong = "colours takes FG BG C0 to C15, 18 in all, each #rrggbb or -";
+                let mut next = || match words.next().ok_or(wrong)? {
+                    "-" => Ok(None),
+                    word => colour(word).filter(|_| word.len() == 7 && word.starts_with('#')).map(Some).ok_or(wrong),
+                };
+                let (foreground, background, mut palette) = (next()?, next()?, [None; 16]);
+                palette.iter_mut().try_for_each(|slot| next().map(|colour| *slot = colour))?;
+                let colours = Ctl::Colours(Colours { foreground, background, palette });
+                words.next().is_none().then_some(colours).ok_or(wrong)?
+            }
+            _ => {
+                return Err(
+                    "not a command (kill [SIGNAL], resize COLS ROWS [CELLW CELLH], colours FG BG C0..C15, notify TEXT)",
+                );
+            }
+        })
+    }
 }
 
 /// The shell's marks formatted for the `marks` file: `LINE AT KIND [CODE]`.
@@ -105,104 +276,103 @@ pub fn marks(term: &Term) -> String {
             MarkKind::End => "end",
         };
         let _ = write!(out, "{line} {byte} {name}");
-        let _ = writeln!(out, "{}", exit.map_or(String::new(), |code| format!(" {code}")));
-    }
-    out
-}
-
-/// A wrapped row keeps its trailing spaces, except for a wide character's padding cell.
-pub(crate) fn row_text(row: &[Cell], goes_on: bool, out: &mut String) {
-    let blank = |cell: &Cell| cell.ch == '\0' || (cell.ch == ' ' && cell.more.first() == Some(&'\0'));
-    let used = if goes_on {
-        text_cells(row).len()
-    } else {
-        row.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1)
-    };
-    out.extend(row.iter().take(used).flat_map(Cell::chars));
-}
-
-fn text(grid: &[Vec<Cell>]) -> String {
-    let mut out = String::new();
-    for (row, goes_on) in with_next(grid) {
-        row_text(row, goes_on, &mut out);
+        let _ = exit.map(|code| write!(out, " {code}"));
         out.push('\n');
     }
     out
 }
 
-/// A screen with colours: text and SGR codes only, each row on a line
-/// that starts and ends in the default style. A colour the program set for a palette number
-/// or for the two it draws with by default is told as what it set (direct colour), wherever
-/// a cell has that number or that default: so with a background of its own every cell of
-/// the screen has it, the blank ones too, and every row is as long as the screen is wide.
-fn looks(grid: &[Vec<Cell>], own: &Own) -> String {
+/// The text of `cells`, cells of `row` (`Row::text`): a wrapped row keeps its trailing spaces.
+pub(crate) fn row_text(row: &Row, cells: &[Cell], goes_on: bool, out: &mut String) {
+    let used =
+        if goes_on { cells.len() } else { cells.iter().rposition(|cell| !cell.is_space()).map_or(0, |last| last + 1) };
+    row.push_text(cells.get(..used).unwrap_or_default(), out);
+}
+
+/// The rows of a screen, each on a line as `row` writes it (with whether the next goes on from it).
+fn lines(grid: &[Row], mut row: impl FnMut(&Row, bool, &mut String)) -> String {
     let mut out = String::new();
-    for (row, goes_on) in with_next(grid) {
-        row_styled(row, goes_on, own, &mut out);
+    for (cells, goes_on) in with_next(grid) {
+        row(cells, goes_on, &mut out);
         out.push('\n');
     }
     out
 }
 
-/// A row with its looks, from the default style to the default style, and no line's end.
-/// `own` are the colours the program set: a cell that has such a palette number or default
-/// is told in that colour. The cell a wide character left empty at the row's end is told
-/// too, if it has a look (it is no text: U+200B before it says so).
-fn row_styled(row: &[Cell], goes_on: bool, own: &Own, out: &mut String) {
+/// A row with its looks, from the default style to the default style, and no line's end: text, SGR codes and links
+/// (OSC 8) only. `palette` has the colours the program set: a cell that has such a palette number or default is
+/// told in that colour (direct colour), so with a background of its own every cell of the screen has it, the blank
+/// ones too, and every row is as long as the screen is wide. The cell a wide character left empty at the row's end
+/// is told too, if it has a look (it is no text: U+200B before it says so). A link is told (`Links::tell`) where
+/// it starts, and ended where it does (before the next is told) or the row ends, if its row has room for
+/// both (`LINKS_ROW_MAX`): a link with none is told as none, on each of its cells.
+fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &mut String) {
+    let cells = row.cells();
     let mut joiner = Joiner::default();
     let plain = Style::default();
-    let own = |color: Color, default: Option<u16>| {
+    let own = |color: Color, default: Option<Slot>| {
         let slot = match color {
             Color::Default => default,
-            Color::Indexed(n) => Some(u16::from(n)),
+            Color::Indexed(n) => Some(Slot::Indexed(n)),
             Color::Rgb(..) => None,
         };
-        slot.and_then(|slot| own.get(&slot)).map_or(color, |[r, g, b]| Color::Rgb(*r, *g, *b))
+        slot.and_then(|slot| palette.get(slot)).map_or(color, |[r, g, b]| Color::Rgb(r, g, b))
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
-    let blank = Cell { style: Style { fg: own(Color::Default, Some(FOREGROUND)), ..plain }, ..Cell::blank(plain) };
-    // (The marks are no looks. An underline
-    // with no colour of its own has the text's.)
+    let blank = Cell::blank(plain).with_style(Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain });
+    // (An underline with no colour of its own has the text's.)
     let look = |cell: &Cell| {
-        let Style { fg, bg, ul, flags } = cell.style;
-        let (fg, bg, ul) = (own(fg, Some(FOREGROUND)), own(bg, Some(BACKGROUND)), own(ul, None));
-        Cell { style: Style { fg, bg, ul, flags: flags & !MARKS }, ..*cell }
+        let Style { fg, bg, ul, .. } = cell.style;
+        let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
+        cell.with_style(Style { fg, bg, ul, ..cell.style })
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
-    let gap = row.last().filter(|cell| goes_on && cell.style.flags & PAD != 0);
+    let gap = cells.last().filter(|_| goes_on && row.gap());
     let used = match goes_on {
-        true => row.len() - usize::from(gap.is_some()),
-        false => row.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
+        true => cells.len() - usize::from(gap.is_some()),
+        false => cells.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
     let gap = gap.filter(|cell| look(cell) != blank);
-    let mut style = plain;
-    for cell in row.iter().take(used).chain(gap).filter(|cell| cell.ch != '\0') {
-        if look(cell).style != style {
-            style = look(cell).style;
+    let (mut style, mut link, mut markup) = (plain, 0, 0);
+    let cells = cells.iter().take(used).map(|cell| (cell, false)).chain(gap.map(|gap| (gap, true)));
+    for (cell, gap) in cells.filter(|(cell, _)| !cell.is_tail()) {
+        let (now, id) = (look(cell).style, cell.link);
+        if id != link {
+            if std::mem::take(&mut link) != 0 {
+                links.tell(0, out);
+            }
+            if let Some(uri) = links.get(id).filter(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX) {
+                (link, markup) = (id, markup + uri.len() + 14);
+                links.tell(link, out);
+            }
+        }
+        if now != style {
+            style = now;
             style.sgr(out);
         }
-        if gap.is_some_and(|gap| std::ptr::eq(gap, cell)) {
+        if gap {
             out.push('\u{200b}');
         }
         // Two characters that would read back as one are kept apart by U+200B, which
         // takes no room and is no part of either.
-        if joiner.joins(cell.ch) {
+        if joiner.apart(row.str(cell)) {
             out.push('\u{200b}');
-            joiner = Joiner::default();
-            joiner.joins(cell.ch);
         }
-        cell.more.iter().take_while(|&&c| c != '\0').for_each(|&c| _ = joiner.joins(c));
-        out.extend(cell.chars());
+        out.push_str(row.str(cell));
     }
     if style != plain {
         out.push_str("\x1b[m");
     }
+    if link != 0 {
+        links.tell(0, out);
+    }
 }
 
-/// The rows of a screen that go on from the row above (the text wrapped into them), as numbers
-/// from 0: what its text cannot say. The main screen's first row may go on from history's last line.
-fn goes_on(term: &Term, grid: &[Vec<Cell>], main: bool) -> String {
+/// Adds the rows of a screen that go on from the row above (the text wrapped into them) to `out` as a line of
+/// numbers from 0: what its text cannot say. The main screen's first row may go on from history's last line.
+fn goes_on(mut out: String, term: &Term, grid: &[Row], main: bool) -> String {
     let open = term.tail.open.is_some() && main;
-    let rows = grid.iter().enumerate().filter(|(y, row)| continues(row) && (*y > 0 || open));
-    rows.map(|(y, _)| y.to_string()).collect::<Vec<String>>().join(" ")
+    let rows = grid.iter().enumerate().filter(|(y, row)| row.continues() && (*y > 0 || open));
+    rows.enumerate().for_each(|(i, (y, _))| _ = write!(out, "{}{y}", if i == 0 { "" } else { " " }));
+    out + "\n"
 }

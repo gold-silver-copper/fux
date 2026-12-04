@@ -2,20 +2,235 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::term::{Term, files};
+use crate::keys::{Answer, Event, Input, Phase, Read, Report, read};
+use crate::term::{CellPx, Slot, Term, files};
 
-/// The key at the start of the bytes, as the one parser tells it: how long it is and its name.
+/// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's none).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
-    crate::keys::next(bytes, whole).map(|(length, name, _)| (length, name))
+    crate::keys::next(bytes, whole, false).map(|(length, input)| (length, input.name()))
+}
+
+/// A key as the viewer reads it: so many bytes, its name, and what more it says.
+fn key(length: usize, name: &str, event: Option<Event>) -> Read {
+    Read::Input(length, Input::Key(name.into(), event))
+}
+
+#[test]
+fn what_a_terminal_sends_is_read_in_one_order() {
+    let up = Some(Event { key: (1, b'A'), shifted: None, phase: Phase::Press, alone: false });
+    for (bytes, whole, late, is) in [
+        // The terminal's answer first, whenever it comes; then a report cut short: dropped at a key, else it waits.
+        (&b"\x1b]11;rgb:0/0/0\x07x"[..], false, false, Read::Answer(15, Answer::Colour(Slot::Background, [0; 3]))),
+        (b"\x1b[?62;\r", false, false, Read::Drop(6)),
+        (b"\x1b[?62;", true, false, Read::Wait),
+        (b"\x1b[?62;", true, true, Read::Drop(6)),
+        // An ESC before the terminal's words is the Escape key; before `ESC [ 6` it waits for the last byte.
+        (b"\x1b\x1b]11;rgb:0/0/0\x07", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b[?62", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b[?62c", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b[6", true, false, Read::Wait),
+        (b"\x1b\x1b[6", true, true, key(1, "esc", None)),
+        (b"\x1b\x1b[6~", false, false, key(5, "M-pgdn", None)),
+        (b"\x1b\x1b[6;20;9t", false, false, key(1, "esc", None)),
+        // Else a key; a control byte breaks off a key's sequence, and is a key of its own.
+        (b"\x1b[1;5", true, false, Read::Wait),
+        (b"\x1b[1;5\x03A", false, false, key(5, "", None)),
+        (b"\x03A", false, false, key(1, "C-c", None)),
+        (b"\x1b\x1b[1;5\x03A", false, false, key(6, "", None)),
+        // No other byte does: DEL waits, and what is no part of a sequence (UTF-8, 0x80) is read into it.
+        (b"\x1b[1\x7f", true, false, Read::Wait),
+        (b"\x1b[1;5\xc3\xa9A", false, false, key(8, "up", up)),
+        (b"\x1b[1\x80A", false, false, key(5, "up", up)),
+    ] {
+        assert_eq!(read(bytes, whole, late), is, "{:?}", String::from_utf8_lossy(bytes));
+    }
+    // Every control byte breaks off a key's sequence, and is not read into it.
+    for c0 in 0..0x20 {
+        assert_eq!(read(&[0x1b, b'[', b'1', b';', b'5', c0, b'A'], false, false), key(5, "", None), "{c0:#04x}");
+    }
 }
 
 #[test]
 fn terminal_mode_and_focus_reports_are_not_keys() {
+    let report = |bytes: &[u8]| crate::keys::next(bytes, false, false);
     assert_eq!(next(b"\x1b]x\x07", false), Some((2, "M-]".into())));
     // The viewer reads its terminal's answer about a mode as an answer.
-    assert_eq!(next(b"\x1b[?2027;2$y", false), Some((11, "mode:2027;2".into())));
+    assert_eq!(report(b"\x1b[?2027;2$y"), Some((11, Input::Report(Report::Mode(2027, 2)))));
     // And its window's gain and loss of the keys as that, not as a key.
-    assert_eq!(next(b"\x1b[Ox", false), Some((3, "focus:O".into())));
+    assert_eq!(report(b"\x1b[Ox"), Some((3, Input::Report(Report::Focus(false)))));
+    // And its answer about the kitty protocol's flags in force (flag 1 among them, or not), and the mouse.
+    assert_eq!(report(b"\x1b[?3u"), Some((5, Input::Report(Report::Keys(true)))));
+    assert_eq!(report(b"\x1b[?4u"), Some((5, Input::Report(Report::Keys(false)))));
+    let mouse = Report::Mouse { button: 0, x: 3, y: 4, release: true };
+    assert_eq!(report(b"\x1b[<0;3;4m"), Some((9, Input::Report(mouse))));
+}
+
+#[test]
+fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers_from_keys() {
+    use crate::sys::Winsize;
+    use crate::term::{Colours, colour};
+    use crate::view::Probe;
+    use std::time::{Duration, Instant};
+    let (t0, s) = (Instant::now(), Duration::from_secs);
+    let ([dark, light], p1) = ([[0x10; 3], [0xf0; 3]], [0xcc, 4, 4]);
+    let told = |background: Option<[u8; 3]>, palette1: Option<[u8; 3]>| {
+        let mut colours = Colours { background, ..Colours::default() };
+        colours.palette[1] = palette1;
+        colours
+    };
+    let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx { w: 9, h: 20 });
+    let ws = |cols| Winsize { cols, rows: 24, xpixel: 0, ypixel: 0 };
+    let got = |p: &Probe| (p.colours(), p.cell());
+    let (a, b) = (ws(80), ws(81));
+    // One set out at most: fifty turns (or changes of the terminal's size) while it is out ask once more, at its
+    // device attributes' answer, which publishes what it heard (the colours, the cell); the set asked then hears only
+    // its own, and a cell it was not told is none. A device attributes' answer with none out ends nothing, and an
+    // answer then is no set's.
+    let mut probe = Probe::new(a);
+    assert_eq!(got(&probe), (None, None));
+    assert!(probe.ask(t0));
+    probe.hear(background(dark));
+    probe.hear(Answer::Colour(Slot::Indexed(1), p1));
+    probe.hear(Answer::Cell(cell));
+    assert_eq!((0..50).filter(|_| probe.ask(t0)).count(), 0);
+    assert!(!probe.over(false, t0 + s(9)) && got(&probe) == (None, None));
+    assert!(probe.over(true, t0 + s(9)) && got(&probe) == (Some(told(Some(dark), Some(p1))), Some(cell)));
+    probe.hear(background(light));
+    assert!(!probe.over(true, t0 + s(10)) && got(&probe) == (Some(told(Some(light), None)), None));
+    assert!(!probe.over(true, t0 + s(10)));
+    probe.hear(background(dark));
+    probe.hear(Answer::Cell(cell));
+    assert!(probe.ask(t0 + s(11)));
+    assert!(!probe.over(true, t0 + s(11)) && got(&probe) == (Some(Colours::default()), None));
+    // A→B→A while a set is out clears the cell at once, discards the stale answer, and asks once more.
+    assert!(probe.ask(t0 + s(12)));
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.over(true, t0 + s(12)) && probe.cell() == Some(cell));
+    assert!(probe.ask(t0 + s(13)));
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.seen(b, t0 + s(13)) && probe.cell().is_none() && !probe.seen(a, t0 + s(13)));
+    assert!(probe.over(true, t0 + s(13)) && probe.cell().is_none());
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.over(true, t0 + s(14)) && probe.cell() == Some(cell));
+    assert!(!probe.seen(a, t0 + s(15)) && probe.cell() == Some(cell));
+    assert!(probe.seen(b, t0 + s(15)) && probe.cell().is_none());
+    // Past its deadline a set is published as far as it was answered, and the questions are asked no more: not the
+    // turn that waited, nor a later one; a later resize still clears the cell.
+    let mut probe = Probe::new(a);
+    probe.ask(t0);
+    probe.hear(background(dark));
+    probe.hear(Answer::Cell(cell));
+    assert!(!probe.ask(t0 + s(1)) && !probe.over(false, t0 + s(10)) && probe.stopped());
+    assert_eq!(got(&probe), (Some(told(Some(dark), None)), Some(cell)));
+    probe.hear(background(light));
+    assert!(!probe.over(true, t0 + s(11)) && !probe.ask(t0 + s(12)));
+    assert!(!probe.seen(b, t0 + s(12)) && got(&probe) == (Some(told(Some(dark), None)), None));
+    // The deadline wins: a device attributes' answer read after it (before the turn that would see it) ends the set
+    // as missed, and the set that waited is not asked.
+    let mut probe = Probe::new(a);
+    assert!(probe.ask(t0) && !probe.ask(t0 + s(1)) && !probe.over(true, t0 + s(10)) && probe.stopped());
+    assert_eq!(got(&probe), (Some(Colours::default()), None));
+    assert!(!probe.ask(t0 + s(11)) && !probe.over(true, t0 + s(11)));
+    // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
+    // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
+    let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
+    let with = |more: &[u8]| [&answer[..], more].concat();
+    let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\";
+    let taken = |bytes: &[u8], slot, value| {
+        (bytes.to_vec(), false, false, Read::Answer(bytes.len(), Answer::Colour(slot, colour(value).unwrap())))
+    };
+    let white = Answer::Colour(Slot::Background, [255; 3]);
+    for (bytes, whole, late, is) in [
+        taken(b"\x1b]11;rgb:ffff/ffff/ffff\x07", Slot::Background, "rgb:ffff/ffff/ffff"),
+        taken(b"\x1b]10;rgb:f/0f/abc\x1b\\", Slot::Foreground, "rgb:f/0f/abc"),
+        taken(b"\x1b]10;#fff\x07", Slot::Foreground, "#fff"),
+        taken(b"\x1b]10;#ffffff000000\x07", Slot::Foreground, "#ffffff000000"),
+        taken(b"\x1b]4;255;rgb:0/0/0\x07", Slot::Indexed(255), "rgb:0/0/0"),
+        taken(rgba, Slot::Background, "rgb:0000/0000/0000"),
+        (with(b"\x1b\\q"), false, false, Read::Answer(25, white)),
+        // Begun, it waits for its end whatever the time between its bytes, to its deadline.
+        (b"\x1b]11;".to_vec(), true, false, Read::Wait),
+        (with(b"\x1b"), true, false, Read::Wait),
+        (with(b"\x1b"), true, true, Read::Drop(23)),
+        (with(b""), true, true, Read::Drop(23)),
+        // It is read to its end, then judged: a value that is none is dropped whole (a 5th digit; a 4th part; a bad
+        // alpha; a value not whole; another form), and a lone ESC ends it as ST does (its value judged, the ESC next).
+        // A key typed after a reply cut short is its value, and waits with it.
+        (with(b"q"), true, false, Read::Wait),
+        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Read::Drop(16)),
+        (with(b"\x1b[A"), true, false, Read::Answer(23, white)),
+        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), false, false, Read::Drop(19)),
+        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Read::Drop(17)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Read::Drop(30)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Read::Drop(25)),
+        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Read::Drop(11)),
+        (b"\x1b]11;red\x1b\\".to_vec(), false, false, Read::Drop(10)),
+        (b"\x1b]11;rgbx".to_vec(), false, false, Read::Wait),
+        // Another control byte breaks it off: it and those after it are keys (Enter, Ctrl-A, CAN); so do 64 bytes
+        // of value with no end, at the 64th.
+        (with(b"q\r"), false, false, Read::Drop(24)),
+        (with(b"\x01\x07"), false, false, Read::Drop(23)),
+        (with(b"\x18"), false, false, Read::Drop(23)),
+        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), false, false, Read::Wait),
+        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), false, false, Read::Drop(69)),
+        // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
+        (b"\x1b]4;25".to_vec(), false, false, Read::Wait),
+        (b"\x1b]4;25".to_vec(), true, false, key(2, "M-]", None)),
+        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b]xy".to_vec(), false, false, key(2, "M-]", None)),
+        (b"\x1b".to_vec(), false, false, Read::Wait),
+        (b"\x1b".to_vec(), true, false, key(1, "esc", None)),
+    ] {
+        assert_eq!(read(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
+    }
+    // Cut anywhere after its head, a whole one waits for the rest (the kitty protocol's keys: no quiet ends it).
+    for cut in 5..rgba.len() {
+        assert_eq!(read(&rgba[..cut], true, false), Read::Wait, "{cut}");
+    }
+    // The answer about the cell (`CSI 6 ; H ; W t`) is a control sequence, read to its last byte as fux-vt reads one: one
+    // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
+    // last byte is a key (Ctrl-PgDn). Its first number is as fux-vt parts it from the rest (at `;`, `:` or an
+    // intermediate byte). Cut after its first byte it waits for the rest, whatever came before (no key reader's limit);
+    // before, it is Alt-[ when no more comes at once.
+    let whole = b"\x1b[6;20;9t";
+    for cut in 2..whole.len() {
+        let quiet = if cut < 3 { key(2, "M-[", None) } else { Read::Wait };
+        assert_eq!((read(&whole[..cut], false, false), read(&whole[..cut], true, false)), (Read::Wait, quiet), "{cut}");
+    }
+    let press = |code, last| Some(Event { key: (code, last), shifted: None, phase: Phase::Press, alone: false });
+    let (sized, dropped) = (
+        |length, w, h| Read::Answer(length, Answer::Cell(CellPx { w, h })),
+        |bytes: &'static [u8]| (bytes, false, Read::Drop(bytes.len())),
+    );
+    for (bytes, late, is) in [
+        (&whole[..], false, Read::Answer(9, Answer::Cell(cell))),
+        (b"\x1b[6;65535;1tq", false, sized(12, 1, 65535)),
+        (b"\x1b[6;020;09t", false, Read::Answer(11, Answer::Cell(cell))),
+        // Broken off by a byte that cannot be in it (it and those after it are keys), or its deadline.
+        (b"\x1b[6;20;\r", false, Read::Drop(7)),
+        (b"\x1b[6;20;9", true, Read::Drop(8)),
+        // Junk, dropped whole: a number past 65535, a 0, a fourth number, a sign, none.
+        dropped(b"\x1b[6;20;65536t"),
+        dropped(b"\x1b[6;0;9t"),
+        dropped(b"\x1b[6;20;9;1t"),
+        dropped(b"\x1b[6;+2;9t"),
+        dropped(b"\x1b[6t"),
+        // (Read as fux-vt parts them: an intermediate byte, a part after a colon.)
+        dropped(b"\x1b[6$t"),
+        dropped(b"\x1b[6:0;20;9t"),
+        (b"\x1b[6$tq", false, Read::Drop(5)),
+        (b"\x1b[006;20;9t", false, Read::Answer(11, Answer::Cell(cell))),
+        (b"\x1b[00", false, Read::Wait),
+        // Keys (Ctrl-PgDn, PgDn, Up, a sequence of another last byte), and another first number.
+        (b"\x1b[6;5~", false, key(6, "C-pgdn", press(6, b'~'))),
+        (b"\x1b[6~", false, key(4, "pgdn", press(6, b'~'))),
+        (b"\x1b[A", false, key(3, "up", press(1, b'A'))),
+        (b"\x1b[6;20;9q", false, key(9, "", None)),
+        (b"\x1b[4;20;9t", false, key(9, "", None)),
+    ] {
+        assert_eq!(read(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
+    }
 }
 
 #[test]
@@ -23,7 +238,7 @@ fn a_program_says_how_it_wants_keys_told() {
     let asked = |bytes: &str| {
         let mut term = Term::new(9, 2);
         term.feed(bytes.as_bytes());
-        (String::from_utf8(term.take(0).reply).unwrap(), files::modes(&mut term))
+        (String::from_utf8(term.take(0).reply).unwrap(), files::modes(&term))
     };
     // The protocol's own examples: flags are set, set aside and come back; setting adds or
     // takes bits; going back past the first is no flags; the two screens have their own.
@@ -35,22 +250,30 @@ fn a_program_says_how_it_wants_keys_told() {
     assert_eq!(asked("\x1b[>31u\x1b[?u\x1b[=256u\x1b[?u\x1b[=127u\x1b[?u").0, "\x1b[?31u\x1b[?0u\x1b[?31u");
     // What a key's sequence says beyond its name: which key, pressed, held or let go, and
     // whether it is a modifier by itself. Bytes in the old form say none of it.
-    let event = |raw: &[u8]| crate::keys::next(raw, true).and_then(|(.., event)| event);
-    assert_eq!(event(b"\x1b[97;1:3u"), Some(((97, b'u'), None, 3, false)));
-    assert_eq!(event(b"\x1b[98;5u"), Some(((98, b'u'), None, 1, false)));
-    assert_eq!(event(b"\x1b[97:65;2:2;65u"), Some(((97, b'u'), Some((65, b'u')), 2, false)));
+    let event = |raw: &[u8]| match crate::keys::next(raw, true, false) {
+        Some((_, Input::Key(_, event))) => event,
+        _ => None,
+    };
+    let is = |key, shifted, phase, alone| Some(Event { key, shifted, phase, alone });
+    assert_eq!(event(b"\x1b[97;1:3u"), is((97, b'u'), None, Phase::Release, false));
+    assert_eq!(event(b"\x1b[98;5u"), is((98, b'u'), None, Phase::Press, false));
+    assert_eq!(event(b"\x1b[97:65;2:2;65u"), is((97, b'u'), Some((65, b'u')), Phase::Repeat, false));
+    // (A phase that is no number is a press; a number not 1 to 3 is another phase.)
+    let phase = |raw: &[u8]| event(raw).map(|event| event.phase);
+    assert_eq!((phase(b"\x1b[97;1:999u"), phase(b"\x1b[97;1:4u")), (Some(Phase::Press), Some(Phase::Other)));
     // (A sign let go is told by its key's number and its own: pressed, it was told by its own alone.)
-    assert_eq!(event(b"\x1b[49:33;2:3u").map(|key| (key.0, key.1)), event(b"!").map(|key| ((49, b'u'), Some(key.0))));
-    assert_eq!(event(b"\x1b[57358u"), Some(((57358, b'u'), None, 1, true)));
+    let sign = |event: Event| (event.key, event.shifted);
+    assert_eq!(event(b"\x1b[49:33;2:3u").map(sign), event(b"!").map(|event| ((49, b'u'), Some(event.key))));
+    assert_eq!(event(b"\x1b[57358u"), is((57358, b'u'), None, Phase::Press, true));
     // A key with much text is one key, also when it comes in two pieces.
     let long = format!("\x1b[97;;{}", "97:".repeat(24));
     assert_eq!(next(long.as_bytes(), false), None);
     assert_eq!(next(format!("{long}97u").as_bytes(), false), Some((long.len() + 3, "a".into())));
-    assert_eq!(event(b"\x1b[57441;2u"), Some(((57441, b'u'), None, 1, true)));
-    assert_eq!(event(b"\x1b[1;5:3A"), Some(((1, b'A'), None, 3, false)));
+    assert_eq!(event(b"\x1b[57441;2u"), is((57441, b'u'), None, Phase::Press, true));
+    assert_eq!(event(b"\x1b[1;5:3A"), is((1, b'A'), None, Phase::Release, false));
     assert_eq!(
         (event(b"A"), event(b"\x1b[<0;1;1M"), event(b"\x1ba")),
-        (Some(((97, b'u'), None, 1, false)), None, None)
+        (is((97, b'u'), None, Phase::Press, false), None, None)
     );
     // Text with no key (number 0, the text after it) is no key: nothing is down, nothing to let go.
     assert_eq!((event(b"\x1b[0;;229u"), next(b"\x1b[0;;229u", true)), (None, Some((9, String::new()))));
@@ -64,9 +287,8 @@ fn a_program_says_how_it_wants_keys_told() {
     // The flags in force are a word among the modes, and a reader of those words has them.
     for screen in ["", "\x1b[?1049h"] {
         let words = asked(&format!("{screen}\x1b[>5u")).1;
-        let mut reader = crate::term::Screen::default();
-        files::parse_modes(&mut reader, &words);
-        assert!(words.ends_with("keys5") && reader.keys() == 5, "{words}");
+        let reader = crate::term::Modes::parse(&words);
+        assert!(words.ends_with("keys5") && reader.keys == 5, "{words}");
     }
     assert!(!asked("x").1.contains("keys"));
     // The viewer still finds its keys in that protocol's forms, and tells apart what the old forms cannot.
@@ -120,11 +342,18 @@ fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
         (b"\x1b[93;69u", "C-]", true),
         (b"\x1b[93;5:2u", "C-]", true),
         (b"\x1b[93;5:3u", "C-]", false),
+        (b"\x1b[93;5:4u", "C-]", true),
         (b".", "dot", true),
         (b"\x1b[46u", "dot", true),
         (b"\x1b[46;1:3u", "dot", false),
         (b"\x1b[57442;5u", "", false),
         (b"\x1b[200~", "paste-start", true),
+        // No byte breaks off what it reads to the sequence's last byte: a report (the mouse no key going down), or a
+        // key with what is no part of one in it.
+        (b"\x1b[?1\x03c", "", true),
+        (b"\x1b[<0;1;1;\x03M", "", false),
+        (b"\x1b[1;5\xc3\xa9A", "up", true),
+        (b"\x1b[1\x80A", "up", true),
     ] {
         assert_eq!(crate::key(bytes, false), Some((bytes.len(), name.to_string(), down)), "{bytes:?}");
     }
@@ -132,6 +361,7 @@ fn a_carrier_is_told_a_keys_name_and_whether_it_goes_down() {
     assert_eq!(crate::key(b"\x1d.", false), Some((1, "C-]".into(), true)));
     assert_eq!((crate::key(b"\x1b[93;", false), crate::key(b"\x1b", false)), (None, None));
     assert_eq!(crate::key(b"\x1b", true), Some((1, "esc".into(), true)));
+    assert_eq!(crate::key(b"\x1b[1\x7f", true), None);
 }
 
 #[test]
@@ -166,10 +396,10 @@ fn keys_have_the_names_of_their_files() {
         ("§".as_bytes(), "§"),
         (b"\x1b[167::96u", "§"),
         (b"\x1b[200~", "paste-start"),
-        (b"\x1b[?62;4c", "terminal:?62;4"),
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }
+    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true, false), Some((8, Input::Report(Report::Attributes))));
     assert_eq!(next(b"\x1b[20", true), None, "half a sequence waits for the rest, however long");
     // Alt with a character of several bytes, of which not all have come yet, waits for the rest
     // as the character by itself does.
@@ -283,7 +513,584 @@ fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii
             let rest = &bytes[at + 1..];
             let word = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
             let starts = rest.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
-            assert!(!(starts && rest.get(word).is_some_and(|b| !b.is_ascii())), "{name}: {}", &script[at..at + word + 1]);
+            assert!(
+                !(starts && rest.get(word).is_some_and(|b| !b.is_ascii())),
+                "{name}: {}",
+                &script[at..at + word + 1]
+            );
+        }
+    }
+}
+
+/// Seeded property & metamorphic harness driving `View::keys`, `View::probed`, `View::ask`, and `View::frame` (resize)
+/// without child shell processes or wall-clock sleeps.
+/// Env knobs: `FUX_PROP_CASES=<N>` (per property; CI default keeps total < 1 s), `FUX_PROP_SEED=<u64>`.
+mod input_prop {
+    use crate::sys::Winsize;
+    use crate::term::{CellPx, Colours, Slot};
+    use crate::view::{ESCAPE_WAIT, Own, View};
+    use std::fs::{self, File};
+    use std::io::{self, Read};
+    use std::{path::PathBuf, sync::atomic, sync::mpsc, time::Duration, time::Instant};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+        fn bool(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+        fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.pick(items.len())]
+        }
+    }
+
+    fn knob(name: &str, default: u64) -> u64 {
+        match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => default,
+            Err(err) => panic!("{name}: {err}"),
+            Ok(val) => val.parse().unwrap_or_else(|err| panic!("{name}={val:?}: {err}")),
+        }
+    }
+
+    /// `Io(dt_ms, bytes, probe_first)`: advance simulated clock, optionally run `probed(false)`, append bytes, run `keys`.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Io(u64, Vec<u8>, bool),
+        FinishScript,
+        Resize,
+    }
+    fn feed(bytes: &[u8]) -> Step {
+        Step::Io(0, bytes.to_vec(), true)
+    }
+    fn wait(ms: u64) -> Step {
+        Step::Io(ms, Vec::new(), true)
+    }
+    fn da(ms: u64) -> Step {
+        Step::Io(ms, b"\x1b[?62;22c".to_vec(), false)
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct Out {
+        pane: Vec<u8>,
+        scripts: Vec<String>,
+        asks: usize,
+        colours: Option<Colours>,
+        cell: Option<CellPx>,
+        stopped: bool,
+        carry: Vec<u8>,
+    }
+    struct Bench {
+        root: PathBuf,
+        fifo: File,
+        pty: (File, File),
+    }
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.root) {
+                assert!(std::thread::panicking(), "cleanup {}: {err}", self.root.display());
+                eprintln!("cleanup {}: {err}", self.root.display());
+            }
+        }
+    }
+    impl Bench {
+        fn new(tag: &str) -> Self {
+            static SEQ: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("fux-prop-{}-{tag}-{n}", std::process::id()));
+            let pane = root.join("session/main/p");
+            fs::create_dir_all(&pane).unwrap();
+            fs::write(pane.join("run"), "0123456789abcdef0123456789abcdef\n").unwrap();
+            let fifo = crate::sys::fifo(pane.join("in")).unwrap();
+            for (i, names) in [&[][..], &["esc"], &["M-pgdn"], &["esc", "M-pgdn", "C-b"]].iter().enumerate() {
+                let dir = root.join(format!("k{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                names.iter().for_each(|name| fs::write(dir.join(name), "").unwrap());
+            }
+            let pty = crate::sys::pty(Winsize { rows: 4, cols: 8, xpixel: 0, ypixel: 0 }).unwrap();
+            Self { root, fifo, pty }
+        }
+
+        fn run(&mut self, modes: &str, key_set: usize, focus: bool, steps: &[Step]) -> Out {
+            let p = |s: &str| self.root.join(s);
+            let pane_dir = p("session/main/p");
+            fs::write(pane_dir.join("modes"), modes).unwrap();
+            let (mut size, (tx, rx)) = (Winsize { rows: 4, cols: 8, xpixel: 0, ypixel: 0 }, mpsc::channel());
+            crate::sys::set_winsize(&self.pty.0, size).unwrap();
+            let ids = (p("session"), "main".into(), p(&format!("k{key_set}")), Own(p("own")));
+            let mut view = View::new(ids, self.pty.1.try_clone().unwrap(), tx, size);
+            (view.hook, view.told_focus) = (Some(Vec::new()), focus.then_some(pane_dir));
+            let (mut now, mut pane, mut scripts, mut buf) = (Instant::now(), Vec::new(), Vec::new(), [0u8; 8192]);
+            let mut heard = now;
+            view.ask(now);
+            let mut pump = |v: &mut View, pane: &mut Vec<u8>, scripts: &mut Vec<String>, h, n: Instant, fin| {
+                if fin && let Some(ran) = v.hook.as_mut() {
+                    scripts.extend(ran.drain(..).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()));
+                }
+                if !View::WAITING(v) && !v.carry.is_empty() {
+                    v.keys(n.duration_since(h) >= ESCAPE_WAIT, || n);
+                    loop {
+                        match self.fifo.read(&mut buf) {
+                            Ok(0) => panic!("unexpected EOF draining pane FIFO"),
+                            Ok(k) => pane.extend_from_slice(&buf[..k]),
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) => panic!("fifo drain failed: {err}"),
+                        }
+                    }
+                }
+            };
+            for step in steps {
+                match step {
+                    Step::Io(ms, bytes, probe_first) => {
+                        now += Duration::from_millis(*ms);
+                        if *probe_first {
+                            view.probed(false, now);
+                        }
+                        if !bytes.is_empty() {
+                            view.carry.extend_from_slice(bytes);
+                            heard = now;
+                        }
+                        pump(&mut view, &mut pane, &mut scripts, heard, now, false);
+                    }
+                    Step::FinishScript => {
+                        view.probed(false, now);
+                        pump(&mut view, &mut pane, &mut scripts, heard, now, true);
+                    }
+                    Step::Resize => {
+                        size.cols = if size.cols == 8 { 9 } else { 8 };
+                        crate::sys::set_winsize(&self.pty.0, size).unwrap();
+                        view.unwritten = 0;
+                        view.frame(|| now).unwrap();
+                    }
+                }
+            }
+            while View::WAITING(&view) {
+                pump(&mut view, &mut pane, &mut scripts, heard, now, true);
+            }
+            let asks = rx.try_iter().collect::<String>().matches("\x1b[16t\x1b[c").count();
+            let (colours, cell, stopped) = (view.asking.colours(), view.asking.cell(), view.asking.stopped());
+            Out { pane, scripts, asks, colours, cell, stopped, carry: view.carry }
+        }
+    }
+
+    fn bound(key_set: usize, name: &str) -> bool {
+        matches!((key_set, name), (1 | 3.., "esc") | (2 | 3.., "M-pgdn") | (3.., "C-b"))
+    }
+    fn gen_key(rng: &mut Rng, kitty: bool, key_set: usize) -> (Vec<u8>, Option<&'static str>, usize) {
+        let mk = |r: &[u8], n: Option<&'static str>, s| (r.to_vec(), n.filter(|k| bound(key_set, k)), s);
+        let seq = words(
+            "\x02 \x1b[A \x1bOA \x1b[6~ \x1b[6;5~ \x1b[15~ \x1b[97u \x1b[98;5u \x1b[27u \x1b[97:65;6u \x1ba \x1b\x1b[6~ \x1b\x1b[6;5~",
+        );
+        match rng.pick(if kitty { 5 } else { 6 }) {
+            0 => mk(&[*rng.choose(b"aqxz09# m")], None, 0),
+            1 => mk(rng.choose(&["é".as_bytes(), "€".as_bytes(), "😀".as_bytes()]), None, 0),
+            2 => mk(&[*rng.choose(&[b'\r', 0x01, 0x03, 0x07, 0x18, 0x7f, b'\t'])], None, 0),
+            3 => mk(format!("\x1b[97;;{}97u", "97:".repeat(20)).as_bytes(), None, 2),
+            4 => {
+                let i = rng.pick(if kitty { 10 } else { seq.len() });
+                let n = match i {
+                    0 | 7 => Some("C-b"),
+                    8 => Some("esc"),
+                    11 => Some("M-pgdn"),
+                    1..=6 | 9 | 10 | 12.. => None,
+                };
+                mk(seq[i], n, [0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 3, 3][i])
+            }
+            5.. => {
+                let (r, n): (&[u8], _) =
+                    if rng.bool() { (b"\x1b\x1b[6~", Some("M-pgdn")) } else { (b"\x1b\x1b[6;5~", None) };
+                mk(r, n, 3)
+            }
+        }
+    }
+
+    fn gen_colour(rng: &mut Rng, out: Option<&mut Colours>) -> (Vec<u8>, usize) {
+        let (head, slot) = match rng.pick(4) {
+            0 => ("10;".into(), Slot::Foreground),
+            1 => ("11;".into(), Slot::Background),
+            k => {
+                let n = (if k == 2 { rng.pick(16) } else { 16 + rng.pick(240) }) as u8;
+                (format!("4;{n};"), Slot::Indexed(n))
+            }
+        };
+        let [r, g, b] = [(); 3].map(|()| rng.pick(256) as u8);
+        if let Some(c) = out {
+            match slot {
+                Slot::Foreground => c.foreground = Some([r, g, b]),
+                Slot::Background => c.background = Some([r, g, b]),
+                Slot::Indexed(n @ 0..16) => c.palette[usize::from(n)] = Some([r, g, b]),
+                Slot::Indexed(16..=u8::MAX) => {}
+            }
+        }
+        let val = match rng.pick(4) {
+            0 => format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}"),
+            1 => format!("rgb:{r:02x}/{g:02x}/{b:02x}"),
+            2 => format!("rgba:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}/{:04x}", rng.pick(0x10000)),
+            3.. => format!("#{r:02x}{g:02x}{b:02x}"),
+        };
+        let end = if rng.bool() { "\x07" } else { "\x1b\\" };
+        (format!("\x1b]{head}{val}{end}").into_bytes(), 1 + head.len())
+    }
+
+    fn gen_cell(rng: &mut Rng) -> (Vec<u8>, CellPx, usize) {
+        let (w, h) = ((1 + rng.pick(200)) as u16, (1 + rng.pick(200)) as u16);
+        let raw = match rng.pick(5) {
+            0 => format!("\x1b[006;{h:03};{w:02}t"),
+            1 => format!("\x1b[6;{}{h};{w}t", "0".repeat(1021)),
+            2 => format!("\x1b[{}6;{h};{w}t", "0".repeat(1025)),
+            3.. => format!("\x1b[6;{h};{w}t"),
+        };
+        (raw.into_bytes(), CellPx { w, h }, 2)
+    }
+    fn split_steps(rng: &mut Rng, wire: &[u8], sens: &[bool], kitty: bool, scripts: bool) -> Vec<Step> {
+        let (mut steps, mut pos, mut elapsed) = (if kitty { vec![feed(b"\x1b[?1u")] } else { Vec::new() }, 0, 0u64);
+        while pos < wire.len() {
+            let rem = wire.len() - pos;
+            let take = [1, 1 + rng.pick(4), 1 + rng.pick(24), 1025][rng.pick(4)].min(rem);
+            steps.push(feed(&wire[pos..pos + take]));
+            pos += take;
+            if pos < wire.len() {
+                let dt = if !kitty && sens[pos - 1] { rng.pick(3) as u64 } else { *rng.choose(&[0, 1, 5, 20, 100]) };
+                if dt > 0 && elapsed + dt < 7_500 {
+                    steps.push(wait(dt));
+                    elapsed += dt;
+                }
+                steps.extend((scripts && rng.pick(3) == 0).then_some(Step::FinishScript));
+            }
+        }
+        steps.extend([Step::FinishScript, wait(10)]);
+        steps
+    }
+    fn words(s: &'static str) -> Vec<&'static [u8]> {
+        s.split(' ').map(str::as_bytes).collect()
+    }
+
+    #[test]
+    fn prop_clean_stream_split_invariance_and_oracle() {
+        let mut bench = Bench::new("clean");
+        let seed0 = knob("FUX_PROP_SEED", 0) ^ 0x51a7_c1ea_0000_0001;
+        // Guaranteed seed-independent witnesses: non-$ CSI intermediate (0x20..0x2f), high-bit/UTF-8 & DEL OSC
+        // whole and split followed by a fresh key, M6 Alt-PgDn cut after `6`, and quiet lone ESC + plain key.
+        let parts: Vec<&[u8]> = b"\x1b[6|!t\x1b[6 |t\x1b[6/t\x1b]11;rgb:\xc3|\xa9/0/0\x07\x1b]11;rgb:\xc3\xa9/0|/0\x1b\\\x1b]11;\x7f|\x07\x1b]11;\x80ta|il\x07x\x1b[?62;22c"
+            .split(|b| *b == b'|')
+            .collect();
+        let want_w = Out { pane: b"x".to_vec(), asks: 1, colours: Some(Colours::default()), ..Out::default() };
+        assert_eq!(bench.run("", 0, false, &[feed(&parts.concat()), wait(10)]), want_w, "witness whole");
+        let split_w: Vec<Step> = parts.iter().flat_map(|c| [feed(c), wait(10)]).collect();
+        assert_eq!(bench.run("", 0, false, &split_w), want_w, "witness split");
+        let m6 = bench.run("", 3, false, &[feed(b"\x1b\x1b[6"), wait(10), feed(b"~"), Step::FinishScript, wait(10)]);
+        assert_eq!((m6.pane, m6.scripts, m6.carry), (Vec::new(), vec!["M-pgdn".into()], Vec::new()), "witness M6");
+        let esc = bench.run("", 1, false, &[feed(b"\x1b"), wait(10), feed(b"x"), Step::FinishScript, wait(10)]);
+        assert_eq!((esc.pane, esc.scripts, esc.carry), (b"x".to_vec(), vec!["esc".into()], Vec::new()), "witness esc");
+        let mut bad_osc = words(
+            "\x1b]11;rgb:fffff/0/0\x07 \x1b]10;rgb:0/0/0/0\x07 \x1b]11;rgba:ffff/ffff/ffff/junk\x07 \x1b]11;rgba:ffff/ffff/ffff\x07 \x1b]11;#ffff\x07 \x1b]11;red\x1b\\ \x1b]4;1;notacolour\x07 \x1b]11;rgb:é/0/0\x07 \x1b]11;rgb:é/0/0\x1b\\ \x1b]11;\x7f\x07 \x1b]11;\x7ftail\x07",
+        );
+        bad_osc.push(b"\x1b]11;\x80tail\x07");
+        let bad_csi = words(
+            "\x1b[6:0;20;9t \x1b[6;20:1;9t \x1b[6;20$;9t \x1b[6;20;65536t \x1b[6;0;9t \x1b[6;20;0t \x1b[6;20;9;1t \x1b[6;+2;9t \x1b[6t",
+        );
+        let reps = words("\x1b[?2027;1$y \x1b[?2027;2$y \x1b[?1004;2$y \x1b[?99x \x1b[<12z");
+        let paste = words("hello \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[6;20;9t \x1b[?62;22c \x1b[201 a\rb\x02");
+        for case in 0..knob("FUX_PROP_CASES", 400) {
+            let seed = seed0.wrapping_add(case);
+            let mut rng = Rng(seed);
+            let (kitty, key_set, pm, fm, mm, rm) =
+                (rng.bool(), rng.pick(4), rng.bool(), rng.bool(), rng.bool(), rng.bool());
+            let f = |on, s| if on { s } else { "" };
+            let modes = [f(pm, "paste"), f(fm, "focus"), f(mm, "mouse1000 mousesgr"), f(rm, "keys2")].join(" ");
+            let (mut wire, mut sens, mut ep, mut es, mut ec, mut ex) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::<String>::new(), Colours::default(), None);
+            let push = |w: &mut Vec<u8>, s: &mut Vec<bool>, b: &[u8], sl: usize| {
+                let at = w.len();
+                w.extend_from_slice(b);
+                s.resize(w.len(), false);
+                s[at..(at + sl).min(w.len())].fill(true);
+            };
+            for _ in 0..(2 + rng.pick(14)) {
+                match rng.pick(8) {
+                    0 | 1 => {
+                        let (r, sc, sl) = gen_key(&mut rng, kitty, key_set);
+                        push(&mut wire, &mut sens, &r, sl);
+                        if let Some(n) = sc { es.push(n.into()) } else { ep.extend_from_slice(&r) }
+                    }
+                    2 => {
+                        let body: Vec<u8> = (0..(1 + rng.pick(4))).flat_map(|_| *rng.choose(&paste)).copied().collect();
+                        push(&mut wire, &mut sens, &[b"\x1b[200~", &body[..], b"\x1b[201~"].concat(), 2);
+                        let (a, b) = if pm { (&b"\x1b[200~"[..], &b"\x1b[201~"[..]) } else { (&[][..], &[][..]) };
+                        ep.extend([a, &body, b].concat());
+                    }
+                    3 => match rng.pick(3) {
+                        0 => {
+                            let r: &[u8] = if rng.bool() { b"\x1b[I" } else { b"\x1b[O" };
+                            push(&mut wire, &mut sens, r, 2);
+                            ep.extend_from_slice(if fm { r } else { &[] });
+                        }
+                        1 => {
+                            let end = if rng.bool() { 'M' } else { 'm' };
+                            let r = format!("\x1b[<0;{};{}{end}", 1 + rng.pick(40), 1 + rng.pick(20));
+                            push(&mut wire, &mut sens, r.as_bytes(), 2);
+                            ep.extend_from_slice(if mm { r.as_bytes() } else { &[] });
+                        }
+                        2.. if kitty => {
+                            push(&mut wire, &mut sens, b"\x1b[97u\x1b[97;1:2u\x1b[97;1:3u", 2);
+                            ep.extend_from_slice(if rm { b"\x1b[97u\x1b[97;1:2u\x1b[97;1:3u" } else { b"\x1b[97u" });
+                        }
+                        2.. => {}
+                    },
+                    4.. => {
+                        let esc = !kitty && rng.pick(4) == 0;
+                        if esc {
+                            push(&mut wire, &mut sens, b"\x1b", 1);
+                            if bound(key_set, "esc") { es.push("esc".into()) } else { ep.push(0x1b) }
+                        }
+                        let r = match rng.pick(5) {
+                            0 => gen_colour(&mut rng, Some(&mut ec)),
+                            1 => {
+                                let (r, cell, s) = gen_cell(&mut rng);
+                                ex = Some(cell);
+                                (r, s)
+                            }
+                            2 => {
+                                let r = *rng.choose(&bad_osc);
+                                (r.to_vec(), if r[2] == b'4' { 5 } else { 4 })
+                            }
+                            3 => {
+                                let b = (0x20u8 + rng.pick(16) as u8) as char;
+                                let dyn_c =
+                                    [format!("\x1b[6{b}t"), format!("\x1b[006{b}t"), format!("\x1b[6{b};20;9t")];
+                                let v = if rng.bool() { rng.choose(&dyn_c).as_bytes() } else { *rng.choose(&bad_csi) };
+                                (v.to_vec(), 2)
+                            }
+                            4.. => ((*rng.choose(&reps)).to_vec(), 2),
+                        };
+                        push(&mut wire, &mut sens, &r.0, r.1 + usize::from(esc));
+                    }
+                }
+            }
+            push(&mut wire, &mut sens, b"\x1b[?62;22c", 2);
+            let mut whole_s = if kitty { vec![feed(b"\x1b[?1u")] } else { Vec::new() };
+            whole_s.extend([feed(&wire), wait(10)]);
+            let whole = bench.run(&modes, key_set, true, &whole_s);
+            let want = Out { pane: ep, scripts: es, asks: 1, colours: Some(ec), cell: ex, ..Out::default() };
+            assert_eq!(whole, want, "seed={seed} kitty={kitty}");
+            let split_s = split_steps(&mut rng, &wire, &sens, kitty, key_set != 0);
+            assert_eq!(bench.run(&modes, key_set, true, &split_s), whole, "seed={seed} kitty={kitty} split");
+        }
+    }
+
+    /// A control byte breaks off a key's sequence as it does an answer's (ECMA-48): in `ESC [ 1 ; 5`, Ctrl-C, `A`
+    /// Ctrl-C is a key of its own, which a binding sees, in one read, two or three (`A` after its script); the bytes
+    /// around it go on as typed. No other byte breaks it: `é` in it is no key of its own.
+    #[test]
+    fn a_control_byte_breaks_off_a_keys_sequence() {
+        let mut bench = Bench::new("break");
+        fs::create_dir_all(bench.root.join("k4")).unwrap();
+        ["C-c", "\u{e9}"].iter().for_each(|name| fs::write(bench.root.join("k4").join(name), "").unwrap());
+        for kitty in [&b""[..], b"\x1b[?1u"] {
+            for steps in [
+                vec![feed(b"\x1b[1;5\x03A"), Step::FinishScript],
+                vec![feed(b"\x1b[1;5"), wait(10), feed(b"\x03A"), Step::FinishScript, wait(10)],
+                vec![feed(b"\x1b[1;5"), wait(10), feed(b"\x03"), Step::FinishScript, wait(10), feed(b"A"), wait(10)],
+            ] {
+                let out = bench.run("", 4, false, &[vec![feed(kitty)], steps].concat());
+                let want = (b"\x1b[1;5A".to_vec(), vec!["C-c".to_string()], Vec::new());
+                assert_eq!((out.pane, out.scripts, out.carry), want, "kitty={kitty:?}");
+            }
+            let out = bench.run("", 4, false, &[feed(kitty), feed("\x1b[1;5\u{e9}A".as_bytes()), wait(10)]);
+            assert_eq!((out.pane, out.scripts), ("\x1b[1;5\u{e9}A".into(), Vec::<String>::new()), "kitty={kitty:?}");
+        }
+        // A phase that is no press, repeat or release lets the key go: neither it nor a release after it is the pane's.
+        let other = bench.run("keys2", 0, false, &[feed(b"\x1b[97u\x1b[97;1:4u\x1b[97;1:3u"), wait(10)]);
+        assert_eq!((other.pane, other.carry), (b"\x1b[97u".to_vec(), Vec::new()));
+    }
+
+    #[test]
+    fn prop_broken_sequences_deadline_and_script_pauses() {
+        let mut bench = Bench::new("broken");
+        let seed0 = knob("FUX_PROP_SEED", 0) ^ 0xdead_11be_0000_0002;
+        let b_osc = words(
+            "\x1b]11; \x1b]10;rgb:ffff/ff \x1b]4;2;rgb:ffff/ffff/ffff\x1b \x1b]11;rgb:1234/5678/9abc \x1b]11;junk \x1b]11;rgb:é/0 \x1b]11;\x7f",
+        );
+        let b_csi = words("\x1b[6 \x1b[6;20 \x1b[6;20; \x1b[00");
+        let b_rep = words("\x1b[?62;22 \x1b[<0;3;4");
+        let fresh_pool = words("q\x07 q x \\ ~ c u az");
+        for case in 0..knob("FUX_PROP_CASES", 400) {
+            let seed = seed0.wrapping_add(case);
+            let mut rng = Rng(seed);
+            let (kitty, key_set) = (rng.bool(), if rng.bool() { 3 } else { rng.pick(4) });
+            let mut steps = if kitty { vec![feed(b"\x1b[?1u")] } else { Vec::new() };
+            let (mut ep, mut es) = (Vec::new(), Vec::<String>::new());
+            let esc = |p: &mut Vec<u8>, s: &mut Vec<String>| {
+                if bound(key_set, "esc") { s.push("esc".into()) } else { p.push(0x1b) }
+            };
+            if key_set == 3 && rng.pick(3) == 0 {
+                steps.push(feed(b"\x02"));
+                es.push("C-b".into());
+            }
+            let sc = rng.pick(4);
+            match sc {
+                0 | 1 => {
+                    let kind = rng.pick(if sc == 0 { 3 } else { 2 });
+                    let broken = *rng.choose([&b_osc, &b_csi, &b_rep][kind]);
+                    let mut held = Vec::new();
+                    if !kitty && rng.bool() {
+                        held.push(0x1b);
+                        esc(&mut ep, &mut es);
+                    }
+                    if sc == 0 {
+                        held.extend_from_slice(broken);
+                        if kind == 0 && broken.ends_with(b"\x1b") {
+                            esc(&mut ep, &mut es);
+                        }
+                        if rng.bool() && held.len() > 2 {
+                            let cut = 1 + rng.pick(held.len() - 1);
+                            steps.extend([feed(&held[..cut]), wait(1), feed(&held[cut..])]);
+                        } else {
+                            steps.push(feed(&held));
+                        }
+                        let (fresh, past) = (*rng.choose(&fresh_pool), 10_001 + rng.pick(1500) as u64);
+                        ep.extend_from_slice(fresh);
+                        steps.extend([Step::FinishScript, Step::FinishScript]);
+                        if rng.bool() {
+                            steps.push(Step::Io(past, fresh.to_vec(), false));
+                        } else {
+                            steps.extend([wait(past), feed(fresh)]);
+                        }
+                    } else {
+                        held.extend_from_slice(broken.strip_suffix(b"\x1b").unwrap_or(broken));
+                        let (ctrl, tail) = (*rng.choose(&[b'\r', 0x01, 0x03, 0x18]), *rng.choose(b"qz"));
+                        let s = [feed(&held), Step::FinishScript, Step::FinishScript, wait(50), feed(&[ctrl, tail])];
+                        steps.extend(s);
+                        ep.extend_from_slice(&[ctrl, tail]);
+                    }
+                }
+                2 => {
+                    let (raw, cut) = (b"\x1b]11;rgb:ffff/ffff/ff\x1b[A", 5 + rng.pick(19));
+                    steps.extend([feed(&raw[..cut]), wait(20), feed(&raw[cut..]), feed(b"\x1b[?62;22c")]);
+                    ep.extend_from_slice(b"\x1b[A");
+                }
+                3.. => {
+                    let (raw, cut) = ([b"\x1b]11;".as_slice(), &[b'f'; 64], b"z\r"].concat(), 5 + rng.pick(60));
+                    steps.extend([feed(&raw[..cut]), wait(20), feed(&raw[cut..])]);
+                    ep.extend_from_slice(b"z\r");
+                }
+            }
+            steps.extend([Step::FinishScript, wait(10)]);
+            let out = bench.run("", key_set, false, &steps);
+            assert_eq!((&out.pane, &out.scripts, &out.carry), (&ep, &es, &Vec::new()), "seed={seed} sc={sc}");
+            if sc == 2 {
+                assert_eq!(out.colours.and_then(|c| c.background), Some([0xff; 3]), "seed={seed} cut OSC");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Round {
+        steps: Vec<Step>,
+        spent: u64,
+        pane: Vec<u8>,
+        colours: Colours,
+        cell: Option<CellPx>,
+        resized: bool,
+        reask: bool,
+    }
+    fn theme(rng: &mut Rng) -> Step {
+        feed(if rng.bool() { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" })
+    }
+    fn gen_round(rng: &mut Rng, mode: usize) -> Round {
+        let mut r = Round::default();
+        for _ in 0..(2 + rng.pick(5)) {
+            match rng.pick(if mode == 2 { 3 } else { 5 }) {
+                0 => r.steps.push(feed(&gen_colour(rng, Some(&mut r.colours)).0)),
+                1 => {
+                    let (raw, cell, _) = gen_cell(rng);
+                    (r.cell, _) = (Some(cell), r.steps.push(feed(&raw)));
+                }
+                2 => {
+                    let (b, dt) = (*rng.choose(b"abcdef"), rng.pick(200) as u64);
+                    (r.spent, _) = (r.spent + dt, r.pane.push(b));
+                    r.steps.extend([feed(&[b]), wait(dt)]);
+                }
+                3 => (r.reask, _) = (true, r.steps.push(theme(rng))),
+                4.. => (r.resized, r.reask, _) = (true, true, r.steps.push(Step::Resize)),
+            }
+        }
+        if mode <= 1 {
+            let (raw, cell, _) = gen_cell(rng);
+            (r.cell, r.reask, r.resized) = (Some(cell), true, r.resized || mode == 0);
+            match mode {
+                0 => r.steps.extend(if rng.bool() { [feed(&raw), Step::Resize] } else { [Step::Resize, feed(&raw)] }),
+                1.. => {
+                    r.steps.push(feed(&raw));
+                    (0..(2 + rng.pick(2))).for_each(|_| r.steps.push(theme(rng)));
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn prop_probe_lifecycle_and_deadline_vs_late_da() {
+        let mut bench = Bench::new("probe");
+        let seed0 = knob("FUX_PROP_SEED", 0) ^ 0x90be_11fe_0000_0003;
+        for case in 0..knob("FUX_PROP_CASES", 400) {
+            let seed = seed0.wrapping_add(case);
+            let mut rng = Rng(seed);
+            let (mut prefix, mut ep, mut asks, mut open, prev) = (Vec::new(), Vec::new(), 1usize, true, rng.pick(3));
+            for idx in 0..=prev {
+                if !open {
+                    if idx < prev && rng.bool() {
+                        prefix.extend([feed(&gen_colour(&mut rng, None).0), feed(&gen_cell(&mut rng).0), da(0)]);
+                    }
+                    prefix.push(if rng.bool() { theme(&mut rng) } else { Step::Resize });
+                    asks += 1;
+                }
+                if idx == prev {
+                    break;
+                }
+                let r = gen_round(&mut rng, 3);
+                prefix.extend(r.steps);
+                prefix.push(da((*rng.choose(&[50, 500, 3_000, 9_999])).max(r.spent) - r.spent));
+                ep.extend_from_slice(&r.pane);
+                (asks, open) = (asks + usize::from(r.reask), r.reask);
+            }
+            // Paired final round checked directly against README rules (i)-(iv), driving real `View::frame()`.
+            let r = gen_round(&mut rng, (case % 4) as usize);
+            prefix.extend(r.steps);
+            ep.extend_from_slice(&r.pane);
+            let check = |b: &mut Bench, steps: &[Step], pane: &[u8], asks, c, cell, stopped, tag| {
+                let want = Out { pane: pane.to_vec(), asks, colours: Some(c), cell, stopped, ..Out::default() };
+                assert_eq!(b.run("", 0, false, steps), want, "seed={seed} {tag}");
+            };
+            // (ii, iii, iv) On-time DA (< 10 s): colours/cell from this round, resize clears cell, >=1 trigger -> +1 ask.
+            let mut ontime = prefix.clone();
+            ontime.push(da((*rng.choose(&[50, 500, 9_999])).max(r.spent) - r.spent));
+            let (asks_on, cell_on) = (asks + usize::from(r.reask), r.cell.filter(|_| !r.resized));
+            check(&mut bench, &ontime, &ep, asks_on, r.colours, cell_on, false, "on");
+            if r.resized {
+                let mut fresh_c = Colours::default();
+                let (c_raw, _) = gen_colour(&mut rng, Some(&mut fresh_c));
+                let (x_raw, fresh_cell, _) = gen_cell(&mut rng);
+                ontime.extend([feed(&c_raw), feed(&x_raw), da(100)]);
+                check(&mut bench, &ontime, &ep, asks + 1, fresh_c, Some(fresh_cell), false, "post-resize");
+            }
+            // (i) Same prefix with no DA before 10 s (exact 10 000 ms late-DA or timeout): Stopped, no further ask.
+            let mut dead = prefix;
+            let dt = if rng.bool() { 10_000 } else { 10_000 + rng.pick(500) as u64 } - r.spent;
+            let (end, post_rz) = (if rng.bool() || case % 2 == 0 { da(dt) } else { wait(dt) }, rng.bool());
+            let (c, x) = (gen_colour(&mut rng, None).0, gen_cell(&mut rng).0);
+            dead.extend([end, theme(&mut rng), feed(&c), feed(&x), da(0), feed(b"z")]);
+            dead.extend(post_rz.then_some(Step::Resize));
+            ep.push(b'z');
+            check(&mut bench, &dead, &ep, asks, r.colours, r.cell.filter(|_| !r.resized && !post_rz), true, "dead");
         }
     }
 }

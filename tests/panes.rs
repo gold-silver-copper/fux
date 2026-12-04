@@ -1165,12 +1165,76 @@ fn kill_hangs_up_the_program_and_removing_the_directory_ends_the_pane() {
     send(&interrupted.join("in"), "\x03");
     until("Ctrl-C ended it", || fact(&interrupted, "state") == "killed 2");
 
-    let other = session.start("b", &["sh", "-c", "echo $$ > \"$PANE/pid\"; exec sleep 600"]);
-    until("the program runs", || !read(&other.join("pid")).is_empty());
-    let pid = read(&other.join("pid")).trim().to_string();
+    // The program says its own number, outside the folder: a file it made in the folder while that
+    // is removed would leave it not empty, and the holder's `pid` would not show the program gone.
+    let said = session.root().join("b.pid");
+    let other = session.start("b", &["sh", "-c", "echo $$ > \"$0\"; exec sleep 600", &said.display().to_string()]);
+    until("the program runs", || read(&said).ends_with('\n'));
+    let pid = read(&said).trim().to_string();
     assert!(alive(&pid));
     fs::remove_dir_all(&other).unwrap();
     until("the program is gone with its directory", || !alive(&pid));
+}
+
+#[test]
+fn state_is_tried_after_the_rest_of_the_last_round() {
+    // `state` comes after the rest of its round: free, it is the last name put in place before `generation`
+    // (Linux: inotify); with a folder in its place, all else the program ended on is written still. With
+    // `title` blocked too, the last round's line in `log` says both, and neither is a final word.
+    let session = Session::new("last");
+    let body = "read x; printf '\\033]0;end\\033\\\\main\\n\\033[?1049halt\\n\\007'; exit 3";
+    #[cfg(target_os = "linux")]
+    {
+        let pane = session.start("p0", &["sh", "-c", body]);
+        let arrivals = arrivals(&[pane.clone(), pane.join("main")]);
+        send(&pane.join("in"), "\n");
+        assert!(String::from_utf8_lossy(&session.fux().arg("wait").arg(&pane).run().stdout).contains("exited 3"));
+        let names: Vec<String> = arrivals().into_iter().filter(|name| !name.starts_with('.')).collect();
+        assert!(names.ends_with(&["state".into(), "generation".into()]), "{names:?}");
+    }
+    for blocked in [1, 2] {
+        let pane = session.start(&format!("p{blocked}"), &["sh", "-c", body]);
+        ["state", "title"].iter().take(blocked).for_each(|name| fs::create_dir(pane.join(name)).unwrap());
+        send(&pane.join("in"), "\n");
+        let waited = session.fux().arg("wait").arg(&pane).run();
+        assert!(String::from_utf8_lossy(&waited.stdout).contains("state lost"));
+        let log = read(&pane.join("log"));
+        let last = log.lines().last().unwrap_or_default();
+        assert!(last.contains("last screen") && last.matches("os error").count() == blocked, "{log}");
+        let shown = fs::read_link(pane.join("shown")).unwrap_or_default();
+        let has = |file: &str, line: &str| read(&pane.join(file)).lines().any(|row| row == line);
+        let ended = shown == Path::new("alt") && has("alt/screen", "alt") && has("main/screen", "main");
+        assert!(blocked > 1 || ended && fact(&pane, "title") == "end" && fact(&pane, "notice") == "1", "{log}");
+    }
+}
+
+/// The names made or renamed into `dirs`, in order, from now until the reader it gives is called.
+#[cfg(target_os = "linux")]
+fn arrivals(dirs: &[PathBuf]) -> impl FnOnce() -> Vec<String> + use<> {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn inotify_init1(flags: i32) -> i32;
+        fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+    }
+    // No flags: their values differ between architectures. The read comes after `fux wait`, when events are queued.
+    let fd = unsafe { inotify_init1(0) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let mut events = fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    for dir in dirs {
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        assert!(unsafe { inotify_add_watch(fd, path.as_ptr(), 0x80 | 0x100) } >= 0); // IN_MOVED_TO | IN_CREATE
+    }
+    move || {
+        // One read takes all that is queued: wd, mask, cookie, len (4 bytes each), the name NUL-padded.
+        let (mut names, mut buffer, mut at) = (Vec::new(), vec![0; 1 << 20], 0);
+        let n = events.read(&mut buffer).unwrap();
+        while let Some(len) = buffer.get(at + 12..at + 16).filter(|_| at < n) {
+            let len = u32::from_ne_bytes(len.try_into().unwrap()) as usize;
+            names.push(String::from_utf8_lossy(&buffer[at + 16..at + 16 + len]).trim_end_matches('\0').into());
+            at += 16 + len;
+        }
+        names
+    }
 }
 
 #[test]
@@ -1611,10 +1675,7 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     assert_eq!(read(&session.0.join(".out.at")), "line-1\n");
     fs::write(pane.join(".go"), "").unwrap();
     until("the second command is done", || read(&pane.join("marks")).lines().count() == 10);
-    assert_eq!(
-        run("o"),
-        "nothing of the last command's output is here (it printed none, or the screen was cleared)\n"
-    );
+    assert_eq!(run("o"), "nothing of the last command's output is here (it printed none, or the screen was cleared)\n");
     // An editor still open when its pane is hung up: the file it was given is a
     // dot-named one of the session, not in its pane's folder, and is removed when the pane's end
     // hangs the editor up.
@@ -1975,7 +2036,8 @@ fn the_viewer_knows_a_pane_by_its_folder_and_asks_no_status_who_its_program_is()
     send(&view.join("in"), key(98, 1));
     until("the next key is down", || got(&typed, &all).ends_with(&key(98, 1)));
     let (typed, asked, all) = make(2);
-    until("the new folder is asked its size", || got(&asked, &all).starts_with("resize 80 24\n"));
+    // (It is told the terminal's colours too: none were answered.)
+    until("the new folder is asked its size", || got(&asked, &all).contains("resize 80 24\n"));
     // And what is drawn is the new folder's own screen: what was read of the one before is not its
     // (neither has a `generation` to say that its files are others).
     until("the new folder's screen is drawn", || read(&view.join("shown/screen")).starts_with("made 2\n"));
@@ -2127,6 +2189,547 @@ fn a_program_that_writes_its_cwd_as_soon_as_it_runs_keeps_it() {
     let here = format!("{}\n", std::env::current_dir().unwrap().display());
     until("the program has said where it is", || read(&pane.join("shown/screen")).contains("said"));
     assert_eq!((fact(&pane, "state").as_str(), read(&pane.join("cwd"))), ("", here));
+}
+
+#[test]
+fn a_program_that_asked_for_its_size_in_band_is_told_it_after_a_resize_though_it_printed_nothing() {
+    // It sets mode 2048, takes the size that answers that (80x24, in pixels 0 and 0: no cell is known), says on a
+    // FIFO that it waits, and then reads the next reports, printing nothing: the size of a cell `ctl` told, then none,
+    // then the largest.
+    let session = Session::new("inband");
+    let ready = session.root().join("ready");
+    assert!(Command::new("mkfifo").arg(&ready).ended().success());
+    // (Reports that come together are read together: a `head` may read past the bytes it prints, as macOS's does.)
+    let reads = |reports: &[(u32, u32, u32, u32)]| {
+        let reports: String = reports
+            .iter()
+            .map(|(rows, cols, w, h)| format!("\\033[48;{rows};{cols};{};{}t", rows * h, cols * w))
+            .collect();
+        let bytes = reports.len() - 3 * reports.matches("\\033").count(); // (`\\033` is one byte)
+        format!("[ \"$(head -c {bytes})\" = \"$(printf '{reports}')\" ]")
+    };
+    let waits = format!(
+        "stty raw -echo; printf '\\033[?2048h'; {}; ok=$?; : > \"$1\"; [ $ok = 0 ] || exit 1; {}",
+        reads(&[(24, 80, 0, 0)]),
+        reads(&[(12, 40, 9, 21), (10, 30, 0, 0), (500, 500, 131, 131)]),
+    );
+    let pane = session.start("p", &["sh", "-c", &waits, "sh", ready.to_str().unwrap()]);
+    // (Opening the FIFO waits for the program to open it.)
+    fs::read(&ready).unwrap();
+    // (A resize with no cell says none is known any more; one with a sign or a 0 before a number is refused; a cell
+    // is cut to what the pty's pixels hold, 65535 each way.)
+    send(
+        &pane.join("ctl"),
+        "resize 40 12 9 21\nresize 30 10 +9 21\nresize 30 10 9 021\nresize 30 10\nresize 500 500 65535 65535\n",
+    );
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
+}
+
+#[test]
+fn a_program_that_asks_for_the_background_is_told_the_one_ctl_said() {
+    // The program waits on a FIFO until the colours are told, then asks for the background and the theme.
+    let session = Session::new("colours");
+    let go = session.root().join("go");
+    assert!(Command::new("mkfifo").arg(&go).ended().success());
+    let asks = "stty raw -echo; read x < \"$1\"; printf '\\033]11;?\\033\\\\\\033[?996n'; \
+        [ \"$(head -c 34)\" = \"$(printf '\\033]11;rgb:ffff/ffff/f0f0\\033\\\\\\033[?997;2n')\" ]";
+    let pane = session.start("p", &["sh", "-c", asks, "sh", go.to_str().unwrap()]);
+    let palette = " -".repeat(15);
+    send(&pane.join("ctl"), format!("colours #000000 #fffff0 #102030{palette}\nnotify told\n"));
+    // (`ctl`'s lines are taken in order: the notice says the colours were.)
+    until("the colours are told", || fact(&pane, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let waited = session.fux().arg("wait").arg(&pane).run();
+    assert!(String::from_utf8_lossy(&waited.stdout).contains("state exited 0"), "{waited:?}");
+}
+
+/// What a pane's program for the colour tests begins with: `upto END [show]` reads the answers to its
+/// questions a byte at a time (into `r`) until they end with END, shown as `cat -v` shows them with
+/// `show`; `da` is the device attributes' answer. It sets 2031 and says it did on the FIFO `$1`, then
+/// asks the theme (`CSI ? 996 n`) until a viewer told it one, and shows it.
+const COLOURED: &str = r#"stty raw -echo; da=$(printf '\033[?62;22c')
+upto() { r=; while :; do c=$(dd bs=1 count=1 2>/dev/null); r=$r$c; [ -z "$2" ] || printf %s "$c" | cat -v
+    case $r in *"$1") return;; esac; done; }
+printf '\033[?2031h\033[c'; upto 22c; : > "$1"
+while printf '\033[?996n\033[c'; upto 22c; [ "$r" = "$da" ]; do sleep 0.02; done; printf %s "$r" | cat -v
+"#;
+
+#[test]
+fn a_viewer_tells_the_pane_it_shows_its_terminals_colours_and_their_turns_and_loses_no_key() {
+    // The viewer's terminal is a pane of `outer` that is told colours (the first two and palette 1 of 18:
+    // what it does not know it does not answer) before the viewer starts and asks it.
+    let (outer, inner) = (Session::new("couter"), Session::new("cinner"));
+    let keys = inner.0.join(".keys");
+    // (Alt-PgDn, one key, runs its script.)
+    key_script(&keys, "M-pgdn", "#!/bin/sh\nprintf alt-pgdn 1<>pane/in\n");
+    let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
+    assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
+    // The shown pane's program, once told the theme, shows the background and palette 1 and 2 it asks for (2
+    // is not answered: DA1 ends it), what is typed up to a turn to dark, then palette 1 asked again.
+    let asks = format!(
+        r#"{COLOURED}printf '\033]11;?\033\\\033]4;1;?\033\\\033]4;2;?\033\\\033[c'; upto 22c show
+upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"#
+    );
+    inner.start("one", &["sh", "-c", &asks, "sh", ready.to_str().unwrap()]);
+    fs::read(&ready).unwrap();
+    let viewer = viewer(&inner, &keys).join("' '");
+    let view = outer.start("view", &["sh", "-c", &format!("read x < '{}'; exec '{viewer}'", go.display())]);
+    let palette = " -".repeat(14);
+    send(&view.join("ctl"), format!("colours #000000 #fffff0 - #102030{palette}\nnotify told\n"));
+    until("the colours are told", || fact(&view, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
+    let mut told =
+        "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
+    until("the pane is told the colours", || screen().contains(&told));
+    // What the terminal sends, each in one write unless parted (300 ms between): answers (whenever they come,
+    // however slowly), answers cut short (a control byte, Enter among them, and those after it are keys) or
+    // malformed (dropped to their end), an Escape just before an answer or a report, Alt-], 997 that is no theme
+    // and a burst of them.
+    // Each key reaches the pane in order, and at once: not held for a probe (10 s), and no answer with it.
+    let late = "\x1b[?62;22c\x1b]11;rgb:ffff/ffff/f0f0\x1b\\z";
+    let burst = format!("{}v", "\x1b[?997;1n".repeat(50));
+    let answer = "\x1b]11;rgb:ffff/ffff/ffff";
+    for (sent, shown) in [
+        (&["\x1b]10;rgb:0000/0000/0000\x1b\\x\x1b]11;rgb:ffff/ffff/f0f0\x07"][..], "x"),
+        (&["\x1b]11;rgb:ff/\x1b[?62;22cy"], "y"),
+        (&["\x1b]11;rgb:ffff/ffff/f0f0\x1b\\\x07"], "^G"),
+        (&["\x1b]11;rgb:ffff/", "ffff/ffff\x1b\\a"], "a"),
+        (&[&format!("{answer}\x1b"), "\\b"], "b"),
+        (&[&format!("{answer}k\x07m")], "m"),
+        (&[answer, "q\r"], "^M"),
+        (&["\x1b]11;rgb:fffff/0/0\x07t"], "t"),
+        (&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07j"], "j"),
+        (&[&format!("{answer}\x01n")], "^An"),
+        (&["\x1b]11;rgba:0000/0000/0000/dddd\x1b\\r"], "r"),
+        (&["\x1b]11;rgba:0000/", "0000/0000/dddd\x07s"], "s"),
+        // (The one limit with keys in the old form: a pause before an answer's head is whole.)
+        (&["\x1b]11", ";rgb:ffff/ffff/ffff\x1b\\"], "^[]11;rgb:ffff/ffff/ffff^[\\"),
+        (&[&format!("\x1b{answer}\x1b\\q")], "^[q"),
+        (&["\x1b\x1b[?62;22cd"], "^[d"),
+        // (An ESC before what may be the cell's answer waits with it: Alt-PgDn, or Escape and the answer.)
+        (&["\x1b\x1b[6", "~"], "alt-pgdn"),
+        (&["\x1b\x1b[6", ";20;9t"], "^["),
+        (&["\x1b]xy"], "^[]xy"),
+        (&[late], "z"),
+        (&["\x1b[?997;9nw"], "w"),
+        (&[&burst], "v"),
+    ] {
+        let at = Instant::now();
+        for (i, part) in sent.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            send(&view.join("in"), part);
+        }
+        told.push_str(shown);
+        until(&format!("{shown} is shown"), || screen().contains(&told));
+        assert!(at.elapsed() < Duration::from_secs(5), "{shown} took {:?}", at.elapsed());
+    }
+    // A real turn: the viewer's terminal turns dark, and knows palette 1 no more, and says so; the pane hears
+    // it from the viewer, which asks all its questions again and tells what this set answered, `-` for 1.
+    send(&view.join("ctl"), format!("colours #ffffff #000000 - -{palette}\n"));
+    told.push_str("^[[?997;1n^[[?62;22c");
+    until("the pane is told the turn", || screen().contains(&told));
+    assert_eq!(screen().trim_end(), told);
+}
+
+/// A viewer whose terminal is a pty of the test's own: what the viewer writes is kept (`written`), and what the
+/// test writes to `master` is what the terminal sends. Its session's one pane runs `program`, and the viewer
+/// shows it. The terminal is 80x24, and its window `pixels` wide and high (0 and 0: it does not say).
+struct Fake {
+    inner: Session,
+    master: fs::File,
+    written: Arc<Mutex<Vec<u8>>>,
+    over: Arc<AtomicBool>,
+    child: std::process::Child,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Fake {
+    fn new(name: &str, program: &str, pixels: (u16, u16)) -> Fake {
+        Fake::after(name, program, pixels, |_| {})
+    }
+
+    /// The same, with something done to the pane before the viewer starts.
+    fn after(name: &str, program: &str, (xpixel, ypixel): (u16, u16), before: impl FnOnce(&Session)) -> Fake {
+        use std::os::fd::AsFd;
+        let inner = Session::new(name);
+        let keys = inner.0.join(".keys");
+        fs::create_dir_all(&keys).unwrap();
+        inner.start("one", &["sh", "-c", program]);
+        before(&inner);
+        let (master, slave) = fuxix::pty(fuxix::Winsize { rows: 24, cols: 80, xpixel, ypixel }).unwrap();
+        let args = viewer(&inner, &keys);
+        let mut command = inner.command(&args[0]);
+        command.args(&args[1..]).stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let (written, over) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let reader = {
+            let (written, over, mut master) = (written.clone(), over.clone(), master.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while !over.load(Ordering::Relaxed) {
+                    let _ = fuxix::wait([(Some(master.as_fd()), fuxix::POLLIN)], 20);
+                    if let Ok(n @ 1..) = master.read(&mut buffer) {
+                        written.lock().unwrap().extend_from_slice(&buffer[..n]);
+                    }
+                }
+            })
+        };
+        Fake { inner, master, written, over, child, reader: Some(reader) }
+    }
+
+    fn written(&self) -> String {
+        String::from_utf8_lossy(&self.written.lock().unwrap()).into_owned()
+    }
+
+    fn screen(&self) -> String {
+        read(&self.inner.0.join("main/one/shown/screen")).replace('\n', "")
+    }
+
+    /// The terminal sends these, 50 ms apart.
+    fn send(&self, parts: &[&str]) {
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // (A pty takes so much at a time, macOS's about 1 KiB: the rest when the viewer has read it.)
+            let mut rest = part.as_bytes();
+            while !rest.is_empty() {
+                use std::os::fd::AsFd;
+                let _ = fuxix::wait([(Some(self.master.as_fd()), fuxix::POLLOUT)], 1000);
+                match (&self.master).write(rest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Ok(0) => panic!("the terminal's pty took nothing"),
+                    written => rest = &rest[written.unwrap()..],
+                }
+            }
+        }
+    }
+
+    /// The viewer is told to quit, and has: the pane's screen then.
+    fn quit(mut self) -> String {
+        send(&view_fifo(&self.inner.0), "quit\n");
+        assert!(self.child.wait().unwrap().success());
+        self.over.store(true, Ordering::Relaxed);
+        self.reader.take().unwrap().join().unwrap();
+        self.screen().trim_end().to_string()
+    }
+}
+
+#[test]
+fn a_pane_is_told_the_cell_its_viewers_terminal_answers_and_none_when_it_answers_none() {
+    let asked_of = |fake: &Fake| fake.written().matches("\x1b[16t\x1b[c").count();
+    // The pane's program shows its size in-band (mode 2048) as it changes, and its pty's size (rows, columns,
+    // pixels wide and high) when `w` is typed.
+    let program = r#"stty raw -echo; printf '\033[?2048h'; while c=$(dd bs=1 count=1 2>/dev/null); do case $c in
+        w) perl -e '$c = $^O eq "darwin" ? 0x40087468 : 0x5413; ioctl(STDIN, $c, $w = "\0" x 8) or die;
+            print "=", join(",", unpack "S4", $w), "."';; *) printf %s "$c" | cat -v;; esac; done"#;
+    let shown = |fake: &Fake, report: &str, winsize: &str| {
+        until(&format!("the size is told: {report}"), || fake.screen().ends_with(report));
+        fake.send(&["w"]);
+        until(&format!("the pty's size is shown: {winsize}"), || fake.screen().ends_with(winsize));
+    };
+    // The terminal says its cell is 9x20 (`CSI 16 t`, before its device attributes), whatever the pixels its
+    // window has (725x487): the pane is told the cell by the size. Its font changes (its pixels do, its cells do
+    // not): it is asked again, once, and the pane is told the cell it says then.
+    let fake = Fake::new("cell", program, (725, 487));
+    let asked = || asked_of(&fake);
+    until("the viewer asks", || asked() == 1);
+    fake.send(&["\x1b[6;20;9t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 24, cols: 80, xpixel: 885, ypixel: 530 }).unwrap();
+    until("the viewer asks again", || asked() == 2);
+    // (Until it answers, the pane has no cell: not the old one with the new size.)
+    shown(&fake, "^[[48;24;80;0;0t", "=24,80,0,0.");
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;528;880t", "=24,80,880,528.");
+    assert_eq!(asked(), 2);
+    // Its size changes, and again while the set asked then is out: that set's cell (13x30) is of a size the
+    // terminal no longer has, and is not told; the pane has none until the set asked at the last size is answered.
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 26, cols: 90, xpixel: 995, ypixel: 575 }).unwrap();
+    until("the viewer asks at 90x26", || asked() == 3);
+    shown(&fake, "^[[48;26;90;0;0t", "=26,90,0,0.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 28, cols: 100, xpixel: 1105, ypixel: 620 }).unwrap();
+    until("the pane is told 100x28", || fake.screen().ends_with("^[[48;28;100;0;0t"));
+    fake.send(&["\x1b[6;30;13t\x1b[?62;22c"]);
+    until("the viewer asks at 100x28", || asked() == 4);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;28;100;616;1100t", "=28,100,1100,616.");
+    // A set asked at a size (a turn of the theme asks one), out as the size goes and comes back: its cell may be of
+    // the size between (13x30), and is not told; the set asked after is.
+    fake.send(&["\x1b[?997;2n"]);
+    until("the viewer asks at the turn", || asked() == 5);
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 30, cols: 110, xpixel: 1215, ypixel: 665 }).unwrap();
+    until("the pane is told 110x30", || fake.screen().ends_with("^[[48;30;110;0;0t"));
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 28, cols: 100, xpixel: 1105, ypixel: 620 }).unwrap();
+    until("the pane is told 100x28 again", || fake.screen().ends_with("^[[48;28;100;0;0t"));
+    fake.send(&["\x1b[6;30;13t\x1b[?62;22c"]);
+    until("the viewer asks after the change", || asked() == 6);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["\x1b[6;22;11t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;28;100;0;0t^[[48;28;100;616;1100t", "=28,100,1100,616.");
+    let told = "=24,80,720,480.^[[48;24;80;0;0t=24,80,0,0.^[[48;24;80;528;880t=24,80,880,528.^[[48;26;90;0;0t\
+        =26,90,0,0.^[[48;28;100;0;0t^[[48;28;100;616;1100t=28,100,1100,616.^[[48;30;110;0;0t^[[48;28;100;0;0t\
+        ^[[48;28;100;616;1100t=28,100,1100,616.";
+    assert!(fake.quit().ends_with(told));
+    // Keys in the old form: an answer about the cell cut anywhere waits for its rest however long the pause and
+    // however long it is (a key's sequence is cut at 1024 bytes; 1021 0s before its 20 are not), none of it keys,
+    // and Ctrl-PgDn during a set, which begins as one, reaches the pane whole.
+    let fake = Fake::new("cellsplit", program, (725, 487));
+    until("the viewer asks", || asked_of(&fake) == 1);
+    fake.send(&[&format!("\x1b[6;{}", "0".repeat(1021))]);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&["20"]);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.send(&[";9t\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;480;720t", "=24,80,720,480.");
+    fuxix::set_winsize(&fake.master, fuxix::Winsize { rows: 24, cols: 80, xpixel: 885, ypixel: 530 }).unwrap();
+    until("the viewer asks again", || asked_of(&fake) == 2);
+    fake.send(&["\x1b[6;5~"]);
+    until("Ctrl-PgDn is shown", || fake.screen().ends_with("^[[6;5~"));
+    fake.send(&["\x1b[?62;22c"]);
+    assert!(fake.quit().ends_with("^[[48;24;80;480;720t=24,80,720,480.^[[48;24;80;0;0t^[[6;5~"));
+    // A terminal that answers no cell (only its device attributes), whatever pixels its window has: none.
+    let fake = Fake::new("nocell", program, (725, 487));
+    until("the viewer asks", || fake.written().contains("\x1b[16t\x1b[c"));
+    fake.send(&["\x1b[?62;22c"]);
+    shown(&fake, "^[[48;24;80;0;0t", "=24,80,0,0.");
+    assert!(fake.quit().ends_with("^[[48;24;80;0;0t=24,80,0,0."));
+    // A pane of the viewer's size that has another's cell is told the viewer's, none: it has none then.
+    let fake = Fake::after("handoff", program, (725, 487), |session| {
+        send(&session.0.join("main/one/ctl"), "resize 80 24 9 20\n");
+        let screen = || read(&session.0.join("main/one/shown/screen")).replace('\n', "");
+        until("the cell is told", || screen().ends_with("^[[48;24;80;480;720t"));
+    });
+    shown(&fake, "^[[48;24;80;480;720t^[[48;24;80;0;0t", "=24,80,0,0.");
+    fake.quit();
+}
+
+#[test]
+fn a_wide_character_the_terminals_edge_cuts_is_a_blank_whether_the_terminal_joins_or_not() {
+    // A pane 100 columns wide in a terminal of 80, a flag on red's left half in the terminal's last column; at a
+    // line typed, the flag again on blue, after a `B`.
+    let flag = r"\360\237\207\272\360\237\207\270\033[m";
+    let program = format!(
+        r#"stty -echo; until [ "$(stty size)" = "24 100" ]; do sleep 0.05; done; printf '%79s\033[41m{flag}' A;
+        read line; printf '\033[1;79HB\033[44m{flag}'; exec sleep 600"#
+    );
+    let fake = Fake::new("cutflag", &program, (0, 0));
+    until("the pane is asked the terminal's size", || fake.written().contains("\x1b[m\x1b[2J"));
+    send(&fake.inner.0.join("main/one/ctl"), "resize 100 24\n");
+    // A column of the first row, as the frames drawn whole show it.
+    let edge = |col: usize| {
+        let written = fake.written();
+        let mut term = fux_vt::Term::new(80, 24);
+        term.feed(&written.as_bytes()[..written.rfind("\x1b[?2026l").map_or(0, |end| end + 8)]);
+        term.shown().cell_at(0, col).map(|cell| (cell.text.to_string(), cell.style.bg))
+    };
+    let shown = |text: &str, bg| Some((text.to_string(), bg));
+    until("the row is drawn", || edge(78) == shown("A", fux_vt::Color::Default));
+    assert_eq!(edge(79), shown(" ", fux_vt::Color::Indexed(1)), "joining off");
+    // (A terminal that joins as fux does: it is told so; then the flag is drawn again.)
+    fake.send(&["\x1b[?2027;2$y"]);
+    until("joining is on", || fake.written().contains("\x1b[?2027h"));
+    fake.send(&["\r"]);
+    until("the row is drawn again", || edge(78) == shown("B", fux_vt::Color::Default));
+    assert_eq!(edge(79), shown(" ", fux_vt::Color::Indexed(4)), "joining on");
+    fake.quit();
+}
+
+#[test]
+fn a_terminal_of_no_rows_or_no_columns_asks_the_pane_no_size_and_its_next_size_is_asked() {
+    let fake = Fake::new("zero", r"stty raw -echo; printf '\033[?2048h'; exec cat -v", (0, 0));
+    until("the pane is told 80x24", || fake.screen().ends_with("^[[48;24;80;0;0t"));
+    let cleared = || fake.written().matches("\x1b[2J").count();
+    until("the first frame is drawn", || fake.written().contains("\x1b[m\x1b[2J"));
+    for (rows, cols) in [(0, 80), (24, 0), (30, 90)] {
+        let drawn = cleared();
+        fuxix::set_winsize(&fake.master, fuxix::Winsize { rows, cols, xpixel: 0, ypixel: 0 }).unwrap();
+        until(&format!("the viewer draws at {cols}x{rows}"), || cleared() > drawn);
+    }
+    until("the pane is told 90x30", || fake.screen().ends_with("^[[48;24;80;0;0t^[[48;30;90;0;0t"));
+    assert!(!read(&fake.inner.0.join("main/one/log")).contains("resize"), "a resize was refused");
+    fake.quit();
+}
+
+#[test]
+fn a_viewer_whose_terminal_never_answers_its_device_attributes_holds_no_escape_and_asks_no_more_after_its_deadline() {
+    // The pane's program is told of turns of the theme (2031), shows the first byte it reads, and asks its
+    // background once it reads a second.
+    let program = "stty raw -echo; printf '\\033[?2031h'; printf r''eady; dd bs=1 count=1 2>/dev/null | cat -v
+        dd bs=1 count=1 >/dev/null 2>&1; printf '\\033]11;?\\033\\\\'; exec cat -v";
+    let fake = Fake::new("dasilent", program, (0, 0));
+    let asked = || fake.written().matches("\x1b]10;?").count();
+    until("the viewer asks its terminal and the pane is ready", || asked() == 1 && fake.screen().contains("ready"));
+    let since = Instant::now();
+    // A lone Escape reaches the pane at once, not at the probe's deadline.
+    fake.send(&["\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("ready^["));
+    assert!(since.elapsed() < Duration::from_secs(5), "the Escape took {:?}", since.elapsed());
+    // The set is answered light, and no more, and a turn comes while it is out. Past its deadline it is told as
+    // far as it was answered, and the terminal is asked no more: not the turn, nor its late answer (dark) and
+    // device attributes, nor a turn after.
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?997;1n"]);
+    until("the deadline is past", || since.elapsed() > Duration::from_millis(10_500));
+    fake.send(&["\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[?997;2nx"]);
+    until("the pane is told light", || fake.screen().ends_with("^[]11;rgb:ffff/ffff/ffff^[\\"));
+    // (No pane asked for the kitty protocol's flag 1: the terminal is not asked which flags it put in force.)
+    assert!(asked() == 1 && !fake.written().contains("\x1b[?u"));
+    assert_eq!(fake.quit(), "ready^[^[]11;rgb:ffff/ffff/ffff^[\\");
+}
+
+#[test]
+fn a_viewer_holds_no_key_behind_a_report_or_answer_cut_short_past_its_deadline() {
+    // Keys in the old form; the terminal answers no device attributes.
+    let fake = Fake::new("cutshort", "stty raw -echo; printf r''eady; exec cat -v", (0, 0));
+    until("the pane is ready", || fake.screen().contains("ready"));
+    // Enter inside a device attributes' answer cut short reaches the pane at once, alone: no byte of the answer.
+    let since = Instant::now();
+    fake.send(&["\x1b[?62;", "\r"]);
+    until("Enter is shown", || fake.screen().contains("ready^M"));
+    assert!(since.elapsed() < Duration::from_secs(5), "Enter took {:?}", since.elapsed());
+    // (A letter typed after one is taken as its end, and dropped with it: the limit of a reply that lost bytes.)
+    fake.send(&["\x1b[?62;", "qy"]);
+    until("y is shown", || fake.screen().contains("ready^My"));
+    // A whole colour with no end yet, then a lone ESC: at the deadline the colour is dropped and ESC is Escape.
+    let since = Instant::now();
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("ready^My^["));
+    let took = since.elapsed();
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(12), "the Escape took {took:?}");
+    // A report cut short with nothing after it is dropped at the deadline: what comes after is keys.
+    fake.send(&["\x1b[?62;"]);
+    std::thread::sleep(Duration::from_millis(10_500));
+    fake.send(&["2cz"]);
+    until("2cz is shown", || fake.screen().contains("ready^My^[2cz"));
+    assert_eq!(fake.quit(), "ready^My^[2cz");
+}
+
+#[test]
+fn bytes_that_come_after_the_deadline_of_what_a_viewer_held_are_never_its_rest() {
+    // A key script shows a pane of its own until the test kills it, and then has the keys wait for it (2 s): the
+    // bytes the terminal sends meanwhile, after the deadline of what the viewer held, are read with it at once.
+    let script = r#"#!/bin/sh
+s=$(readlink session); ui=$(mktemp -d "$s/.ui.XXXXXX") || exit 1
+p=$(fux start "$ui/" -- sh -c 'echo shown''-p; exec cat') || exit 1
+echo "show $p"; echo "$p" > "$s/.p"; fux wait "$p" > /dev/null; sleep 2; rm -rf "$ui"
+"#;
+    let program = "stty raw -echo; printf r''eady; exec cat -v";
+    // A colour's answer begun (then a letter and BEL, or a letter), an ESC before what may be the cell's answer
+    // (Escape a key script too, which the keys then wait for: what is left of what was held is past its deadline
+    // still, and the fresh `q` no part of it). With keys in the kitty protocol's form, a whole colour, then an ESC:
+    // the ESC is Escape, not Alt and the fresh `x`.
+    let fakes = [
+        ("lateq", "\x1b]11;", "q\x07", "q^G"),
+        ("lateq1", "\x1b]11;", "q", "q"),
+        ("lateesc", "\x1b\x1b[6", "q", "^[q"),
+        ("latescript", "\x1b\x1b[6", "q", "escq"),
+        ("latekitty", "\x1b]11;rgb:ffff/ffff/ffff\x1b", "x", "escx"),
+    ];
+    let fakes = fakes.map(|(name, held, fresh, shown)| {
+        let program = if name == "latekitty" { &format!("printf '\\033[>1u'; {program}") } else { program };
+        let fake = Fake::after(name, program, (0, 0), |session| {
+            let keys = session.0.join(".keys");
+            key_script(&keys, "k", script);
+            if matches!(name, "latescript" | "latekitty") {
+                key_script(&keys, "esc", "#!/bin/sh\nsleep 0.3; printf esc 1<>pane/in\n");
+            }
+        });
+        (fake, held, fresh, shown, name == "latekitty")
+    });
+    for (fake, .., kitty) in &fakes {
+        until("the pane is ready", || fake.screen().contains("ready"));
+        if *kitty {
+            until("the viewer asks for flag 1", || fake.written().contains("\x1b[?u"));
+            fake.send(&["\x1b[?1u"]);
+        }
+        fake.send(&["k"]);
+        until("the script's pane is shown", || fake.written().contains("shown-p"));
+    }
+    let since = Instant::now();
+    for (fake, held, ..) in &fakes {
+        fake.send(&[held]);
+    }
+    std::thread::sleep(Duration::from_millis(9_200));
+    for (fake, ..) in &fakes {
+        send(&Path::new(read(&fake.inner.0.join(".p")).trim()).join("ctl"), "kill\n");
+    }
+    until("the deadline is past", || since.elapsed() > Duration::from_millis(10_600));
+    for (fake, _, fresh, ..) in &fakes {
+        fake.send(&[fresh]);
+    }
+    // What was held is dropped at its deadline (an ESC before it is Escape), and what came after it is keys.
+    for (fake, _, _, shown, _) in fakes {
+        until_or(&format!("{shown} is shown"), || fake.screen(), || fake.screen().contains(&format!("ready{shown}")));
+        assert_eq!(fake.quit(), format!("ready{shown}"));
+    }
+}
+
+#[test]
+fn a_viewer_whose_terminal_tells_keys_in_the_kitty_protocol_waits_for_its_words_however_slowly_they_come() {
+    // The pane's program asks for keys in the kitty protocol's form (flag 1), which the viewer puts in force
+    // on its terminal and asks back: from the terminal's answer on, no key of its is a lone ESC or `ESC ]`.
+    let program = "stty raw -echo; printf '\\033[>1u\\033[?2031h'; printf r''eady; exec cat -v";
+    let fake = Fake::new("kittyslow", program, (0, 0));
+    let asked = || fake.written().split_once("\x1b[=1u").is_some_and(|(_, after)| after.contains("\x1b[?u"));
+    until("the viewer puts flag 1 in force and asks", || asked() && fake.screen().contains("ready"));
+    // An answer parted anywhere (50 ms between) is an answer still (dark). One cut short is broken off by Enter
+    // (a letter typed into it is its value), and one whose alpha is not hex is dropped whole.
+    fake.send(&["\x1b[?1u\x1b]11", ";rgb:0000/00", "00/0000\x1b", "\\k"]);
+    until("k is shown", || fake.screen().contains("readyk"));
+    fake.send(&["\x1b]10;rgb:ffff/ffff/ffff", "q\r"]);
+    fake.send(&["\x1b]11;rgba:ffff/ffff/ffff/junk\x07j"]);
+    until("Enter and j are shown", || fake.screen().contains("readyk^Mj"));
+    // An ESC before an ESC is Escape, and the device attributes' answer parted from its ESC is that answer: it
+    // ends the set (dark). A turn asks once more; its answer (light) is told the pane as a turn.
+    fake.send(&["\x1b\x1b", "[?62;22ce"]);
+    until("e is shown", || fake.screen().contains("readyk^Mj^[e"));
+    fake.send(&["\x1b[?997;2n"]);
+    until("the turn is asked", || fake.written().matches("\x1b]10;?").count() == 2);
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"]);
+    until("the pane is told light", || fake.screen().contains("^[[?997;2n"));
+    // A whole colour with no end yet, then a lone ESC: at the deadline the colour is dropped and the ESC goes on
+    // at once, not held again for another deadline.
+    let since = Instant::now();
+    fake.send(&["\x1b]11;rgb:ffff/ffff/ffff\x1b"]);
+    until("the Escape is shown", || fake.screen().contains("^[[?997;2n^["));
+    let took = since.elapsed();
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(12), "the Escape took {took:?}");
+    assert_eq!(fake.quit(), "readyk^Mj^[e^[[?997;2n^[");
+}
+
+#[test]
+fn a_viewer_whose_terminal_answers_no_colour_takes_back_those_another_viewer_told() {
+    // Two viewers' terminals, panes of `outer`: one told white, one told nothing.
+    let (outer, inner) = (Session::new("souter"), Session::new("sinner"));
+    let keys = inner.0.join(".keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (go, ready) = (outer.root().join("go"), inner.root().join("ready"));
+    assert!(Command::new("mkfifo").arg(&go).arg(&ready).ended().success());
+    // Told white, the pane's program asks for the background until it is not answered (only DA1 is).
+    let asks = format!(
+        r#"{COLOURED}while printf '\033]11;?\033\\\033[c'; upto 22c; [ "$r" != "$da" ]; do sleep 0.02; done
+printf %s "$r" | cat -v; exec cat -v"#
+    );
+    inner.start("one", &["sh", "-c", &asks, "sh", ready.to_str().unwrap()]);
+    fs::read(&ready).unwrap();
+    let viewer = viewer(&inner, &keys);
+    let quoted = viewer.join("' '");
+    let white = outer.start("white", &["sh", "-c", &format!("read x < '{}'; exec '{quoted}'", go.display())]);
+    send(&white.join("ctl"), format!("colours #000000 #ffffff{}\nnotify told\n", " -".repeat(16)));
+    until("the colours are told", || fact(&white, "notice") == "1 told");
+    fs::write(&go, "\n").unwrap();
+    let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
+    until("the pane is told light", || screen().contains("^[[?997;2n^[[?62;22c"));
+    // The silent viewer shows it: it is told nothing is known (and no turn, from light to none).
+    outer.start("silent", &viewer);
+    let both = "^[[?997;2n^[[?62;22c^[[?62;22c";
+    until("the background is not answered", || screen().contains(both));
+    assert_eq!(screen().trim_end(), both);
 }
 
 #[test]
@@ -3009,9 +3612,11 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     send(&view.join("in"), "\x02");
     until_or("the picker is drawn again", screen, || screen().contains("w tabs 2"));
     send(&view.join("in"), "\x1b");
-    until_or("the picker is gone, and its scratch", || format!("{:?} {}", scratch(), screen()), || {
-        scratch().is_empty() && screen().starts_with("i-am-1")
-    });
+    until_or(
+        "the picker is gone, and its scratch",
+        || format!("{:?} {}", scratch(), screen()),
+        || scratch().is_empty() && screen().starts_with("i-am-1"),
+    );
     assert_eq!(read(&inner.0.join("main/1/shown/screen")).trim_end(), "i-am-1");
 }
 
@@ -3311,4 +3916,37 @@ fn what_holders_killed_at_any_moment_leave_is_still_the_closed_world() {
         let refused = !waited.status.success() && !pane.join("run").exists();
         assert!(said.ends_with("\nstate lost\n") || refused, "{}: {said}", pane.display());
     }
+}
+
+#[test]
+fn a_link_a_pane_prints_is_one_run_in_its_row_and_its_viewer_ends_it_and_a_file_of_someones_own_draws_none() {
+    let link = "\x1b]8;;https://fux.example/x\x1b\\";
+    let fake = Fake::new(
+        "links",
+        "printf 'a\\033]8;x=1;https://fux.example/x\\033\\\\linked\\033]8;;\\007b'; exec cat",
+        (0, 0),
+    );
+    until("the viewer draws the link", || fake.written().contains(link));
+    let styled = read(&fake.inner.0.join("main/one/shown/screen.styled"));
+    assert_eq!(styled.lines().next(), Some(&*format!("a{link}linked\x1b]8;;\x1b\\b")));
+    assert_eq!(read(&fake.inner.0.join("main/one/shown/screen")).lines().next(), Some("alinkedb"));
+    // Its own row's link, written over by a file of someone's own making: one whose link does not end in its row,
+    // and one over the bound, draw text and no link.
+    let screen = fake.inner.0.join("main/one/main");
+    let rows = format!("\x1b]8;;https://evil.example\x1b\\open\nz{}\n", "\x1b]8;;http://e\x1b\\x".repeat(700));
+    fs::write(screen.join("screen.styled"), rows).unwrap();
+    fs::write(fake.inner.0.join("main/one/generation"), "1000000\n").unwrap();
+    until("the viewer draws the file", || fake.written().contains("open"));
+    let written = fake.written();
+    assert!(!written.contains("evil") && !written.contains("http://e"), "{written:?}");
+    // Every link the viewer opens it ends before its frame ends, and it ends one as it leaves.
+    let all = fake.written.clone();
+    fake.quit();
+    let (written, open) = (String::from_utf8_lossy(&all.lock().unwrap()).into_owned(), std::cell::Cell::new(false));
+    for part in written.split("\x1b]8;;").skip(1) {
+        assert!(!open.replace(!part.starts_with('\x1b')) || part.starts_with('\x1b'), "{written:?}");
+        let between = part.split_once("\x1b\\").map_or("", |(_, rest)| rest);
+        assert!(!open.get() || !between.contains("\x1b[?2026l"), "{written:?}");
+    }
+    assert!(!open.get() && written.rsplit("\x1b]8;;").next().is_some_and(|last| last.starts_with("\x1b\\\x1b[?2031l")));
 }

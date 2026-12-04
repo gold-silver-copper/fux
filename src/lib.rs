@@ -10,7 +10,7 @@ pub const TERM_PROGRAM: &str = "fux";
 /// The number a carrier of pane folders compares: raised when a reader of a folder written by the fux before
 /// would misread one this fux writes (a file's meaning or shape changed, a file a reader needs gone), and not
 /// when a file is added.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 mod holder;
 mod keys;
@@ -107,23 +107,25 @@ fn lib() -> Result<(), String> {
     say(installed.as_os_str().as_bytes())
 }
 
-/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir`.
+/// A folder made under a name no other has, as mkdtemp makes one: `PREFIX` and six letters or digits, in `dir` (the
+/// owner's alone). Ten names are tried.
 fn unique(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut random = sys::open("/dev/urandom", false)?;
-    loop {
-        let mut bits = [0; 6];
-        random.read_exact(&mut bits)?;
-        let name: String = bits
+    let mut bits = [0; 60];
+    sys::open("/dev/urandom", false)?.read_exact(&mut bits)?;
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for six in bits.as_chunks::<6>().0 {
+        let name: String = six
             .iter()
             .map(|bit| char::from(SIGNS.get(usize::from(*bit) % SIGNS.len()).copied().unwrap_or(b'x')))
             .collect();
         let folder = dir.join(format!("{prefix}{name}"));
         match DirBuilder::new().mode(0o700).create(&folder) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
             made => return made.map(|()| folder),
         }
     }
+    Err(last)
 }
 
 /// The default session's directory, the one a name is a name in: `$XDG_RUNTIME_DIR/fux`; else
@@ -238,10 +240,17 @@ pub fn lines(kept: &mut Vec<u8>, read: &[u8], most: usize) -> Vec<Option<String>
 /// a key goes down with it. (In the kitty protocol's forms a terminal tells of a key let go too, and of
 /// Shift or Ctrl by itself: those are no key going down.) None while more bytes are needed to tell; with
 /// `whole`, no more are coming. For a program that has a key of its own on a terminal whose other keys
-/// are a pane's: koh, which leaves a session by one.
+/// are a pane's: koh, which leaves a session by one. (The terminal's words are no key: its mouse and its window's
+/// focus no key going down, any other a sequence that is no key.)
 pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
-    let (length, name, event) = keys::next(bytes, whole)?;
-    Some((length, name, event.is_none_or(|(.., kind, alone)| kind != 3 && !alone)))
+    Some(match keys::next(bytes, whole, false)? {
+        (length, keys::Input::Key(name, event)) => {
+            (length, name, event.is_none_or(|event| event.phase != keys::Phase::Release && !event.alone))
+        }
+        (length, keys::Input::Report(report)) => {
+            (length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_)))
+        }
+    })
 }
 
 /// Which run a pane's folder is of: the number in its `run`, 128 random bits its holder wrote there once, as
@@ -338,9 +347,10 @@ fn wait(args: &[OsString]) -> Result<(), String> {
     std::env::set_current_dir(dir).map_err(fail)?;
     run_of(Path::new(".")).ok_or(format!("{}: not a pane: it has no `run`", Path::new(dir).display()))?;
     let lock = sys::open(".", false).and_then(|lock| lock.lock_shared().map(|()| lock)).map_err(fail)?;
-    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, and the
-    // last screen after them, before its lock went. With neither, the pane is lost; and so it is at an odd
-    // `generation`, a round that never ended, whatever its `state` says.
+    // What became of the program is in `state`, and its number in `pid`: the holder wrote both, `state`
+    // after the last screen write was attempted, before its lock went. With neither (also when the holder
+    // could not open its last round), the pane is lost; and so it is at an odd `generation`, a round that
+    // never ended, whatever its `state` says.
     let fact = |name: &str| text(Path::new(name), 64).trim_end().to_string();
     let (pid, state, generation) = (fact("pid"), fact("state"), fact("generation"));
     drop(lock);

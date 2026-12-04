@@ -1,0 +1,307 @@
+# esctest2's tests that fux-vt does not pass: NAME<TAB>OUTCOME<TAB>REASON (see README.md).
+# tools/esctest/run.py fails when any test's outcome differs from this file, either way.
+
+# Left and right margins: DECLRMM (?69) and DECSLRM. Most of these test something else inside margins.
+BSTests.test_BS_ReverseWrapWithLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+BSTests.test_BS_ReversewrapFromLeftEdgeToRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+BSTests.test_BS_StopsAtLeftMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CHATests.test_CHA_RespectsOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CHTTests.test_CHT_IgnoresScrollingRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CNLTests.test_CNL_StopsAtBottomLineWhenBegunBelowScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CNLTests.test_CNL_StopsAtBottomMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CPLTests.test_CPL_StopsAtTopLineWhenBegunAboveScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CPLTests.test_CPL_StopsAtTopMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CRTests.test_CR_MovesToLeftMarginWhenLeftOfLeftMarginInOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CRTests.test_CR_MovesToLeftMarginWhenRightOfLeftMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CRTests.test_CR_StaysPutWhenAtLeftMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CUBTests.test_CUB_StopsAtLeftMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CUFTests.test_CUF_StopsAtRightMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+CUPTests.test_CUP_RespectsOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DCHTests.test_DCH_DeleteAllWithMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DCHTests.test_DCH_DoesNothingOutsideLeftRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DCHTests.test_DCH_RespectsMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECBITests.test_DECBI_LeftOfMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECBITests.test_DECBI_Scrolls	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECCRATests.test_DECCRA_ignoresMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECCRATests.test_DECCRA_respectsOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECDCTests.test_DECDC_CursorWithinTopBottom	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECDCTests.test_DECDC_DeleteAllWithLeftRightMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECDCTests.test_DECDC_DeleteWithLeftRightMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECFITests.test_DECFI_RightOfMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECFITests.test_DECFI_Scrolls	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECICTests.test_DECIC_CursorWithinTopBottom	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECICTests.test_DECIC_ScrollOffRightMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECRQMTests.test_DECRQM_DEC_DECLRMM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECRQSSTests.test_DECRQSS_DECSLRM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSCLTests.test_DECSCL_Level4_SupportsDECSLRMDoesntSupportDECNCSM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSEDTests.test_DECSED_0_WithScrollRegion_Protection	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSEDTests.test_DECSED_1_WithScrollRegion_Protection	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSEDTests.test_DECSED_2_WithScrollRegion_Protection	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSELTests.test_DECSEL_IgnoresScrollRegion_Protection	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECAWM_NoLineWrapOnTabWithLeftRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECAWM_OffRespectsLeftRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECAWM_OnRespectsLeftRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECCOLM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECLRMM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECOM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DECSETTests.test_DECSET_DECOM_DECRQCRA	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DLTests.test_DL_ClearOutLeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DLTests.test_DL_InLeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DLTests.test_DL_InLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+DLTests.test_DL_OutsideLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+FFTests.test_FF_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+HPRTests.test_HPR_IgnoresOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+HVPTests.test_HVP_RespectsOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+ICHTests.test_ICH_IsNoOpWhenCursorBeginsOutsideScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+ICHTests.test_ICH_ScrollOffRightMarginInScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+ILTests.test_IL_RespectsScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+ILTests.test_IL_RespectsScrollRegion_Over	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+INDTests.test_IND_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+LFTests.test_LF_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+NELTests.test_NEL_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+REPTests.test_REP_RespectsLeftRightMargins	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+RITests.test_RI_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SCORCTests.test_SaveRestoreCursor_WorksInLRM	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SDTests.test_SD_BigScrollLeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SDTests.test_SD_LeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SDTests.test_SD_OutsideLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SDTests.test_SD_RespectsLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SMTests.test_SM_IRM_TruncatesAtRightMargin	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SUTests.test_SU_BigScrollLeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SUTests.test_SU_LeftRightAndTopBottomScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SUTests.test_SU_OutsideLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+SUTests.test_SU_RespectsLeftRightScrollRegion	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+VPRTests.test_VPR_IgnoresOriginMode	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+VTTests.test_VT_MovesDoesNotScrollOutsideLeftRight	fail	not implemented: left and right margins (DECLRMM ?69, DECSLRM; DEC STD 070 5-27, 5-29)
+
+# Rectangular area operations (DEC STD 070 5.12.1).
+DECCRATests.test_DECCRA_defaultValuesInDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECCRATests.test_DECCRA_defaultValuesInSource	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECCRATests.test_DECCRA_destinationPartiallyOffscreen	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECCRATests.test_DECCRA_nonOverlappingSourceAndDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECCRATests.test_DECCRA_overlappingSourceAndDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECCRATests.test_DECCRA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECERATests.test_DECERA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECERATests.test_DECERA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECERATests.test_DECERA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECERATests.test_DECERA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECERATests.test_DECERA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECFRATests.test_DECFRA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECFRATests.test_DECFRA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECFRATests.test_DECFRA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECFRATests.test_DECFRA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECFRATests.test_DECFRA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECSERATests.test_DECSERA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECSERATests.test_DECSERA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECSERATests.test_DECSERA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECSERATests.test_DECSERA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+DECSERATests.test_DECSERA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
+
+# Protection: DEC's (DECSCA with DECSED/DECSEL/DECSERA) and ISO's (SPA/EPA with ED/EL/ECH, ECMA-48 7.2.4 ERM).
+DECRQSSTests.test_DECRQSS_DECSCA	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSEDTests.test_DECSED_0_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSEDTests.test_DECSED_1_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSEDTests.test_DECSED_2_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSEDTests.test_DECSED_DECSCA_2	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSEDTests.test_DECSED_Default_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSELTests.test_DECSEL_0_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSELTests.test_DECSEL_1_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSELTests.test_DECSEL_2_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSELTests.test_DECSEL_Default_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+DECSERATests.test_DECSERA_doesNotRespectISOProtect	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+ECHTests.test_ECH_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+EDTests.test_ED_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+ELTests.test_EL_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
+
+# Column editing.
+DECBITests.test_DECBI_Basic	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECBITests.test_DECBI_WholeScreenScrolls	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECDCTests.test_DECDC_DefaultParam	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECDCTests.test_DECDC_DeleteAll	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECDCTests.test_DECDC_ExplicitParam	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECFITests.test_DECFI_Basic	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECFITests.test_DECFI_WholeScreenScrolls	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECICTests.test_DECIC_DefaultParam	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECICTests.test_DECIC_ExplicitParam	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECICTests.test_DECIC_ScrollEntirelyOffRightEdge	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+DECICTests.test_DECIC_ScrollOffRightEdge	fail	not implemented: column editing (DECIC, DECDC, DECBI, DECFI; DEC STD 070 5-150, 5-39)
+
+# Reverse wraparound: xterm's modes 45 and 1045.
+BSTests.test_BS_AfterNoWrappedInlines	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+BSTests.test_BS_AfterOneWrappedInline	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+BSTests.test_BS_ReverseWrapGoesToBottom	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+BSTests.test_BS_ReverseWrapStartingInDoWrapPosition	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+BSTests.test_BS_WrapsInWraparoundMode	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+CUBTests.test_CUB_AfterNoWrappedInlines	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+CUBTests.test_CUB_AfterOneWrappedInline	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+DECSETTests.test_DECSET_ReverseWraparoundLastCol_BS	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+DECSETTests.test_DECSET_ReverseWraparound_BS	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+DECSETTests.test_DECSET_ReverseWraparound_Multi	fail	xterm-only: reverse wraparound (modes 45 and 1045)
+
+# DECRQM of a mode fux-vt does not keep: an ANSI one answers its one state (DEC STD 070 5-193, ECMA-48 7.1), a DEC one 0 (not recognized).
+DECRQMTests.test_DECRQM_ANSI_KAM	fail	not implemented: keyboard action mode (KAM, DEC STD 070 5-133): the keyboard is never locked, DECRQM answers 4 (reset for good)
+DECRQMTests.test_DECRQM_ANSI_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not (DECRQM answers 4, reset for good)
+DECRQMTests.test_DECRQM_ANSI_SRM	fail	not implemented: local echo (SRM, DEC STD 070 5-135): nothing typed is shown, DECRQM answers 3 (set for good)
+DECRQMTests.test_DECRQM_DEC_DECBKM	fail	not implemented: the mode DECBKM (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it
+DECRQMTests.test_DECRQM_DEC_DECHCCM	fail	not implemented: the mode DECHCCM (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECNRCM	fail	not implemented: the mode DECNRCM (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECPEX	fail	not implemented: the mode DECPEX (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECPFF	fail	not implemented: the mode DECPFF (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECSCLM	fail	not implemented: the mode DECSCLM (DECRQM answers 0, not recognized)
+DECRQMTests.test_DECRQM_DEC_DECSCNM	fail	not implemented: the mode DECSCNM (DECRQM answers 0, not recognized)
+
+# DECRQSS of a setting fux-vt does not keep: it answers 0 (not valid).
+DECRQSSTests.test_DECRQSS_DECSACE	fail	not implemented: DECSACE, so DECRQSS does not know it
+DECRQSSTests.test_DECRQSS_DECSASD	fail	not implemented: DECSASD, so DECRQSS does not know it
+DECRQSSTests.test_DECRQSS_DECSCL	fail	not implemented: DECSCL, so DECRQSS does not know it
+DECRQSSTests.test_DECRQSS_DECSLPP	fail	departure: lines per page (DECSLPP, DEC STD 070 5-75): a pane is as tall as its viewer makes it
+DECRQSSTests.test_DECRQSS_DECSNLS	fail	not implemented: DECSNLS, so DECRQSS does not know it
+DECRQSSTests.test_DECRQSS_DECSSDT	fail	not implemented: DECSSDT, so DECRQSS does not know it
+
+# DEC's device status reports, CSI ? Ps n.
+DECDSRTests.test_DECDSR_DECCKSR	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DECMSR	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DECXCPR	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRDECLocatorStatus	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRDataIntegrity	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRKeyboard	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRMultipleSessionStatus	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRPrinterPort	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_DSRUDKLocked	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+DECDSRTests.test_DECDSR_LocatorType	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
+
+# Identity: fux-vt tells its own (DA ?62;22c, DA2 >70;0;0c); esctest, at --max-vt-level=4, wants a VT420 (?64, DA2 id 41).
+DA2Tests.test_DA2_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DA2Tests.test_DA2_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DATests.test_DA_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+DATests.test_DA_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
+
+# Other functions fux-vt does not have.
+DECIDTests.test_DECID_Basic	fail	not implemented: DECID (ESC Z; DEC STD 070 chapter 3: a primary DA at levels 1 and 2)
+DECSCLTests.test_DECSCL_Level2DoesntSupportDECRQM	fail	not implemented: conformance levels (DECSCL, DEC STD 070 chapter 3)
+SMTests.test_SM_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not
+
+# Colours: XParseColor's colour spaces and xterm's special colours.
+ChangeColorTests.test_ChangeColor_CIELab	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_CIELuv	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_CIEXYZ	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_CIEuvY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_CIExyY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_RGBI	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeColorTests.test_ChangeColor_TekHVC	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_CIELab	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_CIELuv	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_CIEXYZ	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_CIEuvY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_CIExyY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_RGBI	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeDynamicColorTests.test_ChangeDynamicColor_TekHVC	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_CIELab	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_CIELuv	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_CIEXYZ	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_CIEuvY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_CIExyY	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_Hash12	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_Hash3	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_Hash6	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_Hash9	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_Multiple	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_Multiple2	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_RGB	fail	xterm-only: special colours (OSC 4 index 256 on, OSC 5)
+ChangeSpecialColorTests.test_ChangeSpecialColor_RGBI	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ChangeSpecialColorTests.test_ChangeSpecialColor_TekHVC	fail	xterm-only: XParseColor's colour spaces (CIE*, TekHVC, RGBI) in OSC 4, 5, 10-19
+ResetColorTests.test_ResetColor_All	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetColorTests.test_ResetColor_Standard	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetSpecialColorTests.test_ResetSpecialColor_Dynamic	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetSpecialColorTests.test_ResetSpecialColor_Multiple	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetSpecialColorTests.test_ResetSpecialColor_Multiple2	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetSpecialColorTests.test_ResetSpecialColor_Single	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+ResetSpecialColorTests.test_ResetSpecialColor_Single2	fail	xterm-only: OSC 104/105 then a query of the colour: fux-vt does not know the viewer's palette and gives no answer
+
+# Window operations and the window's size.
+DECSETTests.test_DECSET_Allow80To132	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it
+DECSETTests.test_DECSET_MoreFix	fail	xterm-only: mode 41, the fix for more(1)'s tab
+RISTests.test_RIS_ResetDECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it
+RISTests.test_RIS_ResetTitleMode	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermSaveTests.test_XtermSave_SaveResetState	fail	xterm-only: XTSAVE and XTRESTORE (CSI ? s, CSI ? r)
+XtermSaveTests.test_XtermSave_SaveSetState	fail	xterm-only: XTSAVE and XTRESTORE (CSI ? s, CSI ? r)
+XtermWinopsTests.test_XtermWinops_DECSLPP	fail	departure: lines per page (DECSLPP, DEC STD 070 5-75): a pane is as tall as its viewer makes it
+XtermWinopsTests.test_XtermWinops_Fullscreen	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_IconifyDeiconfiy	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_MaximizeWindow_Horizontally	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_MaximizeWindow_HorizontallyAndVertically	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_MaximizeWindow_Vertically	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_MoveToXY	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_MoveToXY_Defaults	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushIconAndWindow_PopIcon	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushIconAndWindow_PopIconAndWindow	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushIconAndWindow_PopWindow	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushIconThenWindowThenPopBoth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushIcon_PopIcon	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushMultiplePopMultiple_Icon	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushMultiplePopMultiple_Window	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_PushWindow_PopWindow	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ReportIconLabel	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ReportWindowLabel	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizeChars_BothParameters	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizeChars_DefaultHeight	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizeChars_DefaultWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizeChars_ZeroHeight	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizeChars_ZeroWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizePixels_BothParameters	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizePixels_OmittedHeight	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizePixels_OmittedWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroHeight	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
+
+# esctest's expectations of xterm's own bugs.
+DECSEDTests.test_DECSED_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
+DECSELTests.test_DECSEL_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
+
+# esctest's own known xterm bugs: esctest expects them of xterm and reports "fails as expected".
+APCTests.test_APC_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+DECIDTests.test_DECID_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+DECRQMTests.test_DECRQM_DEC_DECARM	knownbug	esctest: xterm always returns 4 (permanently reset)
+DECRQMTests.test_DECRQM_DEC_DECKBUM	knownbug	esctest: Not supported
+DECRQMTests.test_DECRQM_DEC_DECKPM	knownbug	esctest: Not supported
+DECRQMTests.test_DECRQM_DEC_DECPCCM	knownbug	esctest: Not supported
+DECRQMTests.test_DECRQM_DEC_DECVCCM	knownbug	esctest: Not supported
+DECRQMTests.test_DECRQM_DEC_DECXRLM	knownbug	esctest: Not supported
+DECRQSSTests.test_DECRQSS_DECELF	knownbug	esctest: Not implemented.
+DECRQSSTests.test_DECRQSS_DECLFKC	knownbug	esctest: Not implemented.
+DECRQSSTests.test_DECRQSS_DECSMKR	knownbug	esctest: Not implemented.
+DECSCLTests.test_DECSCL_RISOnChange	knownbug	esctest: xterm always turns on 8-bit controls. (not trying)
+HTSTests.test_HTS_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+INDTests.test_IND_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+ManipulateSelectionDataTests.test_ManipulateSelectionData_default	knownbug	esctest: Terminal "xterm" requires option "xtermWinopsEnabled" for this test to pass.
+NELTests.test_NEL_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+PMTests.test_PM_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+RITests.test_RI_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+S8C1TTests.test_S8C1T_CSI	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+S8C1TTests.test_S8C1T_DCS	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+S8C1TTests.test_S8C1T_SPA_EPA	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+SMTitleTests.test_SMTitle_SetHexQueryHex	knownbug	esctest: Terminal "xterm" requires option "xtermWinopsEnabled" for this test to pass.
+SMTitleTests.test_SMTitle_SetHexQueryUTF8	knownbug	esctest: Terminal "xterm" requires option "xtermWinopsEnabled" for this test to pass.
+SMTitleTests.test_SMTitle_SetUTF8QueryHex	knownbug	esctest: Terminal "xterm" requires option "xtermWinopsEnabled" for this test to pass.
+SMTitleTests.test_SMTitle_SetUTF8QueryUTF8	knownbug	esctest: Terminal "xterm" requires option "xtermWinopsEnabled" for this test to pass.
+SOSTests.test_SOS_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.
+
+# Tests of VT level 5 (the run says --max-vt-level=4): esctest skips them.
+DECRQMTests.test_DECRQM_DEC_DECAAM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECARSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECCANSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECCRTSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECESKM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECHDPXM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECHEBM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECHEM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECMCM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECNAKB	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECNCSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECNULM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECOSCNM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECRLCM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECRQMTests.test_DECRQM_DEC_DECRLM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECSCLTests.test_DECSCL_Level5_SupportsDECNCSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)
+DECSETTests.test_DECSET_DECNCSM	skip	not implemented: VT level 5 (the run gives --max-vt-level=4)

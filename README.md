@@ -40,7 +40,7 @@ scripts" says where that is).
 |---|---|
 | `fux dir` | prints the default session's directory: `$XDG_RUNTIME_DIR/fux`, else `~/.cache/fux` |
 | `fux start [PANE] [-- PROGRAM…]` | starts a pane and prints its directory, by the folder's own whole path. PANE is `NAME`, `WORKSPACE/NAME`, or `WORKSPACE/` or nothing for the first free number, 1 to 9999 (no workspace named: below); the workspace is a name or a directory's path (below). No program: `$SHELL`, else `/bin/sh`. A pane is one run: a name that is there is refused, whether its pane runs, has ended or never came up, and nothing of it is touched (`rm -r` the folder to start the name anew; a number is the first that is not there). When the system refused to start the program, `fux start` exits 127 if it said there is no such file (the program, the interpreter its `#!` names, a working directory that is gone) and 126 for any other error (not executable, a directory, no permission to enter the working directory); the folder stays, with a `log` that says why. Any other failure of `start` (a name taken, a bad name, the directory could not be printed) exits 1. |
-| `fux wait PANE-DIRECTORY` | refuses a folder with no valid `run` (no pane). Otherwise waits until the pane's holder is gone (a shared lock on the folder), then prints `pid N` (`0` if there is no `pid`) and `state S` (`lost` if there is no `state`). A holder that ended by itself wrote `state`, and its last screen, first (`log` says if it could not); one that was killed, or left through a close, or whose program could not be started, wrote none: `state lost`, as at an odd `generation` (a round that never ended). Wait with this, not by watching `state`, before you read a program's last screen |
+| `fux wait PANE-DIRECTORY` | refuses a folder with no valid `run` (no pane). Otherwise waits until the pane's holder is gone (a shared lock on the folder), then prints `pid N` (`0` if there is no `pid`) and `state S` (`lost` if there is no `state`). A holder that ended by itself opens a last round (`generation` odd), tries its last screen, then `state`, and makes `generation` even only if all of it was written. Once that round is open, a write that failed leaves `generation` odd and `log` says why. If the holder cannot open the round, there is no final `state`, `generation` may stay at the even value before, and `log` may say nothing. One that was killed, or left through a close, or whose program could not be started, wrote no `state`. In each of these `fux wait` says `state lost`. Wait with this before you read a program's last screen, or for a final word in `state` and then an even `generation` |
 | `fux lib` | installs fux's own scripts (`here`, `text`, `close`, `held`, `menu`) as `CONFIG/lib/V/` if that folder is not there, and prints it (below: "fux's own scripts"). Exits 1, printing nothing, when they could not be written |
 | `fux view [WORKSPACE [KEYS]]` | the viewer of a workspace, with the key scripts of the directory KEYS ("Keys are scripts" says which it is if none is named) |
 | `fux --help` | prints the command summary and the complete one-page guide (for people, scripts and agents): how to start a pane, type, read, wait, get a command's exit code, tell a live pane from a dead one and clean up, in plain sh, with the hazards said. It is `src/help.txt`, in the binary; its indented lines are run, in order, as one sh session by `tools/help-agents.sh` (CI, both systems; the perl section where perl is) |
@@ -114,16 +114,16 @@ folder.
 | File | What it is |
 |---|---|
 | `in` | FIFO. Bytes written here are typed to the program (and dropped after a hangup). Made before `run`; removed in the holder's last round, after the program's end, or by a close |
-| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`; a blank line is ignored): `kill` (hang up the program), `kill SIGNAL` (send the program's process group that signal, a number, until the holder has seen the program end), `resize COLS ROWS`, `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`). It is the sentinel: a holder that finds it gone leaves, at once if woken (a line written to it), else within 2 seconds, and writes no `state`. Removed with `in` |
+| `ctl` | FIFO, one command a line (a line over 1,280 bytes, counted as they were written, is dropped, with a line in `log`; a blank line is ignored): `kill` (hang up the program), `kill SIGNAL` (send the program's process group that signal, a number, until the holder has seen the program end), `resize COLS ROWS [CELLW CELLH]` (the size in cells, and the size of a cell in pixels of the terminal a viewer shows the pane on, if it knows it; a `resize` without it says none is known), `colours FG BG C0 … C15` (the colours of the terminal a viewer shows the pane on, 18 values each `#rrggbb` or `-` for not known: the default foreground and background and palette 0 to 15; kept in memory only, for a program that asks, below), `notify TEXT` (have something noticed, as a program does: `printf 'notify %s\n' 'the build is done' > ctl`). It is the sentinel: a holder that finds it gone leaves, at once if woken (a line written to it), else within 2 seconds, and writes no `state`. Removed with `in` |
 | `main/`, `alt/` | a folder for each of the terminal's two screens, the same four names in each: `screen`, `screen.styled`, `lines`, `cursor` (below). `main/` is there always, made before anything else of the holder's (empty: no frame yet): the main screen, the one a shell prints on and whose rows go to `history`. `alt/` is there while a program has the alternate screen (an editor, a pager), and after a pane ended under one. A name never changes which screen it means: `main/screen` is the shell's screen also while vim covers it, so what was on the terminal before an editor or a pager was opened is read without leaving it; its files are written again only when it changes (a resize wraps it anew under the program; a colour the program sets for its pane is one in `main/screen.styled` too), not when the program draws on the other |
 | `shown` | a link to `main` or to `alt` (relative, so it holds in a copy of the folder): the screen that is drawn. `cat shown/screen` is what the pane shows, `readlink shown` says which screen that is. Replaced in one step, as a file is: when a program takes the alternate screen, `alt/` is filled first and `shown` turned to it after; when it leaves, `shown` is turned back first and `alt/` removed after, with all that is in it (a reader standing in `alt/` then is told: "No such file or directory") |
 | `screen` (in a screen's folder) | that screen as plain text: one line per row, and nothing else |
-| `screen.styled` (in a screen's folder) | the same with colours: text and SGR codes only, so `cat` shows it and nothing a program printed can reach your terminal as a control code. Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
+| `screen.styled` (in a screen's folder) | the same with colours and links: text, SGR codes and links (OSC 8) only, so `cat` shows it and nothing a program printed can reach your terminal as a control code but a link fux checked (below, "What a link is"), which your terminal opens only when you ask it to. A link is `ESC ] 8 ; ; URI ESC \` before its text and `ESC ] 8 ; ; ESC \` after, ended in each row it is on; a row has 8 KiB of links at most, and one past that is written as none (the row's text is all there). Where two neighbouring characters would read as one (two halves of a flag a program put side by side), U+200B stands between them. The cell a wide character left empty at a row's end, having no room there, is no text; where it has a colour it is told all the same, as U+200B and a blank at the row's end, so that the row is coloured to its last cell |
 | `generation` | one number, for a reader of more than one file (below): odd while the holder is writing the pane's files, even when they agree. It grows by one each time, from 1, and is replaced in one step. It is the last file written in each round: to follow a pane, watch it |
 | `size` | `COLS ROWS` (`read cols rows < size`) |
 | `cursor` (in a screen's folder) | `ROW COL shown\|hidden SHAPE`: that screen's cursor, row and column from 0, and the shape's number as a program sets it (0 to 6). Behind the alternate screen, `main/cursor` is the cursor saved for the main screen to come back to |
 | `modes` | one line of words, empty when none: how input is to be sent to the program. `appcursor`, `keypad`, `paste`, `focus` (it asked to be told when its pane gains and loses the keys), `mouse9`, `mouse1000`, `mouse1002` or `mouse1003` (the mouse reports the program asked for), `mousesgr` (their newer form), `keysN` (the keyboard flags in force for it, below) |
-| `state` | absent while the program runs; then what became of it: `hungup` (after `kill`; it may run on), then `exited CODE` or `killed SIGNAL` (`lost ERROR` if the holder could not wait for it). Probe the lock first: free and a final word is how it ended; free and no `state`, or `hungup`, is a pane that was lost (its holder killed, or closed, or its program never started) |
+| `state` | absent while the program runs; then what became of it: `hungup` (after `kill`; it may run on), then `exited CODE` or `killed SIGNAL` (`lost ERROR` if the holder could not wait for it), tried after the rest of its round: with a final word here and then an even `generation`, the last screen is there (once the round is open, a write that failed leaves `generation` odd, and `log` says why; a last round that could not be opened has no final word). Probe the lock first: free and a final word is how it ended; free and no `state`, or `hungup`, is a pane that was lost (its holder killed, or closed, or its program never started) |
 | `run` | which run of a program this folder is: 128 random bits, as 32 hex digits (`0` to `9`, `a` to `f`) and a line end (`read -r run < run`). Written once, after the FIFOs, `generation` and `holder`, in no round of writing, and never again: it commits the pane's birth (a folder is a pane only once its `run` is valid), and its time is the pane's birth; a name removed and started anew has another, also where the new folder is given the number (the inode) the old one had, and where its holder is given the same process number. A rename keeps it. It tells two runs apart, and proves nothing: whoever copies the file has copied it. A folder without it, or with anything else under the name (a link, other bytes, one more or fewer), is no run that says which it is: made by hand, written by another program, or kept by a holder from before there was this file. |
 | `holder` | the holder's number, then a line end: written once, before `run`, so a program finds its holder from its first instruction (the holder is its parent; `lib/here` asks so). Never signal it |
 | `pid` | the program's number, then a line end: written once, when the program runs. Absent: it could not be started (`log` says why). The program leads its own session and process group: signal it through `ctl` |
@@ -134,7 +134,7 @@ folder.
 | `title` | the window title the program set (OSC 0 or 2), one line, at most 256 characters, control characters taken out; rewritten only when it changes, and not there while the program has set none, or an empty one |
 | `clipboard` | the bytes the program last put on the clipboard (OSC 52), at most 1 MiB, replaced in one step: `cat clipboard \| wl-copy`. A program that asks to read the clipboard is refused, with a line in `log` |
 | `cwd` | the directory the program says it is in (OSC 7, which shells can be set to send at each prompt), one line. Not there until it says; removed when it names another machine (a shell at the far end of ssh). At most 4,096 bytes. A shell that does not send OSC 7 can write the file itself, into its pane's folder (`"$(fux lib)"/here` says which that is): `pwd > "$P/cwd"` |
-| `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like; OSC 777; OSC 99 with plain words) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
+| `notice` | what was last to be noticed: a number that grows with each round of writing that had one (from 1), then the words, on one line (at most 1 KiB, control characters taken out); the number alone is the bell. From the program (BEL; OSC 9 with words, not with a number and `;` first, which is a progress bar's and its like) or from anyone through `ctl`. The file is replaced each time: what is unread is each reader's own to remember |
 | `log` | what this holder refused or lost and why (a command it does not know, history it could not write), appended only while `generation` is odd (a line that cannot be is lost); stops at 64 KiB |
 
 **One fact, one file.** A screen's text is text and nothing else; everything
@@ -150,7 +150,7 @@ program's next output, a command on `ctl`, the program's end or (while `generati
 notice that a failed round did not write is lost (history is not: it waits, in order, and no round ends well until it is written); `log`
 says so for each round that failed.
 
-**The format's number** is 2 (`fux::FORMAT`; [FORMAT.md](FORMAT.md) is that format): it is raised when a reader of a folder written by the fux before would misread one written by this one (a file's meaning or shape changed, a file a reader needs is gone), and not when a file is added. No file in a pane says it: a pane kept by a holder of an older build has that build's files.
+**The format's number** is 3 (`fux::FORMAT`; [FORMAT.md](FORMAT.md) is that format): it is raised when a reader of a folder written by the fux before would misread one written by this one (a file's meaning or shape changed, a file a reader needs is gone), and not when a file is added. No file in a pane says it: a pane kept by a holder of an older build has that build's files.
 
 **Files that agree.** One file read by itself needs nothing more: it is
 whole, and of one moment. Two files read one after the other may be of two
@@ -259,13 +259,15 @@ pane's first size is 80x24, or the `COLUMNS` and the `LINES` the starter set (ea
 500; one that is set and is not such a number fails the start, which says so).
 
 What is this terminal, and what can it do? Programs ask, and fux answers as
-itself and for itself, with nobody watching:
+itself and for itself, with nobody watching (but for the colours a program did not set, below):
 
 | Asked | Answered |
 |---|---|
 | `CSI > q` (XTVERSION) | `fux VERSION` |
 | `CSI c`, `CSI > c` (device attributes) | `CSI ? 62;22 c` (a VT220 with colour) and `CSI > 70;0;0 c`: a kind of terminal no other gives (xterm is 41, tmux 84, Ghostty 1 with version 10), so nothing a program knows of another terminal's versions is turned on |
 | `DCS $ q … ST` (DECRQSS) | what the emulator keeps: `m` (the colours and looks in force, in the form with colons), `r` (the scroll region), `SP q` (the cursor's shape); "not valid" for anything else |
+| `OSC 10 ; ?`, `OSC 11 ; ?`, `OSC 4 ; N ; ?` | the colour, in xterm's form `rgb:rrrr/gggg/bbbb` with the question's BEL or ST, as "What a colour is" under "Whose rules it follows" says; not answered when none is known |
+| `CSI ? 996 n` | `CSI ? 997 ; 1 n` when the background `OSC 11 ; ?` would be answered with is dark, `; 2 n` when light (dark: 0.2126 R + 0.7152 G + 0.0722 B under half of the most); not answered when none is known. With mode 2031 set the same is sent unasked when that background turns dark from light or back: from the one last known to another, however long none was known between; the first one known is told only to a program that asks |
 | `DCS + q NAMES ST` (XTGETTCAP) | each name by itself, from the table below; "not valid" for every other name, so a name fux does not know never hides one it does (answers past the 16 KiB of them the emulator lets wait at once are dropped, with a line in `log`; what waits for the program, typed bytes and answers together, is 64 KiB at most) |
 
 | Name | Value |
@@ -304,7 +306,7 @@ that asks from a shell's prompt finds it on the command line.
 
 A colour a program sets is its pane's, and no other's. It sets one with OSC
 4 (a palette number, any number of pairs in one string), 10 (the
-foreground), 11 (the background) or 12 (the cursor's) and a value: `#` and
+foreground) or 11 (the background) and a value: `#` and
 3, 6, 9 or 12 hex digits, or `rgb:R/G/B` with one to four hex digits each.
 Each part is kept as eight bits (the first eight of `#` digits; `rgb:f/f/f` is white). What sets nothing is said in the pane's
 `log`: a value that is none of these (a name such as `red`, `rgbi:` and the
@@ -325,14 +327,83 @@ it sets is set all the same. From then on:
   long as the pane is wide (the cell a wide character left empty at a
   row's end among them), and the pane is that colour to its edges. The
   plain `screen` and `history` have no colours and do not change;
-- the cursor's colour a program sets (OSC 12) is not kept in any file: the
-  cursor is drawn in the terminal's own colour;
 - the program gives a colour back with OSC 104 (the whole palette, or the
-  numbers it names), 110, 111, 112, or a full reset (`ESC c`): then a program that asks is told
-  nothing, and the screen is drawn in your terminal's own colour.
+  numbers it names), 110, 111, or a full reset (`ESC c`): then a program that asks is told
+  the colour of the terminal a viewer last showed the pane on, if it said one, and the screen
+  is drawn in your terminal's own colour.
 
 The pane has one set of colours for its main and its alternate screen: the
-256 palette numbers and these three, no more. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
+256 palette numbers and these two, no more. The cursor's colour (OSC 12)
+is not kept, set or told: the cursor is drawn in the terminal's own colour. A colour the
+program did not set is the outer terminal's. A viewer asks its terminal at its start for the
+default foreground and background, palette 0 to 15 and its cell in pixels (`CSI 16 t`), then the
+device attributes (`CSI c`), whose answer ends the set (a cell not answered by then is none); it asks
+the same again when the terminal's size changes (above), and when the terminal says its theme turned (mode
+2031, which the viewer turns on: `CSI ? 997 ; 1 n` or `; 2 n`, no other). One set is out at most:
+the next is asked only once the device attributes' answer to this one came, and turns or changes of size meanwhile
+ask it once. If that answer does not come in 10 seconds, the set is told as far as it was
+answered (`-` for the rest) and the terminal is asked no more while the viewer runs: one that
+cannot say where its answers end cannot have later ones told apart. An answer that comes when no
+set is out is taken and not used. Once the first set is over, it tells
+the pane it shows with `colours` on its `ctl` what the last set over was answered, when it shows
+it and again when a set gives others;
+`-` for each that set was not answered, so a pane shown on a terminal that answered none is told
+no colour, whatever another viewer or an earlier set told it before. As with the size, the last
+viewer to show a pane is the one it hears. A pane no viewer showed yet, or one shown on a
+terminal that answers none, is told nothing (palette 16 to 255: xterm's), and a program that
+waits for an answer with `CSI c` after its question goes on. An answer is begun by
+`ESC ] 10;`, `11;` or `4;N;` (N 0 to 255), and is then read as the control string it is (ECMA-48)
+to its end, BEL or `ESC \` (a lone ESC ends it too, and begins what follows), and judged: `rgb:` and
+three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four such (urxvt's, with a translucent
+background: the alpha is passed over), or `#` and 3, 6, 9 or 12 hex digits is the colour; anything
+else is dropped whole (`ESC ] 11;rgba:ffff/ffff/ffff/junk BEL`: no byte of it is keys). A value cut
+short is judged as it stands where its answer ends: in `ESC ] 11;rgb:ffff/ffff/ff` + Up (`ESC [ A`) the
+lone ESC ends it, `rgb:ffff/ffff/ff` is the colour, and Up is a key. It waits for
+its end however slowly its bytes come, for 10 seconds at most and 64 bytes after its head, and is then
+dropped (what follows the 64 is keys; an ESC at its end, held as the start of `ESC \`, is the Escape
+key at the 10 seconds; bytes that come after the 10 seconds are never its rest, but keys and answers
+of their own, also when the keys waited for a key script between).
+Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is
+dropped, and that byte and what follows are keys. The answer about the cell is read as the control
+sequence it is, to its last byte (ECMA-48), its numbers as fux reads a program's (a 0 before one is
+that number, one past 65535 is none; the first ends at `;`, at `:` or at an intermediate byte such as
+`$`), and then judged: with the first number 6 and the last byte `t` it is `ESC [ 6 ; H ; W t` (H and
+W 1 to 65535) or it is dropped whole (so `ESC [ 6 ; 20 ; 09 t` is the cell 9 by 20, and
+`ESC [ 6 ; 20 ; 65536 t`, `ESC [ 6 : 0 ; 20 ; 9 t` and `ESC [ 6 $ t` are none: no byte of any is
+keys); with another last byte it is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Once `ESC [ 6` came (or
+`ESC [ 0`, which a 6 may follow) it waits for its last byte however long it is (no byte limit) and
+however its bytes come, to the 10 seconds, and a control byte breaks it off as it does a colour's. A report of the
+terminal's that has not ended (`ESC [ ?` or `ESC [ <` and its numbers) is dropped the same way, at
+the first byte that cannot go on with it (so an Enter typed inside it reaches the pane at once), else
+after 10 seconds; no byte of it reaches the pane. As the bytes of an answer and typed keys can look
+alike, an answer or report that lost bytes has a limit both ways. A character typed just after a
+colour's answer cut short is taken as its rest and dropped with it, up to its end, an Enter, 64 bytes
+or 10 seconds (in `ESC ] 11;rgb:ffff/ffff/ffff` + `k BEL m`, only `m` is typed). A letter typed just
+after a cell's answer cut short is its last byte (`ESC [ 6 ; 20 ;` + `q` is one sequence that is no
+key, typed whole, and `q` is not typed by itself), and any character typed just after a report cut
+short may be taken as its end and dropped.
+Only a terminal or a link (ssh, koh) that loses bytes causes either: an answer that comes late,
+or in pieces after its `;`, is whole. Keys typed before `fux view` starts come to it in one read,
+and are taken as one: among them, what looks like the start of a colour answer (`Alt-] 1 1 ;`,
+`Alt-] 4 ; 1 ; rgb:`) can be taken as one and dropped, with the same limit. An ESC that comes just
+before an answer or the terminal's report (the device attributes, 997, a mode, the kitty flags,
+focus, the mouse) is the Escape key. Before `ESC [ 6`, which may be the cell's answer or a key
+(Alt-PgDn is `ESC ESC [ 6 ~`), the ESC waits with it for its last byte: with `~` both are one key,
+with `t` the ESC is the Escape key and the rest the answer; at the 10 seconds the ESC is the Escape
+key and the rest is dropped. How long the rest waits depends on how the terminal tells
+keys. While the pane shown asked for the kitty keyboard protocol's flag 1, the viewer puts it in
+force on its terminal and asks back (`CSI ? u`, only when flag 1 is put in force or taken away: a
+terminal never asked never sees it); from the terminal's answer on, Escape and Alt-]
+are escape codes of their own and no key is a lone ESC or `ESC ]`, so whatever begins with ESC
+waits for its end by what it says alone (10 seconds at most): so in a terminal that takes the
+protocol (kitty, foot, Ghostty, Alacritty, among others) with a program that asks (an editor,
+fish). Otherwise (xterm, urxvt, the Linux console; any terminal while the pane shown did not ask)
+keys come in the old form: there a lone ESC is the Escape key after a moment (4 ms of quiet), and
+what may still become an answer's beginning (`ESC ] 1`) waits only that long, else it is keys
+(`ESC ]` and the rest are Alt-] and those). That is the one limit for answers that lose no bytes: an answer paused inside its
+first bytes, before its `;`, is typed into the pane. A terminal writes an answer in one piece, so
+only a link between (ssh, koh) may part it so; xterm and urxvt do not send 997 either, and are
+asked at the start only. The viewer never sets a colour of your terminal: a theme a program chose in one pane does not repaint the pane
 beside it, and no file is needed to learn a pane's colours, as its cells
 carry them.
 
@@ -384,9 +455,27 @@ lives: `flock -n "$D/main/build" true` fails while it does (Linux), and
 pane's name (above) and that have a valid `run`, in birth order (the time of `run`), then by
 name. It shows one of them at a time on the whole terminal, and asks that pane, through its
 `ctl`, to be the terminal's size (`resize COLS ROWS`), once each time the terminal's size
-changes or another pane is shown; a hidden pane keeps its size. Which tab has the focus is
+changes or another pane is shown; a hidden pane keeps its size. When the terminal answered what
+its cell is in pixels (`CSI 16 t`, asked with its colours, below), the viewer adds it
+(`resize COLS ROWS CELLW CELLH`), and asks so also of a pane that has the size already; a viewer
+that knows no cell sends the two numbers alone also to a pane of its size, which may have another's cell.
+It asks the terminal again whenever the terminal's size (`TIOCGWINSZ`, its cells or its pixels) changes,
+as a change of its font does, and forgets the cell at once: from the change until the terminal answers a
+set asked after it, a pane is told its new size with no cell (0 pixels; an answer to a set asked before the
+change is not used), and a viewer that has just started tells a pane its size first, with no cell. A
+terminal that is asked no more (below) has no cell after a change of its size. A terminal whose size stays the same
+when its font changes (xterm keeps the pixels it says while its cells stay the same) is asked at its next
+change of size. A pane's program is told
+pixels from that cell only, and none are ever guessed: the pty's size in pixels (`TIOCGWINSZ`), the
+size in-band (mode 2048) and the answers to `CSI 14 t` (the screen, `CSI 4 ; H ; W t`) and `CSI 16 t`
+(a cell, `CSI 6 ; H ; W t`), cut so that the pixels of the whole pane are at most 65535 each way.
+Where no cell is known (a pane no viewer that knows one showed, or shown last by one whose terminal
+did not answer `CSI 16 t`), the pty's pixels and those of mode 2048 are 0, and `CSI 14 t` and `16 t`
+are not answered, as xterm answers none it does not allow. There is no setting for it: the pixels
+are the terminal's own or none. When it shows a pane, once its
+first set of questions about its terminal's colours is over, and whenever a later set gives others, it tells the pane those colours (`colours`, `-` for each that set was not answered). Which tab has the focus is
 the viewer's own: two viewers of one workspace choose apart, and the last of them to ask
-sets a pane's size. A viewer starts on the first tab. A new pane is not shown until a script
+sets a pane's size (and its cell in pixels, or none). A viewer starts on the first tab. A new pane is not shown until a script
 says `pane NAME`; when the tab shown goes, the next is shown, else the last; with no tab at
 all (at the first look, or when the last goes) the viewer runs `keys/.empty`. It types into a
 pane's `in` and asks on its `ctl` only where a FIFO has that name: a link there is not followed
@@ -654,11 +743,12 @@ does something else is a row below with a case that shows it.
 
 | Question | Authority |
 | --- | --- |
-| What a control sequence does | xterm. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (kept as 5), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), OSC 7, 8, 9, 777, 99 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t`, `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's and the cursor's, OSC 4, 12, 104 and 112) |
+| What a control sequence does | DEC STD 070 and ECMA-48, and xterm where they are silent. fux implements what the `xterm-256color` terminal description offers a program (`infocmp -x xterm-256color`) and, beyond it, only: line feed and index forms (`ESC D`, `CSI E`, `F`, `a`, `e`, `` ` ``, `I`), `CSI s` and `u` and mode 1048 (save and restore the cursor), origin mode (`CSI ? 6 h`), the keypad's mode as DECNKM (`CSI ? 66 h`, as `ESC =`), the alternate screens 47 and 1047, `ESC # 8`, the second character set (`ESC )` with SO and SI; a character set is chosen also with more bytes between the `ESC (` or `ESC )` and its letter, as `ESC ( ! ! 0`), SGR 6 (rapid blink, apart from 5; of 5 and 6 in one SGR, as `CSI 5 ; 6 m`, the last is kept, as xterm does), 9, 21, 58 and 59 and the colon forms of 4 (the kinds of underline), 38, 48 and 58, modes 1004 (focus) and 2026 (drawing), mode 2048 and its report, mode 2031 and `CSI ? 996 n`, OSC 7, 8, 9 and 133, the mouse modes 9, 1002 and 1003, the questions `CSI 5 n`, `CSI ? N $ p` and `CSI 14`, `16` and `18 t` (14 and 16 only when a cell in pixels is known), `CSI 22 t` and `23 t` for the title, OSC 0 and 2, OSC 10 and 11 with a value and OSC 110 and 111 (a pane's own foreground and background; the description has the palette's, OSC 4 and 104, and the cursor's, OSC 12 and 112, which fux ignores) |
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
 | A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
-| What a colour is (OSC 10, 11, 12, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11, 12 with a value, until 104, 110 to 112 or a full reset gives it back); otherwise no answer |
+| What a link is (OSC 8) | `OSC 8 ; PARAMS ; URI` with its BEL or ST: what is printed after it is part of the link, until an empty URI, a URI refused or a full reset ends it (SGR 0, a soft reset and DECRC do not). PARAMS, `id=` too, are passed over. A URI is kept if it is `http`, `https` or `file`, printable ASCII (anything else percent-encoded, as the specification asks), 2083 bytes at most, and came whole; anything else is printed with no link, and `log` says so. A pane keeps 4096 links at most: when it needs room it takes back those no cell has, and if none, a new one is printed with none (it looks again once as many bytes came as its two screens have cells, and 4096 more, or at once if both screens were erased whole with no link open since, as a replay does). A cell keeps its link wherever it goes (moved, wrapped anew at another width, scrolled); erased or written over, it has none. `screen.styled` and the viewer carry links (the viewer ends each at its row's end, before what it draws of its own, and as it leaves), and so does `Term::replay`; `screen`, `lines`, `history` and the rows a holder hands over (`Out::rows`) do not |
+| What a colour is (OSC 10, 11, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11 with a value, until 104, 110, 111 or a full reset gives it back); else the viewer's terminal's, as a viewer last told it (`colours` on `ctl`: the two defaults and palette 0 to 15); else, for palette 16 to 255, xterm's fixed ones (the 6x6x6 cube and the greys); otherwise no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
 witnesses, and compares the screen's text and the cursor: xterm (under Xvfb,
@@ -763,11 +853,12 @@ no text is ever cut that the shell would not draw again.
 Of the mouse, the UTF-8 and urxvt report forms
 (1005, 1015: programs get the SGR form or the oldest one) and any use of the
 viewer's own;
-links (OSC 8: a link's text is drawn as any other text); reading the clipboard (setting it
+a link's own id (OSC 8's `id=`: a link on two rows is two links to your terminal), a link of another scheme (`mailto:`, `ssh:`: its text is printed with none) and links in `history`; reading the clipboard (setting it
 works); a colour by its name (`OSC 4;1;red`) and the colours xterm has past the cursor's (OSC 13 to 19); the visual bell, the printer codes and memory lock; left and right margins; line feed mode (`CSI 20 h`);
-more than ten
-parts in one character (a letter with twelve marks loses the last three,
-and the pane's `log` says so); prompts of the viewer's own (renaming a pane
+more than 128
+bytes in one character (a letter with seventy two-byte marks loses those past the 63rd),
+or more than 4 KiB of characters of more than one part in one row (past that a new one
+keeps its first part; the pane's `log` says so of both); prompts of the viewer's own (renaming a pane
 is a script's, the picker's `,`); a copy mode (`C-b [` is the
 editor on the pane's text); Windows. `clear` clears the screen, not the
 `history` file (`CSI 3 J` is ignored).

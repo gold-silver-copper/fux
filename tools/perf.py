@@ -102,8 +102,7 @@ class Mux:
             self.env.update(XDG_RUNTIME_DIR=self.root, XDG_CONFIG_HOME=os.path.join(self.root, "config"))
             pane = subprocess.run([fux, "start", "main/p", "--", "sh"], env=self.env, capture_output=True, text=True, check=True)
             self.fux, self.pane = fux, pane.stdout.strip()
-            status = dict(line.split(" ", 1) for line in open(os.path.join(self.pane, "status")).read().splitlines())
-            self.pane_side = int(status["holder"])
+            self.pane_side = int(open(os.path.join(self.pane, "holder")).read())
             argv = [fux, "view", "main"]
         else:
             self.sock = os.path.join(self.root, "sock")

@@ -5,7 +5,8 @@
 //! the program of a pane with a terminal.
 
 use crate::sys::{self, Winsize};
-use crate::term::{Out, SIZE_MAX, TERM, Term, files};
+use crate::term::files::{self, Ctl};
+use crate::term::{CellPx, Out, SIZE_MAX, TERM, Term};
 use crate::{Failed, plain, replace};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -89,7 +90,7 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
         size.ok_or(format!("{name} is not a number from 1 to {SIZE_MAX}"))
     };
     let (cols, rows) = (number("COLUMNS", 80)?, number("LINES", 24)?);
-    let size = winsize(cols, rows);
+    let size = winsize(cols, rows, None);
     let mut child = Command::new(program);
     child.args(program_args).current_dir(cwd);
     // The slave stays open until this function ends, so that output a program wrote just before it
@@ -120,9 +121,12 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
     holder.start(child)
 }
 
-/// A pty's size: in cells, and in pixels as the emulator tells a program that asks (a cell of 10 by 20).
-fn winsize(cols: u16, rows: u16) -> Winsize {
-    Winsize { cols, rows, xpixel: cols * 10, ypixel: rows * 20 }
+/// A pty's size: in cells, and in pixels by the cell (width, height) of the terminal a viewer shows the
+/// pane on, as the emulator tells a program that asks (0 when not known; at most what a winsize holds).
+fn winsize(cols: u16, rows: u16, cell: Option<CellPx>) -> Winsize {
+    let CellPx { w, h } = cell.unwrap_or(CellPx { w: 0, h: 0 });
+    let (xpixel, ypixel) = (cols.saturating_mul(w), rows.saturating_mul(h));
+    Winsize { cols, rows, xpixel, ypixel }
 }
 
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
@@ -215,7 +219,7 @@ impl Holder {
             // How long it still is until `long` after a moment: no time, once that has come.
             let now = Instant::now();
             let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
-            let round = round_due(now, dirty, published, heard, budget, self.term.shown().sync && self.pty.is_some());
+            let round = round_due(now, dirty, published, heard, budget, self.term.shown().sync() && self.pty.is_some());
             // The budget is for what is read between two screens; while a program in the middle
             // of drawing is not shown, for what is read in the time of one.
             let refill = (budget == 0).then(|| left(filled, PUBLISH_EVERY));
@@ -377,40 +381,33 @@ impl Holder {
     }
 
     fn command(&mut self, line: &str) -> Result<(), String> {
-        let mut words = line.split_whitespace();
-        match words.next() {
-            // Anyone may have something noticed: the words after `notify`, as a program's own notice.
-            Some("notify") => self.term.notice(line.trim_start().strip_prefix("notify").unwrap_or_default().trim()),
-            Some("kill") => match (words.next(), words.next()) {
-                // Closing the master is the hangup. What the program and its
-                // children do about it is theirs to decide.
-                (None, _) => {
-                    self.pty = None;
-                    return Ok(());
-                }
-                // A signal goes to the group the program leads. (The holder has not seen it end: while any
-                // member of the group lives its number is not given out again.)
-                (Some(number), None) => {
-                    let signal = number.parse().ok().filter(|n| *n > 0).ok_or("a signal is a number from 1")?;
-                    return sys::signal_to(-self.program, signal).map_err(|e| e.to_string());
-                }
-                _ => return Err("kill takes one SIGNAL, a number, or none".into()),
-            },
-            Some("resize") => {
-                let numbers: Vec<u16> = words.map(|word| word.parse().unwrap_or(0)).collect();
-                let [cols @ 1..=500, rows @ 1..=500] = numbers[..] else {
-                    return Err("resize takes COLS ROWS, each 1 to 500".into());
-                };
+        match line.parse::<Ctl>()? {
+            // Anyone may have something noticed, as a program's own notice.
+            Ctl::Notify(text) => self.term.notice(&text),
+            // Closing the master is the hangup. What the program and its
+            // children do about it is theirs to decide.
+            Ctl::Kill(None) => {
+                self.pty = None;
+                return Ok(());
+            }
+            // A signal goes to the group the program leads. (The holder has not seen it end: while any
+            // member of the group lives its number is not given out again.)
+            Ctl::Kill(Some(signal)) => return sys::signal_to(-self.program, signal).map_err(|e| e.to_string()),
+            Ctl::Resize { cols, rows, cell } => {
+                // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
+                let cell = cell.map(|CellPx { w, h }| CellPx { w: w.min(u16::MAX / cols), h: h.min(u16::MAX / rows) });
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
-                sys::set_winsize(master, winsize(cols, rows)).map_err(|e| e.to_string())?;
-                self.term.resize(usize::from(cols), usize::from(rows));
+                sys::set_winsize(master, winsize(cols, rows, cell)).map_err(|e| e.to_string())?;
+                // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
+                self.term.resize(usize::from(cols), usize::from(rows), cell);
             }
-            _ => return Err("not a command (kill [SIGNAL], resize COLS ROWS, notify TEXT)".into()),
+            // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
+            Ctl::Colours(colours) => self.term.tell_colours(colours),
         }
         self.collect(READ_BUDGET);
         Ok(())
@@ -463,32 +460,47 @@ impl Holder {
     /// `generation` is even, last of all (after a round that failed it stays odd until a later
     /// one ends well). `ended` is what became of the program (`exited CODE`, `killed SIGNAL`), once
     /// it has ended: the `state` file, which until then is absent, or `hungup` once the pty is closed.
+    /// `state` is tried after the rest of the round, even one that failed: the last screen is surely there
+    /// only when `generation` is even after it. Once the round is open, a failed write leaves it odd and
+    /// `log` says why. A round that cannot be opened writes no `state`, and maybe no `log` line.
     fn publish(&mut self, ended: Option<&str>) -> io::Result<()> {
         // (Nothing is changed while `generation` says the files agree.)
         self.turn(true)?;
-        self.write(ended)?;
+        let wrote = self.write();
+        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n").into_bytes());
+        if let Some(bytes) = state.as_deref().filter(|_| self.written.get("state") != Some(&state)) {
+            // (When both fail, both are said.)
+            match (&wrote, replace("state", bytes)) {
+                (Err(e), Err(state)) => return Err(io::Error::new(e.kind(), format!("{e}; and `state`: {state}"))),
+                (_, stated) => stated?,
+            }
+            self.written.insert("state", state);
+        }
+        wrote?;
+        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
+        if ended.is_some() {
+            for fifo in ["in", "ctl"] {
+                fs::remove_file(fifo).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+            }
+        }
         self.turn(false)
     }
 
-    fn write(&mut self, ended: Option<&str>) -> io::Result<()> {
+    fn write(&mut self) -> io::Result<()> {
         // What history a round before could not write is tried first. While some is owed, the rest of what
         // the emulator made waits in it, and the round fails once every other write has been tried.
         let owed = self.history();
         let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
         // Every file is written when it changes.
-        let words = files::modes(&mut self.term);
         let (term, screen) = (&self.term, self.term.shown());
         // The title is one line: with none, or an empty one, no file.
         let title = Some(term.title()).filter(|title| !title.is_empty()).map(|title| format!("{title}\n"));
-        // No `state` until there is an outcome: the hangup, then the program's end.
-        let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n"));
         let pane = [
             ("title", title),
             ("marks", Some(files::marks(term))),
             ("marks.dropped", Some(format!("{}\n", term.marks_dropped()))),
-            ("size", Some(format!("{} {}\n", screen.cols, screen.rows))),
-            ("modes", Some(format!("{}\n", words))),
-            ("state", state),
+            ("size", Some(format!("{} {}\n", screen.cols(), screen.rows()))),
+            ("modes", Some(files::modes(term) + "\n")),
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
@@ -555,13 +567,7 @@ impl Holder {
             self.noticed = self.noticed.wrapping_add(1);
             replace("notice", (format!("{} {text}", self.noticed).trim_end().to_string() + "\n").as_bytes())?;
         }
-        owed.and_then(|()| self.history())?;
-        // The last round, after the program's end, takes the FIFOs away: nothing reads them from here on.
-        if ended.is_some() {
-            write("in", None)?;
-            write("ctl", None)?;
-        }
-        Ok(())
+        owed.and_then(|()| self.history())
     }
 }
 

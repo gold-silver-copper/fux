@@ -91,6 +91,20 @@ impl Joiner {
         self.before = Some(class);
         joins
     }
+
+    /// Takes in the character `text`, printed after those given before: whether it would join them, and so is to be
+    /// kept apart from them (it then begins anew).
+    pub fn apart(&mut self, text: &str) -> bool {
+        let apart = text.chars().next().is_some_and(|first| self.joins(first));
+        let mut chars = text.chars();
+        if apart {
+            *self = Joiner::default();
+        } else {
+            chars.next();
+        }
+        chars.for_each(|c| _ = self.joins(c));
+        apart
+    }
 }
 
 /// The columns a character of this class adds to its cluster: `tools/unicode.py` has the rule.
@@ -98,33 +112,38 @@ fn columns(class: u16) -> usize {
     usize::from(class / COLUMN)
 }
 
-/// The columns of a cluster, its first character and the rest of it: those
-/// of its characters added up, two at most, and two if U+FE0F asks an emoji
-/// for its picture. None if it starts with what cannot start one on a screen.
-pub fn width(first: char, rest: &[char]) -> usize {
-    let first = class(first);
+/// The columns of a cluster: those of its characters added up, two at most, and two if U+FE0F
+/// asks an emoji for its picture. None if it starts with what cannot start one on a screen.
+pub fn width(cluster: &str) -> usize {
+    // (One ASCII character that is no control is one column, as the table says: asked for every
+    // character printed, it is not looked up.)
+    if let [b' '..=b'~'] = cluster.as_bytes() {
+        return 1;
+    }
+    let mut rest = cluster.chars();
+    let Some(first) = rest.next().map(class) else { return 0 };
     if matches!(first & KIND, CR | LF | CONTROL) || (matches!(first & KIND, EXTEND | JOINER) && columns(first) == 0) {
         0
-    // (The rest ends at its first empty place: the others are not looked at.)
-    } else if first & EMOJI != 0 && rest.iter().take_while(|&&c| c != '\0').any(|&c| c == '\u{fe0f}') {
+    } else if first & EMOJI != 0 && rest.clone().any(|c| c == '\u{fe0f}') {
         2
     } else {
-        rest.iter().take_while(|&&c| c != '\0').fold(columns(first), |sum, &c| sum + columns(class(c))).clamp(1, 2)
+        rest.fold(columns(first), |sum, c| sum + columns(class(c))).clamp(1, 2)
     }
 }
 
 /// Whether every terminal gives the cluster the same columns: one character, and no emoji
 /// (new ones are wide here before they are wide in the terminal outside).
-pub fn plain(first: char, rest: &[char]) -> bool {
-    rest.first().is_none_or(|&c| c == '\0') && class(first) & (EMOJI | PICTURE) == 0
+pub fn plain(cluster: &str) -> bool {
+    let mut chars = cluster.chars();
+    chars.next().is_none_or(|first| class(first) & (EMOJI | PICTURE) == 0) && chars.next().is_none()
 }
 
 /// The most columns the same characters take in a terminal that does not
 /// join what is joined here: all of them added up, half a flag as the two
 /// that some give it.
-pub fn spread(first: char, rest: &[char]) -> usize {
+pub fn spread(cluster: &str) -> usize {
     let most = |class: u16| if class & KIND == REGIONAL { 2 } else { columns(class) };
-    most(class(first)) + rest.iter().take_while(|&&c| c != '\0').map(|&c| most(class(c))).sum::<usize>()
+    cluster.chars().map(|c| most(class(c))).sum()
 }
 
 // A table written by tools/unicode.py from Unicode 17.0.0: where a run of characters of one kind starts, and the kind.
