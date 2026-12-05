@@ -2840,24 +2840,29 @@ impl Term {
         let answer = match self.arg(0, 0) {
             6 => return self.report_cursor(true),
             996 => return self.report_theme(),
-            15 if level >= 2 => "\x1b[?13n".into(),
-            25 if level >= 2 => "\x1b[?20n".into(),
-            26 if level >= 2 => format!("\x1b[?27;1{}n", ";0".repeat(usize::from(level.min(4) - 2))),
-            55 if level >= 3 => "\x1b[?53n".into(),
-            56 if level >= 3 => "\x1b[?57;0n".into(),
-            62 if level >= 4 => "\x1b[0000*{".into(),
-            63 if level >= 4 => format!("\x1bP{}!~0000\x1b\\", self.arg(1, 0)),
-            75 if level >= 4 => "\x1b[?70n".into(),
-            85 if level >= 4 => "\x1b[?83n".into(),
+            15 if level >= 2 => "\x1b[?13n",
+            25 if level >= 2 => "\x1b[?20n",
+            26 if level >= 2 => match level {
+                2 => "\x1b[?27;1n",
+                3 => "\x1b[?27;1;0n",
+                _ => "\x1b[?27;1;0;0n",
+            },
+            55 if level >= 3 => "\x1b[?53n",
+            56 if level >= 3 => "\x1b[?57;0n",
+            62 if level >= 4 => "\x1b[0000*{",
+            63 if level >= 4 => return self.respond(&format!("\x1bP{}!~0000\x1b\\", self.arg(1, 0))),
+            75 if level >= 4 => "\x1b[?70n",
+            85 if level >= 4 => "\x1b[?83n",
             _ => return,
         };
-        self.respond(&answer);
+        self.respond(answer);
     }
 
     /// XTSAVE and XTRESTORE (`CSI ? Pm s`, `CSI ? Pm r`) of one DEC mode: one that is kept is put aside, or set as
     /// it was put aside, as xterm's savemodes and restoremodes do (charproc.c:8053, 8406). As there, the three
     /// screen modes share one place, and so do 1000 to 1003; a mouse mode's place keeps which reports were asked
-    /// for; a screen comes back neither cleared nor with the cursor moved; and 1048 saves or restores the cursor.
+    /// for; a screen comes back neither cleared nor with the cursor moved; 1048 saves or restores the cursor; and a
+    /// kept mode never put aside comes back reset (xterm's save_modes start zeroed and keep no "was saved" bit).
     /// What DECSET or DECRST is to set it to, if anything (so `private_mode` has one caller, inlined in `csi`).
     #[cold]
     #[inline(never)]
@@ -2870,18 +2875,19 @@ impl Term {
         let mouse = matches!(place, 9 | 1000);
         if mode == 1048 {
             return Some(!restore);
-        } else if !restore {
-            let state = match self.dec_mode(mode) {
-                _ if mouse => self.screen.modes.mouse as usize,
-                ModeReport::Set => 1,
-                ModeReport::Reset => 0,
-                _ => return None,
-            };
+        }
+        let state = match self.dec_mode(mode) {
+            _ if mouse => self.screen.modes.mouse as usize,
+            ModeReport::Set => 1,
+            ModeReport::Reset => 0,
+            _ => return None,
+        };
+        if !restore {
             self.saved_modes.retain(|s| s.0 != place);
             self.saved_modes.push((place, state));
             return None;
         }
-        let was = self.saved_modes.iter().find(|s| s.0 == place)?.1;
+        let was = self.saved_modes.iter().find(|s| s.0 == place).map_or(0, |s| s.1);
         match place {
             _ if mouse => self.screen.modes.mouse = MouseMode::of(was).unwrap_or_default(),
             47 => self.set_alt(was == 1, false),

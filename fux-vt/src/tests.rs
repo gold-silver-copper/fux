@@ -510,10 +510,14 @@ fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
     assert_eq!(said("\x1b[?5h\x1bc\x1b[?5$p"), "\x1b[?5;2$y");
     // The mouse modes share a place that keeps which reports: 1000 put aside under 1002 brings back 1002.
     assert_eq!(said("\x1b[?1002h\x1b[?1000s\x1b[?1002l\x1b[?1003r\x1b[?1002$p"), "\x1b[?1002;1$y");
-    // So do the screens' three: one comes back as it was left, not cleared. A mode never put aside is left as it is.
-    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r\x1b[?25l\x1b[?25r\x1b[?25$p");
+    // So do the screens' three: one comes back as it was left, not cleared.
+    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r");
     assert!(t.shown().cell_at(0, 0).is_some_and(|cell| cell.text == "A"));
-    assert_eq!(String::from_utf8_lossy(&t.peek().reply), "\x1b[?25;2$y");
+    // A kept mode never put aside comes back reset, as from xterm's zeroed save_modes: autowrap, origin mode (the
+    // cursor goes home), the other screen, the mouse and DECLRMM all off.
+    let never = "\x1b[?7r\x1b[?7$p\x1b[5;5H\x1b[?6r\x1b[6n\x1b[?1049h\x1b[?47r\x1b[?1049$p";
+    let never = format!("{never}\x1b[?1002h\x1b[?1000r\x1b[?1002$p\x1b[?69h\x1b[?69r\x1b[?69$p");
+    assert_eq!(said(&never), "\x1b[?7;2$y\x1b[1;1R\x1b[?1049;2$y\x1b[?1002;2$y\x1b[?69;2$y");
 }
 
 #[test]
