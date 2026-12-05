@@ -3,7 +3,8 @@
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
 use crate::{CursorShape, Links, Modes, MouseMode, Style, Term};
-use std::fmt::Write as _;
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 impl Term {
     /// The bytes that bring a terminal of `size` (columns, rows) shown `sent` (what the last of these said,
@@ -160,7 +161,7 @@ fn used(cells: &[Cell]) -> usize {
 /// The pen's looks `to`, if `style` does not have them already.
 fn pen(style: &mut Style, to: Style, out: &mut String) {
     let to = to.visual();
-    if std::mem::replace(style, to) != to {
+    if core::mem::replace(style, to) != to {
         to.sgr(out);
     }
 }
@@ -172,10 +173,10 @@ fn pen(style: &mut Style, to: Style, out: &mut String) {
 fn print(row: &Row, end: usize, edge: usize, style: &mut Style, links: &Links, out: &mut String) -> bool {
     let (mut odd, mut link, mut joiner) = (false, 0, Joiner::default());
     for (x, cell) in row.cells().iter().enumerate().take(end).filter(|(_, cell)| !cell.is_tail()) {
-        if std::mem::take(&mut odd) {
+        if core::mem::take(&mut odd) {
             let _ = write!(out, "\x1b[{}G", x + 1);
         }
-        if std::mem::replace(&mut link, cell.link) != cell.link {
+        if core::mem::replace(&mut link, cell.link) != cell.link {
             links.tell(link, out);
         }
         pen(style, cell.style, out);

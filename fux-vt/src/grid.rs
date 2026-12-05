@@ -3,7 +3,8 @@
 
 use crate::width::width;
 use crate::{Links, Style, UNDRAWN};
-use std::ops::{Deref, Range, RangeInclusive};
+use alloc::{string::String, vec::Vec};
+use core::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
 pub(crate) const CLUSTER_MAX: usize = 128;
@@ -21,7 +22,7 @@ const fn row_text_max() -> usize {
 #[cfg(test)]
 thread_local! {
     /// A test's own room of a row, at most `ROW_TEXT_MAX`.
-    pub(crate) static ROW_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(ROW_TEXT_MAX) };
+    pub(crate) static ROW_ROOM: core::cell::Cell<usize> = const { core::cell::Cell::new(ROW_TEXT_MAX) };
 }
 
 #[cfg(test)]
@@ -141,7 +142,7 @@ impl Cell {
             }
             Glyph::WideTail => None,
         };
-        bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or_default()
+        bytes.and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or_default()
     }
 }
 
@@ -334,7 +335,7 @@ impl Row {
             if let Some(Text::Cluster(at, len)) = self.cells.get_mut(col).and_then(Cell::text_mut)
                 && let Ok(to) = u16::try_from(text.len())
             {
-                let from = start(std::mem::replace(at, to.to_ne_bytes()));
+                let from = start(core::mem::replace(at, to.to_ne_bytes()));
                 text.push_str(self.text.get(from..from + usize::from(*len)).unwrap_or_default());
             }
         }

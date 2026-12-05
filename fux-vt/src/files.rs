@@ -9,8 +9,9 @@ use crate::{
     CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
     Slot, Style, Term, URI_MAX, colour, with_next,
 };
-use std::fmt::{self, Write as _};
-use std::str::FromStr;
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::{self, Write as _};
+use core::str::FromStr;
 
 /// The most bytes of links (OSC 8) a row of `screen.styled` has: past them, its links are none.
 const LINKS_ROW_MAX: usize = 8 << 10;
@@ -338,7 +339,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     for (cell, gap) in cells.filter(|(cell, _)| !cell.is_tail()) {
         let (now, id) = (look(cell).style, cell.link);
         if id != link {
-            if std::mem::take(&mut link) != 0 {
+            if core::mem::take(&mut link) != 0 {
                 links.tell(0, out);
             }
             if let Some(uri) = links.get(id).filter(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX) {

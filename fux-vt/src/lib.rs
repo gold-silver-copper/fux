@@ -1,7 +1,10 @@
 //! The terminal emulator: bytes in, a grid of cells out. It answers the
 //! queries programs wait on and keeps the lines that scroll off the top.
-//! It knows nothing of files or processes.
+//! It knows nothing of files or processes: it is `no_std`, so it cannot name a clock, a file or a thread.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod base64;
 pub mod files;
@@ -16,9 +19,11 @@ pub use crate::frame::Frame;
 use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
 pub use crate::grid::{CellRef, Row, Width};
 use crate::width::{Joiner, width};
-use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
-use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+use alloc::borrow::ToOwned as _;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString as _};
+use alloc::{boxed::Box, format, vec, vec::Vec};
+use core::fmt::{self, Write as _};
 
 /// The most bytes one control string may have; a longer one is dropped and noted.
 pub const STRING_MAX: usize = 4 << 20;
@@ -303,7 +308,9 @@ impl Links {
 
     /// The link of `uri`: the one kept, else a new one in a free place, if one is left.
     fn find(&mut self, uri: &str) -> Option<u16> {
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(uri);
+        // FNV-1a: it only spares comparing most kept targets, so its quality bounds nothing.
+        let hash =
+            uri.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let at = match self.uris.iter().position(|(h, kept)| *h == hash && **kept == *uri) {
             Some(at) => at,
             None => {
@@ -1019,14 +1026,14 @@ impl Term {
     /// once `over` bytes of it wait; and the rest (what the program said once) when `over` is 0.
     pub fn take(&mut self, over: usize) -> Out {
         if over == 0 {
-            return std::mem::take(&mut self.out);
+            return core::mem::take(&mut self.out);
         }
         let (reply, refused, rows) = (
-            std::mem::take(&mut self.out.reply),
-            std::mem::take(&mut self.out.refused),
-            std::mem::take(&mut self.out.rows),
+            core::mem::take(&mut self.out.reply),
+            core::mem::take(&mut self.out.refused),
+            core::mem::take(&mut self.out.rows),
         );
-        let history = if self.waits() >= over { std::mem::take(&mut self.out.history) } else { String::new() };
+        let history = if self.waits() >= over { core::mem::take(&mut self.out.history) } else { String::new() };
         Out { reply, refused, rows, history, ..Out::default() }
     }
 
@@ -1123,7 +1130,7 @@ impl Term {
     /// history has of it among them). Each row's line and the bytes of the line before the row
     /// are counted once, and only as far down as a mark is: a thousand marks cost one walk over
     /// the screen, and a scroll with no mark on its rows costs none.
-    fn texts(&self, rows: std::ops::Range<usize>) -> Vec<At> {
+    fn texts(&self, rows: core::ops::Range<usize>) -> Vec<At> {
         let main = &self.screen.main.grid;
         let text =
             |row: &Row, upto: usize| row.text(true).iter().take(upto).map(|cell| row.str(cell).len()).sum::<usize>();
@@ -1151,7 +1158,7 @@ impl Term {
     }
 
     /// The marks on rows `rows` of the main screen become places in the text.
-    fn mark_texts(&mut self, rows: std::ops::Range<usize>) {
+    fn mark_texts(&mut self, rows: core::ops::Range<usize>) {
         let texts = self.texts(rows);
         self.marks.iter_mut().zip(texts).for_each(|(mark, at)| mark.0 = at);
     }
@@ -1446,7 +1453,7 @@ impl Term {
     }
 
     /// Forgets the character printed last if its cell is one of `cells`, in reading order.
-    fn forget(&mut self, cells: std::ops::Range<(usize, usize)>) {
+    fn forget(&mut self, cells: core::ops::Range<(usize, usize)>) {
         self.cluster.take_if(|last| last.at.is_some_and(|(row, col, _)| cells.contains(&(row, col))));
     }
 
@@ -1496,7 +1503,7 @@ impl Term {
             head.copy_from_slice(old.as_bytes());
             c.encode_utf8(tail);
         }
-        let grown = bytes.get(..len).filter(|_| len <= CLUSTER_MAX).and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let grown = bytes.get(..len).filter(|_| len <= CLUSTER_MAX).and_then(|bytes| core::str::from_utf8(bytes).ok());
         let Some(grown) = grown else {
             return self.refuse("a character lost its end: it was over 128 bytes");
         };
@@ -1733,7 +1740,7 @@ impl Term {
         let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
         let was = self.screen.cols();
         // (Another cell at the same size is another size in pixels: told in-band, nothing else changes.)
-        let new_cell = std::mem::replace(&mut self.told.cell, cell) != cell;
+        let new_cell = core::mem::replace(&mut self.told.cell, cell) != cell;
         if (cols, rows) == (was, self.screen.rows()) {
             if new_cell && self.screen.report_size {
                 self.report_size();
@@ -2026,7 +2033,7 @@ impl Term {
                 if self.utf8.len() == first.leading_ones() as usize {
                     // A sequence of the right length for no character (written too long, a surrogate,
                     // past the last one) shows one mark, as in xterm.
-                    let whole = std::str::from_utf8(&self.utf8).ok().and_then(|text| text.chars().next());
+                    let whole = core::str::from_utf8(&self.utf8).ok().and_then(|text| text.chars().next());
                     self.utf8.clear();
                     // A C1 control written as UTF-8 is no character and, as in xterm, no control: nothing.
                     if !matches!(whole, Some('\u{80}'..'\u{a0}')) {
@@ -2050,7 +2057,7 @@ impl Term {
 
     /// Something other than text came: REP has nothing to repeat.
     fn interrupt(&mut self) -> char {
-        std::mem::take(&mut self.last)
+        core::mem::take(&mut self.last)
     }
 
     fn control(&mut self, byte: u8) {
@@ -2139,7 +2146,7 @@ impl Term {
         match byte {
             b'[' => {
                 // (The room for its numbers is the last one's.)
-                let mut params = std::mem::take(&mut self.csi.params);
+                let mut params = core::mem::take(&mut self.csi.params);
                 params.clear();
                 (self.csi, self.state) = (Csi { params, ..Csi::default() }, State::Csi);
             }
@@ -2174,14 +2181,14 @@ impl Term {
             b'c' => {
                 // A full reset. What was produced stays to be taken.
                 let (told, out, title) =
-                    (std::mem::take(&mut self.told), std::mem::take(&mut self.out), std::mem::take(&mut self.title));
+                    (core::mem::take(&mut self.told), core::mem::take(&mut self.out), core::mem::take(&mut self.title));
                 *self = Term {
                     told,
                     out,
                     title,
-                    titles: std::mem::take(&mut self.titles),
+                    titles: core::mem::take(&mut self.titles),
                     tail: self.tail,
-                    marks: std::mem::take(&mut self.marks),
+                    marks: core::mem::take(&mut self.marks),
                     dropped: self.dropped,
                     #[cfg(test)]
                     bytewise: self.bytewise,
@@ -2223,7 +2230,7 @@ impl Term {
     /// The end of a string: the BEL or ST it reached (an answer to it ends the same way), or none: it was broken off.
     fn end_string(&mut self, end: Option<&str>) {
         self.state = State::Ground;
-        let string = std::mem::take(&mut self.string);
+        let string = core::mem::take(&mut self.string);
         let over = string.len() > STRING_MAX + 1;
         let Some(end) = end.filter(|_| !over) else {
             // A link broken off or past its bound (refused as it passed it) ends the one open, its target unread.
@@ -2267,7 +2274,8 @@ impl Term {
     fn report_caps(&mut self, request: &[u8]) {
         for name in request.split(|&b| b == b';') {
             let hex = (1..=64).contains(&name.len()) && name.len().is_multiple_of(2);
-            let name = std::str::from_utf8(name).ok().filter(|name| hex && name.bytes().all(|b| b.is_ascii_hexdigit()));
+            let name =
+                core::str::from_utf8(name).ok().filter(|name| hex && name.bytes().all(|b| b.is_ascii_hexdigit()));
             let name = name.unwrap_or_default();
             let pair = |at: usize| u8::from_str_radix(name.get(at..at + 2)?, 16).ok();
             let asked: Vec<u8> = (0..name.len()).step_by(2).filter_map(pair).collect();
@@ -2352,8 +2360,8 @@ impl Term {
                 let mut bytes = Vec::new();
                 let mut rest = path.bytes();
                 while let Some(byte) = rest.next() {
-                    let hex = |rest: &mut std::str::Bytes| char::from(rest.next()?).to_digit(16);
-                    let pair = |rest: &mut std::str::Bytes| Some((hex(rest)? * 16 + hex(rest)?) as u8);
+                    let hex = |rest: &mut core::str::Bytes| char::from(rest.next()?).to_digit(16);
+                    let pair = |rest: &mut core::str::Bytes| Some((hex(rest)? * 16 + hex(rest)?) as u8);
                     bytes.push(if byte == b'%' { pair(&mut rest).unwrap_or(0) } else { byte });
                 }
                 // (A path that is no text, has a control character in it or is longer than a path
@@ -2686,7 +2694,7 @@ impl Term {
                         if kept.len() == KEYS_KEPT {
                             kept.remove(0);
                         }
-                        kept.push(std::mem::replace(flags, asked));
+                        kept.push(core::mem::replace(flags, asked));
                     }
                     b'<' => (0..back.min(KEYS_KEPT + 1)).for_each(|_| *flags = kept.pop().unwrap_or(0)),
                     _ => {
@@ -3092,7 +3100,7 @@ fn reflow<'a>(
     old: impl Iterator<Item = &'a Row>,
     cols: usize,
     places: &mut [(usize, usize, bool)],
-    keep: std::ops::Range<usize>,
+    keep: core::ops::Range<usize>,
 ) -> (Vec<Row>, Vec<(usize, usize, isize)>, bool) {
     let blank = Cell::blank(Style::default());
     // The lines, what fills the rest of each one's last row (the colour of the blanks it ended
@@ -3147,7 +3155,7 @@ fn reflow<'a>(
             if row.cells().len() + room > cols {
                 // The row is full, or a wide character leaves a gap at its end; the next goes on from it.
                 let gap = row.cells().len() < cols;
-                rows.push(std::mem::take(&mut row).end(cols, blank, continues, gap));
+                rows.push(core::mem::take(&mut row).end(cols, blank, continues, gap));
                 starts.push((number, i));
                 continues = true;
             }
