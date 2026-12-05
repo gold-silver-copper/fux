@@ -488,55 +488,69 @@ impl Grid {
     /// Moves columns `cols` of rows `rows` up by `n` (`up`) or down, filling the vacated cells with `blank`.
     pub fn scroll_cols(&mut self, rows: RangeInclusive<usize>, cols: Range<usize>, n: usize, up: bool, blank: Cell) {
         let (top, bottom) = (*rows.start(), *rows.end());
-        if top > bottom || bottom >= self.rows.len() || cols.start >= cols.end || cols.end > self.cols {
+        if n == 0 || top > bottom || bottom >= self.rows.len() || cols.start >= cols.end || cols.end > self.cols {
             return;
         }
         let n = n.min(bottom - top + 1);
-        let copy = |rows: &mut [Row], dst: usize, src: usize| {
-            let (to, from) = if dst < src {
-                let (head, tail) = rows.split_at_mut(src);
-                (head.get_mut(dst), tail.first())
-            } else {
-                let (head, tail) = rows.split_at_mut(dst);
-                (tail.first_mut(), head.get(src))
-            };
-            let (Some(dst), Some(src)) = (to, from) else { return };
-            let mut skip_tail = false;
-            for col in cols.clone() {
-                if std::mem::take(&mut skip_tail) {
-                    continue;
-                }
-                let Some(&cell) = src.cells.get(col) else { break };
-                if cell.is_cluster() {
-                    let (text, wide) = (src.str(&cell), cell.is_wide());
-                    let (kept, kept_wide) = dst.kept(text, wide, |x| x == col || (wide && x == col + 1));
-                    if !dst.put(col, kept, kept_wide, (cell.style, cell.link)) {
-                        dst.fill(col..col + 1 + usize::from(wide), cell.style);
-                    } else if wide && !kept_wide {
-                        dst.fill(col + 1..col + 2, cell.style);
-                    }
-                    skip_tail = wide;
-                } else if let Some(slot) = dst.cells.get_mut(col) {
-                    *slot = cell;
-                }
-            }
-            dst.gaps.retain(|gap| !cols.contains(gap));
-            dst.tidy();
-        };
         if up {
-            for dst in top..=bottom.saturating_sub(n) {
-                copy(&mut self.rows, dst, dst + n);
+            for dst in top..bottom + 1 - n {
+                self.copy_cols(dst + n, dst, cols.clone(), blank);
             }
             for dst in bottom + 1 - n..=bottom {
                 self.fill(dst, cols.clone(), blank);
             }
         } else {
             for dst in (top + n..=bottom).rev() {
-                copy(&mut self.rows, dst, dst - n);
+                self.copy_cols(dst - n, dst, cols.clone(), blank);
             }
             for dst in top..top + n {
                 self.fill(dst, cols.clone(), blank);
             }
+        }
+    }
+
+    /// Copies columns `cols` of row `from` onto row `to` (`from != to`), repairing any wide character
+    /// cut at either edge and rebasing cluster text into `to`'s own store before compaction can run.
+    fn copy_cols(&mut self, from: usize, to: usize, cols: Range<usize>, blank: Cell) {
+        let (source, row) = match self.rows.split_at_mut(from.max(to)) {
+            (low, high) if from < to => (low.get(from), high.first_mut()),
+            (low, high) => (high.first(), low.get_mut(to)),
+        };
+        let (Some(source), Some(row)) = (source, row) else { return };
+        let (Some(cells), Some(into)) = (source.cells.get(cols.clone()), row.cells.get_mut(cols.clone())) else {
+            return;
+        };
+        into.copy_from_slice(cells);
+        if let Some(first) = into.first_mut().filter(|cell| cell.is_tail()) {
+            *first = Cell::blank(blank.style);
+        }
+        if let Some(last) = into.last_mut().filter(|cell| cell.is_wide()) {
+            *last = Cell::blank(blank.style);
+        }
+        if !source.text.is_empty() {
+            // Scrub foreign cluster offsets before `put` can compact `row.text`.
+            for cell in row.cells.get_mut(cols.clone()).into_iter().flatten() {
+                if cell.is_cluster() {
+                    *cell = Cell::blank(blank.style);
+                }
+            }
+            for x in cols.clone() {
+                let Some(&cell) = source.cells.get(x).filter(|cell| cell.is_cluster()) else { continue };
+                let wide = cell.is_wide();
+                if wide && x + 1 >= cols.end {
+                    continue;
+                }
+                let (kept, kept_wide) = row.kept(source.str(&cell), wide, |c| c == x || (wide && c == x + 1));
+                if !row.put(x, kept, kept_wide, (cell.style, cell.link)) {
+                    row.fill(x..x + 1 + usize::from(wide), blank.style);
+                } else if wide && !kept_wide {
+                    row.fill(x + 1..x + 2, blank.style);
+                }
+            }
+        }
+        row.continues &= cols.start > 0;
+        if !row.gaps.is_empty() {
+            row.gaps.retain(|gap| !cols.contains(gap));
         }
     }
 

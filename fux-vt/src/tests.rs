@@ -2176,24 +2176,35 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
             row: c.row.min(rows - 1),
             col: c.col.min(cols - 1),
-            wrap: c.wrap && c.col + 1 == cols,
+            wrap: c.wrap && c.col < cols && (c.col > 0 || cols == 1),
             ..c
         });
         // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
         // on the saved cursor's row, which DECRC brings back.)
         let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        if live.origin && !(!term.has_lr() && live.row > bottom && restored.origin && restored.row == live.row) {
+        let restore = live.origin && restored.origin && live.row > bottom && restored.row == live.row;
+        let raw_col = live.col.min(cols - 1);
+        let reach = restore
+            && !(restored.col < raw_col && restored.col <= right && raw_col > right)
+            && !(restored.col > raw_col && restored.col >= left && raw_col < left);
+        if live.origin && !restore {
             live.row = live.row.clamp(top, bottom);
+        }
+        if live.origin && !reach {
             live.col = live.col.clamp(left, right);
         }
-        let edge = if live.col <= right { right + 1 } else { cols };
-        live.wrap &= live.col + 1 == edge;
+        let live_grid = if alt { &screen.alt.grid } else { &screen.main.grid };
+        let live_wide = live_grid.get(live.row).and_then(|r| r.cells().get(live.col)).is_some_and(Cell::is_wide);
+        let restored_waits = restored.wrap && restored.col == live.col && restore;
+        if live_wide && !restored_waits {
+            live.wrap = false;
+        }
         let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
         let grids = alt_grid.map(|(buffer, which)| {
             let grid = &buffer.grid;
             let shown = (which == screen.which).then_some(live);
             let saved = saved[usize::from(which == Which::Alt)];
-            let waits = |y: usize| [Some(saved), shown].into_iter().flatten().any(|c| c.wrap && c.row == y);
+            let waits = |y: usize| shown.is_some_and(|c| c.wrap && c.row == y && c.col + 1 == cols);
             let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
                 let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
                 // (Not told: the first row going on from the one before; a gap but before a wide character
@@ -2836,16 +2847,32 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     t.resize(8, 4, None);
     assert_eq!(t.h_margins(), (0, 7));
     assert!(t.lines().2, "every wide character has both halves after resize");
+    // Pending wrap at a former interior right margin is cleared on ?69l, DECSTR, and before resize/reflow,
+    // while a pending wrap at the physical right edge is preserved.
+    let mut w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b[?69lX");
+    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cursor().row()), ("X", 0));
+    w.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b[!pY");
+    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cursor().row()), ("Y", 0));
+    w.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
+    w.resize(10, 5, None);
+    assert_eq!((w.shown().cursor().col(), w.shown().cursor().waits_to_wrap()), (6, false));
+    w.feed(b"Z");
+    assert_eq!(w.shown().cell_at(0, 6).unwrap().text, "Z");
+    let mut edge = term(6, 3, "\x1b[?69h\x1b[2;6s\x1b[1;2Habcde\x1b[?69l");
+    assert!(edge.shown().cursor().waits_to_wrap());
+    edge.feed(b"W");
+    assert_eq!(edge.shown().cell_at(1, 0).unwrap().text, "W");
 }
 
 #[test]
 fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters() {
     // Wide chars straddling left/right margins lose both halves on scroll and shift; clusters survive scroll.
     let mut t = term(12, 4, "\x1b[1;2H\u{65e5}e\u{301}\x1b[1;7H\u{65e5}\x1b[2;2H\u{65e5}e\u{301}\x1b[2;7H\u{65e5}abc");
-    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;2r\x1b[S");
+    t.feed(b"\x1b[2;4H\x1b]133;A\x07\x1b[?69h\x1b[3;7s\x1b[1;2r\x1b[S");
     assert!(t.lines().2, "no orphan wide halves after SU in margins");
     assert_eq!(t.shown().cell_at(0, 3).unwrap().text, "e\u{301}");
     assert_eq!(t.shown().cell_at(1, 8).unwrap().text, "a");
+    assert!(matches!(t.marks.as_slice(), [(crate::At::Screen(0, 3), MarkKind::Prompt, None)]));
     // Full-height scrolling with narrowed left/right margins sends nothing to history.
     let mut h = term(8, 3, "\x1b[?69h\x1b[2;5s\x1b[1;2Ha\r\nb\r\nc\r\nd\r\ne");
     assert!(h.take(0).history.is_empty());
@@ -2877,6 +2904,35 @@ fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
     let plain = Term::new(10, 4);
     dst.feed(&plain.replay());
     assert_eq!((dst.screen.declrmm, dst.h_margins()), (false, (0, 9)));
+    // Live cursor saved below the vertical scroll region with narrowed left/right margins: next print lands identically.
+    let mut below = term(12, 5, "\x1b[?69h\x1b[3;6s\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8");
+    let mut below_replayed = Term::new(12, 5);
+    below_replayed.feed(&below.replay());
+    below.feed(b"Z");
+    below_replayed.feed(b"Z");
+    assert_eq!(below.shown().cell_at(4, 3).unwrap().text, "Z");
+    assert_eq!(below_replayed.shown().cell_at(4, 3).unwrap().text, "Z");
+    // Pending wrap saved at an interior right margin survives replay and wraps on DECRC + next print.
+    let mut sw = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7\x1b[2;1H");
+    let mut sw_replayed = Term::new(10, 4);
+    sw_replayed.feed(&sw.replay());
+    sw.feed(b"\x1b8X");
+    sw_replayed.feed(b"\x1b8X");
+    assert_eq!((sw.shown().cell_at(0, 6).unwrap().text, sw.shown().cell_at(1, 2).unwrap().text), ("e", "X"));
+    assert_eq!(
+        (sw_replayed.shown().cell_at(0, 6).unwrap().text, sw_replayed.shown().cell_at(1, 2).unwrap().text),
+        ("e", "X")
+    );
+}
+
+#[test]
+fn forward_tab_right_margin_bound_applies_only_inside_vertical_scroll_region() {
+    let mut t = term(12, 5, "\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[1;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (0, 8));
+    t.feed(b"\x1b[2;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (1, 5));
+    t.feed(b"\x1b[5;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (4, 8));
 }
 
 #[test]

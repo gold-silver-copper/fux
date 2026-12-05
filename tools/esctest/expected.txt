@@ -101,7 +101,6 @@ DATests.test_DA_NoParameter	fail	departure: fux-vt reports conformance level 2 (
 # Other functions fux-vt does not have.
 DECIDTests.test_DECID_Basic	fail	not implemented: DECID (ESC Z; DEC STD 070 chapter 3: a primary DA at levels 1 and 2)
 DECSCLTests.test_DECSCL_Level2DoesntSupportDECRQM	fail	not implemented: conformance levels (DECSCL, DEC STD 070 chapter 3)
-DECSCLTests.test_DSCSCL_Level3_SupportsDECRQMDoesntSupportDECSLRM	fail	not implemented: conformance levels (DECSCL, DEC STD 070 chapter 3)
 SMTests.test_SM_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not
 
 # Colours: XParseColor's colour spaces and xterm's special colours.
