@@ -1690,11 +1690,11 @@ fn a_kitty_graphics_command_is_read_to_its_end_and_is_nothing() {
     // what is answered, what is said for the log, and what is kept of a string that has ended.
     let mut term = term(20, 3, "\x1b[2;5Hab");
     let state = |term: &mut Term| {
-        let (out, at, kept) = (term.take(0), term.shown().cursor, term.string.capacity());
-        (term.plain(), (at.row, at.col), String::from_utf8(out.reply).unwrap(), out.refused, kept)
+        let (out, at, ground) = (term.take(0), term.shown().cursor, matches!(term.state, crate::State::Ground));
+        (term.plain(), (at.row, at.col), String::from_utf8(out.reply).unwrap(), out.refused, ground)
     };
     let before = state(&mut term);
-    assert_eq!(before, ("\n    ab\n\n".to_string(), (1, 6), String::new(), vec![], 0));
+    assert_eq!(before, ("\n    ab\n\n".to_string(), (1, 6), String::new(), vec![], true));
     for (what, command) in commands {
         term.feed(command);
         assert_eq!(state(&mut term), before, "{what}");

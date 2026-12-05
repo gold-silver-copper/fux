@@ -584,18 +584,15 @@ struct Csi {
     too_long: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Ground,
     Escape,
     /// With the byte that came after ESC.
     EscapeInter(u8),
     Csi,
-    /// A string (OSC, DCS, APC, SOS, PM), kept in `string` up to its ST (or, for
-    /// OSC alone, a BEL): a title or a clipboard if it says so.
-    Str,
-    /// ESC seen inside a string: `\` ends it, anything else starts anew.
-    StrEscape,
+    /// A string (OSC, DCS, APC, SOS, PM), kept in `bytes` up to its ST (or, for OSC alone, a BEL):
+    /// `holed` if a control byte was dropped inside it; `esc` after an ESC seen inside it.
+    Str { bytes: Vec<u8>, holed: bool, esc: bool },
 }
 
 /// What is shown: the grid, the cursor and the modes. Whoever keeps a terminal reads its own
@@ -703,16 +700,22 @@ fn xterm(index: u8) -> Option<[u8; 3]> {
     }
 }
 
+/// What XTSAVE put aside for one mode place: a boolean mode, or the mouse reporting mode.
+#[derive(Clone, Copy)]
+enum SavedMode {
+    Flag(bool),
+    Mouse(MouseMode),
+}
+
 pub struct Term {
     screen: Screen,
     told: Told,
     margins: Margins,
     insert: bool,
-    lr: bool,
     /// Conformance level (DECSCL, 1 to 5): from 4, DECLRMM/DECSLRM and the rectangular area operations are recognized.
     level: u8,
     /// The DEC modes put aside by XTSAVE, each by its place (`saved_mode`) with its state.
-    saved_modes: Vec<(usize, usize)>,
+    saved_modes: BTreeMap<usize, SavedMode>,
     /// Whose protection was asked for last: what the erases keep (`Guard`).
     guard: Guard,
     /// DECSACE's Ps: 2, DECCARA and DECRARA change a rectangle; any other, a stream of cells.
@@ -733,17 +736,14 @@ pub struct Term {
     csi: Csi,
     /// The bytes read so far of a character of more than one.
     utf8: Vec<u8>,
-    /// The string being read, after the byte that began it (`]` for OSC, `P` for DCS…).
-    string: Vec<u8>,
-    /// (A control byte came inside it and was dropped: what is left is not what was sent.)
-    string_holed: bool,
     out: Out,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8
     /// (OSC 0 and 2 set it; OSC 1, the icon's name, is not kept).
     title: String,
     titles: Vec<String>,
     palette: Palette,
-    h_margins: Margins,
+    /// Narrowed left and right margins (DECSLRM); `None` means full width (`0..cols`).
+    h_margins: Option<Margins>,
     /// (Tests: every byte is printed alone, as runs of ASCII are to come out.)
     #[cfg(test)]
     pub(crate) bytewise: bool,
@@ -875,9 +875,8 @@ impl Term {
             told: Told::default(),
             margins: Margins::full(rows),
             insert: false,
-            lr: false,
             level: 4,
-            saved_modes: Vec::new(),
+            saved_modes: BTreeMap::new(),
             guard: Guard::Off,
             extent: 0,
             tabs: if wrap { (0..SIZE_MAX).map(|c| c % 8 == 0).collect() } else { Vec::new() },
@@ -890,13 +889,11 @@ impl Term {
             state: State::Ground,
             csi: Csi::default(),
             utf8: Vec::new(),
-            string: Vec::new(),
-            string_holed: false,
             out: Out::default(),
             title: String::new(),
             titles: Vec::new(),
             palette: Palette::default(),
-            h_margins: Margins::full(cols),
+            h_margins: None,
             #[cfg(test)]
             bytewise: false,
         }
@@ -925,31 +922,20 @@ impl Term {
 
     /// The left and right margins: first and last columns, from 0 (DECSLRM).
     fn h_margins(&self) -> (usize, usize) {
-        self.h_margins.get()
+        self.h_margins.map_or((0, self.screen.cols() - 1), Margins::get)
     }
 
     fn set_h_margins(&mut self, margins: Margins) {
-        self.h_margins = margins;
-        self.lr = margins != Margins::full(self.screen.cols());
+        self.h_margins = (margins != Margins::full(self.screen.cols())).then_some(margins);
     }
 
     fn in_lr(&self, col: usize) -> bool {
-        !self.lr || self.in_lr_slow(col)
-    }
-
-    fn in_lr_slow(&self, col: usize) -> bool {
-        let (left, right) = self.h_margins();
-        (left..=right).contains(&col)
+        self.h_margins.is_none_or(|m| (m.get().0..=m.get().1).contains(&col))
     }
 
     /// Exclusive right column limit for printing from `col`: right margin + 1 unless already past it.
     fn print_limit(&self, col: usize) -> usize {
-        if self.lr { self.print_limit_lr(col) } else { self.screen.cols() }
-    }
-
-    fn print_limit_lr(&self, col: usize) -> usize {
-        let right = self.h_margins().1;
-        if col <= right { right + 1 } else { self.screen.cols() }
+        self.h_margins.map(|m| m.get().1).filter(|&right| col <= right).map_or(self.screen.cols(), |right| right + 1)
     }
 
     /// The program-set colour for palette entry `index` (OSC 4), if set.
@@ -1066,13 +1052,18 @@ impl Term {
         true
     }
 
-    /// Keeps `row` in `out` for the holder, unless `ROWS_MAX` wait (false).
-    fn keep_row(row: &Row, goes_on: bool, out: &mut Out) -> bool {
-        let kept = out.rows.len() < ROWS_MAX;
-        if kept {
-            out.rows.push((row.clone(), goes_on));
+    /// Keeps `row` in history (and `Out::rows` if requested), noting any overflow refusal once.
+    fn push_history(told: &Told, tail: &mut Tail, out: &mut Out, row: &Row, text: &[Cell], goes_on: bool) {
+        if !Term::row_history(row, text, goes_on, told.history_max, tail, out) && told.history_max > 0 {
+            refuse(out, HISTORY_FULL);
         }
-        kept
+        if told.keep_rows {
+            if out.rows.len() < ROWS_MAX {
+                out.rows.push((row.clone(), goes_on));
+            } else {
+                refuse(out, ROWS_FULL);
+            }
+        }
     }
 
     /// How many bytes history has of the line it ends in, if that goes on in the screen's first row
@@ -1169,13 +1160,14 @@ impl Term {
 
     /// The shell's OSC 133 marks, in the pane text's line/byte numbering.
     pub fn marks(&self) -> Vec<Mark> {
-        let mut out = Vec::with_capacity(self.marks.len());
-        for (&(_, kind, exit), at) in self.marks.iter().zip(self.texts(0..usize::MAX)) {
-            if let At::Text(line, byte) = at {
-                out.push(Mark { line, byte, kind, exit });
-            }
-        }
-        out
+        self.marks
+            .iter()
+            .zip(self.texts(0..usize::MAX))
+            .filter_map(|(&(_, kind, exit), at)| match at {
+                At::Text(line, byte) => Some(Mark { line, byte, kind, exit }),
+                At::Screen(..) => None,
+            })
+            .collect()
     }
 
     /// How many marks were dropped from the front of `marks`, which are the last thousand: the
@@ -1307,7 +1299,6 @@ impl Term {
         if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
-        let (mut full, mut rows_full) = (false, false);
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1319,8 +1310,7 @@ impl Term {
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
-                full |= !Term::row_history(row, text, goes_on, self.told.history_max, &mut self.tail, &mut self.out);
-                rows_full |= self.told.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
+                Term::push_history(&self.told, &mut self.tail, &mut self.out, row, text, goes_on);
             }
             self.grid().empty(y, used, blank);
         }
@@ -1331,12 +1321,6 @@ impl Term {
             self.parts(from);
         }
         self.parts(self.margins().1 + 1);
-        if full && self.told.history_max > 0 {
-            self.refuse(HISTORY_FULL);
-        }
-        if rows_full {
-            self.refuse(ROWS_FULL);
-        }
     }
 
     /// Moves rows `from..=bottom` down by `n`, blank rows coming in at `from` (full-width path).
@@ -1388,21 +1372,20 @@ impl Term {
         self.grid().scroll_cols(from..=bottom, left..end, n, up, blank);
     }
 
-    /// IL/DL while left and right margins are narrowed: scrolls inside the margins if `col` is within them.
-    fn edit_lines_lr(&mut self, row: usize, col: usize, n: usize, insert: bool) {
-        if self.in_lr_slow(col) {
-            self.scroll_lr(row, n, !insert);
-            self.move_to_col(self.h_margins().0);
+    /// Scrolls `from..=bottom` up (`up`) or down by `n`, narrowed to `h_margins` when set.
+    fn scroll(&mut self, from: usize, n: usize, up: bool, wrapping: bool) {
+        match (self.h_margins.is_some(), up) {
+            (true, _) => self.scroll_lr(from, n, up),
+            (false, true) => self.scroll_up_full(from, n, wrapping),
+            (false, false) => self.scroll_down_full(from, n),
         }
     }
 
     fn linefeed(&mut self, wrapping: bool) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().1 {
-            if !self.lr {
-                self.scroll_up_full(self.margins().0, 1, wrapping);
-            } else if self.in_lr_slow(self.screen.cursor.col) {
-                self.scroll_lr(self.margins().0, 1, true);
+            if self.in_lr(self.screen.cursor.col) {
+                self.scroll(self.margins().0, 1, true, wrapping);
             }
         } else if self.screen.cursor.row + 1 < self.screen.rows() {
             self.screen.cursor.row += 1;
@@ -1412,10 +1395,8 @@ impl Term {
     fn reverse_linefeed(&mut self) {
         self.screen.cursor.wrap = false;
         if self.screen.cursor.row == self.margins().0 {
-            if !self.lr {
-                self.scroll_down_full(self.margins().0, 1);
-            } else if self.in_lr_slow(self.screen.cursor.col) {
-                self.scroll_lr(self.margins().0, 1, false);
+            if self.in_lr(self.screen.cursor.col) {
+                self.scroll(self.margins().0, 1, false, false);
             }
         } else {
             self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
@@ -1435,13 +1416,11 @@ impl Term {
     }
 
     fn carriage_return(&mut self) {
-        if self.lr {
-            let left = self.h_margins().0;
-            let to = if self.screen.cursor.origin || self.screen.cursor.col >= left { left } else { 0 };
-            self.move_to_col(to);
+        if let Some(m) = self.h_margins {
+            let left = m.get().0;
+            self.move_to_col(if self.screen.cursor.origin || self.screen.cursor.col >= left { left } else { 0 });
         } else {
-            self.screen.cursor.col = 0;
-            self.screen.cursor.wrap = false;
+            (self.screen.cursor.col, self.screen.cursor.wrap) = (0, false);
         }
     }
 
@@ -1555,7 +1534,7 @@ impl Term {
     /// Puts a character at the cursor, on the next row if this one has no room, and moves on. In insert
     /// mode it puts in the columns it takes but the `has` it has there already (none, where it wraps).
     fn place(&mut self, text: &str, pen: (Style, u16), wide: bool, has: usize) {
-        if self.lr {
+        if self.h_margins.is_some() {
             self.place_as::<true>(text, pen, wide, has);
         } else {
             self.place_as::<false>(text, pen, wide, has);
@@ -1650,12 +1629,12 @@ impl Term {
     /// A link (OSC 8; an empty `uri` ends one): what is printed next is part of it, if its target is
     /// `http`, `https` or `file` and printable ASCII of at most `URI_MAX` bytes, sent whole (no control
     /// byte was dropped from it), and a link is left for it (`Links`). Else it is printed as no link.
-    fn link(&mut self, uri: &str) {
+    fn link(&mut self, uri: &str, holed: bool) {
         self.screen.links.active = 0;
         if uri.is_empty() {
             return;
         }
-        if self.string_holed || !Links::valid(uri) {
+        if holed || !Links::valid(uri) {
             return self.refuse(LINK_REFUSED);
         }
         let mut id = self.screen.links.find(uri);
@@ -1798,11 +1777,8 @@ impl Term {
         }
         let up = wrapped.len().saturating_sub(rows);
         // The rows above the screen go to history, which never gives them back.
-        let (mut full, mut rows_full) = (false, false);
         for (row, goes_on) in with_next(&wrapped).take(up) {
-            let text = row.text(goes_on);
-            full |= !Term::row_history(row, text, goes_on, self.told.history_max, &mut self.tail, &mut self.out);
-            rows_full |= self.told.keep_rows && !Term::keep_row(row, goes_on, &mut self.out);
+            Term::push_history(&self.told, &mut self.tail, &mut self.out, row, row.text(goes_on), goes_on);
         }
         wrapped.drain(..up);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
@@ -1829,17 +1805,10 @@ impl Term {
             self.cluster =
                 self.cluster.filter(|_| place.is_some()).map(|last| Last { at: place, cursor: here, ..last });
         }
-        if full && self.told.history_max > 0 {
-            self.refuse(HISTORY_FULL);
-        }
-        if rows_full {
-            self.refuse(ROWS_FULL);
-        }
         if shortened {
             self.refuse(ROW_FULL);
         }
-        self.margins = Margins::full(rows);
-        self.set_h_margins(Margins::full(cols));
+        (self.margins, self.h_margins) = (Margins::full(rows), None);
         self.settle();
         let screen = |at: At| match at {
             At::Text(line, bytes) => self.screen_place(line, bytes).map_or(at, |(row, col)| At::Screen(row, col)),
@@ -1867,9 +1836,7 @@ impl Term {
 
     /// Notes a refusal for the log, once until the holder has taken it.
     fn refuse(&mut self, why: &'static str) {
-        if !self.out.refused.contains(&why) {
-            self.out.refused.push(why);
-        }
+        refuse(&mut self.out, why);
     }
 
     fn respond(&mut self, text: &str) {
@@ -1887,7 +1854,7 @@ impl Term {
         while let Some((&byte, tail)) = rest.split_first() {
             // (Each byte pays for sweeps as it comes, wherever a feed ends: `Links`.)
             self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
-            let printed = self.state == State::Ground && matches!(byte, b' '..=b'~');
+            let printed = matches!(self.state, State::Ground) && matches!(byte, b' '..=b'~');
             #[cfg(test)]
             let printed = printed && !self.bytewise;
             self.byte(byte);
@@ -1908,7 +1875,7 @@ impl Term {
     /// Prints `run`, printable ASCII after a character printed, as `print` of each byte would:
     /// what goes on the cursor's row is written at once.
     fn print_run(&mut self, run: &[u8]) {
-        if self.lr {
+        if self.h_margins.is_some() {
             self.print_run_as::<true>(run);
         } else {
             self.print_run_as::<false>(run);
@@ -1959,31 +1926,50 @@ impl Term {
     }
 
     fn byte(&mut self, byte: u8) {
-        match self.state {
+        match &mut self.state {
             State::Ground => self.ground(byte),
-            State::Str => match byte {
-                0x1b => self.state = State::StrEscape,
-                0x07 if self.string.first() == Some(&b']') => self.end_string(Some("\x07")),
-                0x18 | 0x1a => self.end_string(None),
-                0x00..=0x1f | 0x7f => self.string_holed = true,
-                _ if self.string.len() <= STRING_MAX => self.string.push(byte),
-                // Past its bound a string is dropped, and said so at once: it may never end.
-                // (The one byte too many is kept: the string's length says that it is dropped.)
-                _ if self.string.len() == STRING_MAX + 1 => {
-                    self.string.push(byte);
-                    self.refuse(if self.string.starts_with(b"]8;") {
-                        LINK_REFUSED
-                    } else {
-                        "a control string over 4 MiB (a clipboard, a title) was dropped"
-                    });
-                }
-                _ => {}
-            },
-            State::StrEscape => {
-                self.end_string((byte == b'\\').then_some("\x1b\\"));
-                if byte != b'\\' {
-                    self.state = State::Escape;
-                    self.byte(byte);
+            State::Str { bytes, holed, esc } => {
+                let finish = if *esc {
+                    Some(((byte == b'\\').then_some("\x1b\\"), byte != b'\\'))
+                } else {
+                    match byte {
+                        0x1b => {
+                            *esc = true;
+                            None
+                        }
+                        0x07 if bytes.first() == Some(&b']') => Some((Some("\x07"), false)),
+                        0x18 | 0x1a => Some((None, false)),
+                        0x00..=0x1f | 0x7f => {
+                            *holed = true;
+                            None
+                        }
+                        _ if bytes.len() <= STRING_MAX => {
+                            bytes.push(byte);
+                            None
+                        }
+                        // Past its bound a string is dropped, and said so at once: it may never end.
+                        // (The one byte too many is kept: the string's length says that it is dropped.)
+                        _ if bytes.len() == STRING_MAX + 1 => {
+                            bytes.push(byte);
+                            let link = bytes.starts_with(b"]8;");
+                            self.refuse(if link {
+                                LINK_REFUSED
+                            } else {
+                                "a control string over 4 MiB (a clipboard, a title) was dropped"
+                            });
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((end, replay)) = finish
+                    && let State::Str { bytes, holed, .. } = core::mem::replace(&mut self.state, State::Ground)
+                {
+                    self.end_string(bytes, holed, end);
+                    if replay {
+                        self.state = State::Escape;
+                        self.byte(byte);
+                    }
                 }
             }
             _ => match byte {
@@ -1997,7 +1983,8 @@ impl Term {
                 _ => match self.state {
                     State::Escape => self.escape(byte),
                     State::EscapeInter(first) => self.escape_inter(first, byte),
-                    _ => self.csi(byte),
+                    State::Csi => self.csi(byte),
+                    State::Ground | State::Str { .. } => {}
                 },
             },
         }
@@ -2044,11 +2031,7 @@ impl Term {
                 self.out.bell = true;
                 self.notice("");
             }
-            0x08 => {
-                let (col, left) = (self.screen.cursor.col, self.h_margins().0);
-                let limit = if col >= left { left } else { 0 };
-                self.move_to_col(col.saturating_sub(1).max(limit));
-            }
+            0x08 => self.move_cols(1, false),
             0x09 => self.tab(1, false),
             0x0a..=0x0c => self.linefeed(false),
             0x0d => self.carriage_return(),
@@ -2121,10 +2104,7 @@ impl Term {
                 params.clear();
                 (self.csi, self.state) = (Csi { params, ..Csi::default() }, State::Csi);
             }
-            b']' | b'P' | b'X' | b'^' | b'_' => {
-                (self.string, self.string_holed) = (vec![byte], false);
-                self.state = State::Str;
-            }
+            b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Str { bytes: vec![byte], holed: false, esc: false },
             0x20..=0x2f => self.state = State::EscapeInter(byte),
             b'6' | b'9' => self.index_column(byte == b'9'),
             b'7' => self.save_cursor(),
@@ -2190,8 +2170,7 @@ impl Term {
                 (0..rows * cols)
                     .for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", false, (Style::default(), 0)));
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
-                (self.margins, self.screen.cursor.origin) = (Margins::full(rows), false);
-                self.set_h_margins(Margins::full(cols));
+                (self.margins, self.h_margins, self.screen.cursor.origin) = (Margins::full(rows), None, false);
                 self.move_to(0, 0);
             }
             _ => {}
@@ -2199,9 +2178,7 @@ impl Term {
     }
 
     /// The end of a string: the BEL or ST it reached (an answer to it ends the same way), or none: it was broken off.
-    fn end_string(&mut self, end: Option<&str>) {
-        self.state = State::Ground;
-        let string = core::mem::take(&mut self.string);
+    fn end_string(&mut self, string: Vec<u8>, holed: bool, end: Option<&str>) {
         let over = string.len() > STRING_MAX + 1;
         let Some(end) = end.filter(|_| !over) else {
             // A link broken off or past its bound (refused as it passed it) ends the one open, its target unread.
@@ -2214,9 +2191,9 @@ impl Term {
             return;
         };
         match string.as_slice() {
-            [b'P', b'$', b'q', data @ ..] if !self.string_holed => self.report_setting(data),
-            [b'P', b'+', b'q', data @ ..] if !self.string_holed => self.report_caps(data),
-            [b']', data @ ..] => self.command(&String::from_utf8_lossy(data), end),
+            [b'P', b'$', b'q', data @ ..] if !holed => self.report_setting(data),
+            [b'P', b'+', b'q', data @ ..] if !holed => self.report_caps(data),
+            [b']', data @ ..] => self.command(&String::from_utf8_lossy(data), holed, end),
             _ => {}
         }
     }
@@ -2269,7 +2246,7 @@ impl Term {
     /// An operating system command: a title or the icon's name (0, 1, 2), the clipboard (52), or a question
     /// about a colour (4, 10, 11 with `?`, answered as `Term::answer` says, each in xterm's form and with the
     /// question's end) or a colour set for this pane (the same with a value).
-    fn command(&mut self, text: &str, end: &str) {
+    fn command(&mut self, text: &str, holed: bool, end: &str) {
         let (number, rest) = text.split_once(';').unwrap_or((text, ""));
         match number {
             "0" | "1" | "2" => {
@@ -2321,7 +2298,7 @@ impl Term {
                 rest.split(';').filter_map(|n| n.parse().ok()).for_each(|n| self.palette.set(Slot::Indexed(n), None))
             }
             // A link (OSC 8): `8;PARAMS;URI`, the parameters (an `id=` too) passed over; with no URI it ends.
-            "8" => self.link(rest.split_once(';').map_or("", |(_, uri)| uri)),
+            "8" => self.link(rest.split_once(';').map_or("", |(_, uri)| uri), holed),
             "110" => self.palette.set(Slot::Foreground, None),
             "111" => self.palette.set(Slot::Background, None),
             // The directory the program is in: `file://HOST/PATH`, the path's odd bytes as `%XX`.
@@ -2457,19 +2434,10 @@ impl Term {
                 self.screen.cursor.row = row.saturating_add(n).min(high);
                 self.screen.cursor.wrap = false;
             }
-            (0, 0, b'C') => {
-                let right = self.h_margins().1;
-                let limit = if col <= right { right } else { self.screen.cols() - 1 };
-                self.move_to_col(col.saturating_add(n).min(limit));
-            }
+            (0, 0, b'C' | b'D') => self.move_cols(n, last == b'C'),
             (0, 0, b'a') => {
                 let limit = if self.screen.cursor.origin { self.h_margins().1 } else { self.screen.cols() - 1 };
                 self.move_to_col(col.saturating_add(n).min(limit));
-            }
-            (0, 0, b'D') => {
-                let left = self.h_margins().0;
-                let limit = if col >= left { left } else { 0 };
-                self.move_to_col(col.saturating_sub(n).max(limit));
             }
             (0, 0, b'E' | b'F') => {
                 self.move_rows(n, last == b'E');
@@ -2533,21 +2501,11 @@ impl Term {
                 self.shift_columns(col, n, last == b'}');
                 self.screen.cursor.wrap = false;
             }
-            (0, 0, b'L' | b'M') if (self.margins().0..=self.margins().1).contains(&row) => {
-                if self.lr {
-                    self.edit_lines_lr(row, col, n, last == b'L');
-                } else if last == b'L' {
-                    self.scroll_down_full(row, n);
-                    self.move_to_col(0);
-                } else {
-                    self.scroll_up_full(row, n, false);
-                    self.move_to_col(0);
-                }
+            (0, 0, b'L' | b'M') if (self.margins().0..=self.margins().1).contains(&row) && self.in_lr(col) => {
+                self.scroll(row, n, last == b'M', false);
+                self.move_to_col(self.h_margins().0);
             }
-            (0, 0, b'S') if self.lr => self.scroll_lr(self.margins().0, n, true),
-            (0, 0, b'S') => self.scroll_up_full(self.margins().0, n, false),
-            (0, 0, b'T') if self.lr => self.scroll_lr(self.margins().0, n, false),
-            (0, 0, b'T') => self.scroll_down_full(self.margins().0, n),
+            (0, 0, b'S' | b'T') => self.scroll(self.margins().0, n, last == b'S', false),
             (0, 0, b'b') => {
                 for _ in 0..n * usize::from(printed != '\0') {
                     // Each one a character of its own, whatever would join it to the one before.
@@ -2843,28 +2801,34 @@ impl Term {
             1001..=1003 => 1000,
             _ => mode,
         };
-        let mouse = matches!(place, 9 | 1000);
         if mode == 1048 {
             return Some(!restore);
         }
+        let mouse = matches!(place, 9 | 1000);
         let state = match self.dec_mode(mode) {
-            _ if mouse => self.screen.modes.mouse as usize,
-            ModeReport::Set => 1,
-            ModeReport::Reset => 0,
+            _ if mouse => SavedMode::Mouse(self.screen.modes.mouse),
+            ModeReport::Set => SavedMode::Flag(true),
+            ModeReport::Reset => SavedMode::Flag(false),
             _ => return None,
         };
         if !restore {
-            self.saved_modes.retain(|s| s.0 != place);
-            self.saved_modes.push((place, state));
+            self.saved_modes.insert(place, state);
             return None;
         }
-        let was = self.saved_modes.iter().find(|s| s.0 == place).map_or(0, |s| s.1);
-        match place {
-            _ if mouse => self.screen.modes.mouse = MouseMode::of(was).unwrap_or_default(),
-            47 => self.set_alt(was == 1, false),
-            _ => return Some(was == 1),
+        if mouse {
+            self.screen.modes.mouse = match self.saved_modes.get(&place) {
+                Some(&SavedMode::Mouse(m)) => m,
+                _ => MouseMode::Off,
+            };
+            return None;
         }
-        None
+        let on = matches!(self.saved_modes.get(&place), Some(SavedMode::Flag(true)));
+        if place == 47 {
+            self.set_alt(on, false);
+            None
+        } else {
+            Some(on)
+        }
     }
 
     /// A soft reset (DECSTR / DECSCL): modes, DECLRMM and the margins back to how they start.
@@ -2874,8 +2838,7 @@ impl Term {
         self.guard = Guard::Off;
         let Modes { paste, focus, .. } = self.screen.modes;
         self.screen.modes = Modes { paste, focus, ..Modes::default() };
-        self.margins = Margins::full(self.screen.rows());
-        self.set_h_margins(Margins::full(self.screen.cols()));
+        (self.margins, self.h_margins) = (Margins::full(self.screen.rows()), None);
         // (Cursor stays put; below level 4, drop interior wrap: departure from xterm's ReallyReset.)
         let Cursor { row, col, wrap, .. } = self.screen.cursor;
         let wrap = wrap && (self.level >= 4 || col + 1 == self.screen.cols());
@@ -2885,16 +2848,12 @@ impl Term {
     }
 
     fn move_rows(&mut self, n: usize, down: bool) {
-        // The cursor stops at the scroll region's edge, unless it is already past it.
-        let (top, bottom) = self.margins();
-        self.screen.cursor.row = if down {
-            let limit = if self.screen.cursor.row <= bottom { bottom } else { self.screen.rows() - 1 };
-            self.screen.cursor.row.saturating_add(n).min(limit)
-        } else {
-            let limit = if self.screen.cursor.row >= top { top } else { 0 };
-            self.screen.cursor.row.saturating_sub(n).max(limit)
-        };
+        self.screen.cursor.row = clamp_step(self.screen.cursor.row, n, down, self.margins(), self.screen.rows());
         self.screen.cursor.wrap = false;
+    }
+
+    fn move_cols(&mut self, n: usize, right: bool) {
+        self.move_to_col(clamp_step(self.screen.cursor.col, n, right, self.h_margins(), self.screen.cols()));
     }
 
     fn move_to_col(&mut self, col: usize) {
@@ -2945,7 +2904,7 @@ impl Term {
         self.screen.switches().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
         match mode {
             6 => self.move_to(0, 0),
-            69 if !on => self.set_h_margins(Margins::full(self.screen.cols())),
+            69 if !on => self.h_margins = None,
             47 => self.set_alt(on, false),
             1047 => {
                 if !on && self.screen.is_alt() {
@@ -3176,29 +3135,40 @@ fn ascii_run(bytes: &[u8]) -> usize {
     n + bytes.get(n..).map_or(0, |tail| tail.iter().position(|b| !matches!(b, b' '..=b'~')).unwrap_or(tail.len()))
 }
 
+/// Moves `pos` by `n` forward (`forward`) or back, stopping at the margin unless already past it.
+fn clamp_step(pos: usize, n: usize, forward: bool, (low, high): (usize, usize), max: usize) -> usize {
+    if forward {
+        pos.saturating_add(n).min(if pos <= high { high } else { max - 1 })
+    } else {
+        pos.saturating_sub(n).max(if pos >= low { low } else { 0 })
+    }
+}
+
+/// Notes a refusal in `out`, once until the holder has taken it.
+fn refuse(out: &mut Out, why: &'static str) {
+    if !out.refused.contains(&why) {
+        out.refused.push(why);
+    }
+}
+
 /// `style` with DECCARA's change `op` (or, `reverse`, DECRARA's) as xterm makes it (ScrnMarkRectangle,
 /// screen.c:2959): 0 is bold, underline, blink and inverse; 1, 4, 5, 7 and 8 (hidden, xterm's) set one, 22, 24, 25,
 /// 27 and 28 reset it (DECCARA alone). Another changes nothing.
 fn change(mut style: Style, op: u16, reverse: bool) -> Style {
-    let which: &[usize] = match op {
-        0 => &[0, 1, 2, 3],
-        1 | 22 => &[0],
-        4 | 24 => &[1],
-        5 | 25 => &[2],
-        7 | 27 => &[3],
-        8 | 28 => &[4],
-        _ => &[],
-    };
-    let mut on =
-        [style.is_bold(), style.underline.is_some(), style.blink.is_some(), style.is_reverse(), style.is_hidden()];
-    for (_, on) in on.iter_mut().enumerate().filter(|(i, _)| which.contains(i) && !(reverse && op > 8)) {
-        *on = if reverse { !*on } else { op < 22 && op != 0 };
+    if reverse && op > 8 {
+        return style;
     }
-    let [bold, underline, blink, inverse, hidden] = on;
-    style.underline = style.underline.filter(|_| underline).or(underline.then_some(Underline::Single));
-    style.blink = style.blink.filter(|_| blink).or(blink.then_some(Blink::Slow));
-    for (bit, on) in [(BOLD, bold), (REVERSE, inverse), (HIDDEN, hidden)] {
-        style.flags = if on { style.flags | bit } else { style.flags & !bit };
+    let apply = |was: bool| if reverse { !was } else { op < 22 && op != 0 };
+    for (set, bit, reset) in [(1, BOLD, 22), (7, REVERSE, 27), (8, HIDDEN, 28)] {
+        if (op == 0 && bit != HIDDEN) || op == set || op == reset {
+            style.flags = if apply(style.flags & bit != 0) { style.flags | bit } else { style.flags & !bit };
+        }
+    }
+    if matches!(op, 0 | 4 | 24) {
+        style.underline = apply(style.underline.is_some()).then(|| style.underline.unwrap_or(Underline::Single));
+    }
+    if matches!(op, 0 | 5 | 25) {
+        style.blink = apply(style.blink.is_some()).then(|| style.blink.unwrap_or(Blink::Slow));
     }
     style
 }
