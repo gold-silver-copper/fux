@@ -53,6 +53,9 @@ DEC STD 070 and ECMA-48 decide. xterm decides only where they say nothing.
 Departures that no esctest failure shows:
 - DECRQCRA's Pp is not read: the rectangle is always summed. DEC STD 070 5-179 says a Pp of 0 means all of
   page memory, the rectangle ignored; esctest, like xterm, sends Pp=0 with a rectangle and wants its sum.
+- DECSCL lowering below VT level 4 (`CSI 61..63 " p`) clears any pending wrap unless the cursor is at the
+  physical right edge (a departure from xterm's `ReallyReset`, which leaves `do_wrap` set at a former
+  interior right margin): below level 4 DECLRMM is unavailable, so an interior wrap cannot be formed or replayed.
 
 ## Updating it
 

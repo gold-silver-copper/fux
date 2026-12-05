@@ -1703,15 +1703,17 @@ impl Term {
         let blank = Cell::blank(Style::default());
         let alt = self.screen.is_alt();
         let last = self.going_on().and_then(|last| last.at).filter(|_| !alt);
+        // Drop interior pending wraps on resize (fux-vt reflows and resets margins; xterm does not reflow).
+        self.screen.cursor.wrap &= self.screen.cursor.col + 1 == was;
+        self.screen.main.saved.wrap &= self.screen.main.saved.col + 1 == was;
+        let alt_saved = &mut self.screen.alt.saved;
+        alt_saved.wrap &= cols == was && alt_saved.col + 1 == was && alt_saved.row < rows;
         let (main, cut) = (&mut self.screen.main.grid, &mut self.screen.alt.grid);
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
         // stands (behind the alternate screen, the saved cursor is the one that will come back);
-        // then the saved cursor and the character printed last. An interior pending wrap stays on
-        // its cell during reflow rather than advancing a column, and is kept afterward (xterm ScreenResize).
-        let interior = |c: Cursor| c.wrap && c.col + 1 < was;
-        let (cur_int, saved_int) = (interior(self.screen.cursor), interior(self.screen.main.saved));
-        let waits = |c: Cursor| if c.wrap && c.col + 1 == was { (c.row, was, true) } else { (c.row, c.col, false) };
+        // then the saved cursor and the character printed last.
+        let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
         let mut places =
             [if alt { saved } else { cursor }, saved, last.map_or(cursor, |(row, col, ..)| (row, col, false))];
@@ -1763,21 +1765,17 @@ impl Term {
         let fit = |(row, col): (usize, usize)| (row.saturating_sub(up).min(rows - 1), col);
         let ((row, col), saved_at) = (fit(cursor_at), fit(saved_at));
         let main = &mut self.screen.main.saved;
-        let main_col = saved_at.1.min(cols - 1);
-        (main.row, main.col, main.wrap) =
-            (saved_at.0, main_col, saved_at.1 >= cols || (saved_int && (main_col > 0 || cols == 1)));
+        (main.row, main.col, main.wrap) = (saved_at.0, saved_at.1.min(cols - 1), saved_at.1 >= cols);
         self.interrupt();
         if alt {
             self.cluster = None;
-            // (A wrap that waits is done still if the width is the one it waited at, as in xterm,
-            // and its row was not cut.)
+            // (Right-edge pending wrap stays only if width is unchanged and its row was not cut.)
             self.screen.cursor.wrap &= cols == was && self.screen.cursor.row < rows;
             (self.screen.cursor.row, self.screen.cursor.col) =
                 (self.screen.cursor.row.min(rows - 1), self.screen.cursor.col.min(cols - 1));
         } else {
             // A cursor past its row's last column is the one that waits to wrap there.
-            let cur_col = col.min(cols - 1);
-            let here = (row, cur_col, col >= cols || (cur_int && (cur_col > 0 || cols == 1)));
+            let here = (row, col.min(cols - 1), col >= cols);
             (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap) = here;
             // The character printed last is where it was in the text: what comes next may join it.
             let (at_row, at_col) = fit(last_at);
@@ -2671,8 +2669,9 @@ impl Term {
         self.screen.modes = Modes { paste, focus, ..Modes::default() };
         self.margins = Margins::full(self.screen.rows());
         self.set_h_margins(Margins::full(self.screen.cols()));
-        // (The cursor stays where it is, and is otherwise as it starts.)
+        // (Cursor stays put; below level 4, drop interior wrap: departure from xterm's ReallyReset.)
         let Cursor { row, col, wrap, .. } = self.screen.cursor;
+        let wrap = wrap && (self.level4 || col + 1 == self.screen.cols());
         self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
         (self.screen.main.saved, self.screen.alt.saved) = (Cursor::default(), Cursor::default());
     }

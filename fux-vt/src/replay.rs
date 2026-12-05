@@ -65,6 +65,9 @@ impl Term {
     /// scrolled just before the prelude's 1049 round trip. Copied off the screen, the text differs: tabs are told as
     /// moves, DEC line drawing as Unicode's, and blanks at a row's end dropped.
     pub fn replay(&self) -> Vec<u8> {
+        let mut out = String::from(PRELUDE_HEAD);
+        out.push_str(if self.level4 { "\x1b[64;1\"p" } else { "\x1b[63;1\"p" });
+        out.push_str(PRELUDE_TAIL);
         let (shown, margins, h_margins) = (self.screen.which, self.margins(), self.h_margins());
         let (cursor, buffer) = (self.screen.cursor, self.screen.buffer());
         let (grid, full) = (&buffer.grid, (0, buffer.grid.len().saturating_sub(1)));
@@ -78,7 +81,7 @@ impl Term {
             && !(saved.1 > raw_col && saved.1 >= h_margins.0 && raw_col < h_margins.0);
         let outside_h = !(h_margins.0..=h_margins.1).contains(&raw_col);
         let edge = if raw_col <= h_margins.1 { h_margins.1 + 1 } else { cols };
-        let off_edge = cursor.wrap && cursor.col < cols && raw_col > 0 && raw_col + 1 != edge;
+        let off_edge = self.level4 && cursor.wrap && cursor.col < cols && raw_col > 0 && raw_col + 1 != edge;
         let need_v = cursor.origin && buffer.saved.origin && raw_row > margins.1 && saved.0 == raw_row;
         let need_h = cursor.origin
             && buffer.saved.origin
@@ -93,9 +96,7 @@ impl Term {
             && saved == (raw_row, raw_col, true);
         let restore = need_v || need_h || need_wrap;
         let reach = (need_v && can_reach) || need_h || need_wrap;
-        let live_wide = grid.get(raw_row).and_then(|r| r.cells().get(raw_col)).is_some_and(Cell::is_wide);
-        let temp_lr = off_edge && !self.has_lr() && !live_wide;
-        let defer_decscl = !self.level4 && temp_lr;
+        let temp_lr = off_edge && !self.has_lr();
         let live_at = at(
             grid,
             cursor,
@@ -104,9 +105,6 @@ impl Term {
             if temp_lr { raw_col } else { h_margins.1 },
             need_wrap,
         );
-        let mut out = String::from(PRELUDE_HEAD);
-        out.push_str(if self.level4 || defer_decscl { "\x1b[64;1\"p" } else { "\x1b[63;1\"p" });
-        out.push_str(PRELUDE_TAIL);
         for which in [Some(Which::Main), (shown == Which::Alt).then_some(Which::Alt)].into_iter().flatten() {
             let buffer = if which == Which::Alt { &self.screen.alt } else { &self.screen.main };
             if which == Which::Alt {
@@ -115,9 +113,7 @@ impl Term {
                 out.push_str("\x1b8\x1b[?1049h");
             }
             let grid = &buffer.grid;
-            if !defer_decscl {
-                save_cursor(buffer.saved, (grid.len(), grid.cols()), self.level4, &mut out);
-            }
+            save_cursor(buffer.saved, (grid.len(), grid.cols()), self.level4, &mut out);
             let wait = (which == shown && live_at.2 && live_at.1 + 1 == grid.cols()).then_some(live_at.0);
             paint(grid, wait, &self.screen.links, &mut out);
             // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
@@ -136,9 +132,7 @@ impl Term {
         for (n, name) in names.take(if same { 1 } else { 2 }) {
             let _ = write!(out, "\x1b]{};{name}\x1b\\", if same { "0" } else { n });
         }
-        if !defer_decscl {
-            let _ = write!(out, "\x1b[{};{}r", margins.0 + 1, margins.1 + 1);
-        }
+        let _ = write!(out, "\x1b[{};{}r", margins.0 + 1, margins.1 + 1);
         let place_h = if temp_lr {
             let _ = write!(out, "\x1b[?69h\x1b[1;{}s", raw_col + 1);
             (0, raw_col)
@@ -160,23 +154,7 @@ impl Term {
             &self.screen.links,
             &mut out,
         );
-        if defer_decscl {
-            out.push_str("\x1b[63;1\"p");
-            let saved_here = !buffer.saved.origin
-                && (
-                    buffer.saved.row.min(full.1),
-                    buffer.saved.col.min(full_cols.1),
-                    buffer.saved.wrap && buffer.saved.col < cols,
-                ) == (raw_row, raw_col, true);
-            if saved_here {
-                cursor_pen(buffer.saved, &mut out);
-                out.push_str("\x1b7");
-                if margins != full {
-                    let _ = write!(out, "\x1b[{};{}r\x1b8", margins.0 + 1, margins.1 + 1);
-                }
-            }
-            cursor_pen(cursor, &mut out);
-        } else if temp_lr {
+        if temp_lr {
             out.push_str("\x1b[?69l");
             if self.screen.declrmm {
                 out.push_str("\x1b[?69h");
@@ -448,8 +426,9 @@ fn save_cursor(cursor: Cursor, (rows, cols): (usize, usize), level4: bool, out: 
     if waits {
         out.push_str("\x0f\x1b(B ");
     }
-    cursor_pen(cursor, out);
-    out.push_str("\x1b7");
+    cursor.style.sgr(out);
+    let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);
+    let _ = write!(out, "\x1b({g0}\x1b){g1}{}\x1b7", if set { '\x0e' } else { '\x0f' });
     if interior {
         out.push_str("\x1b[?69l");
     }
@@ -511,11 +490,6 @@ fn place(
             }
         }
     }
-    cursor_pen(cursor, out);
-}
-
-/// Emits `cursor`'s pen, character sets and shift.
-fn cursor_pen(cursor: Cursor, out: &mut String) {
     cursor.style.sgr(out);
     let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);
     let _ = write!(out, "\x1b({g0}\x1b){g1}{}", if set { '\x0e' } else { '\x0f' });

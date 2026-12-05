@@ -2870,21 +2870,23 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     t.resize(8, 4, None);
     assert_eq!(t.h_margins(), (0, 7));
     assert!(t.lines().2, "every wide character has both halves after resize");
-    // Pending wrap at a former interior right margin is kept across ?69l, DECSTR, and resize (xterm do_wrap).
+    // Pending wrap at a former interior right margin is kept across ?69l and DECSTR (level 4),
+    // but dropped on DECSCL below level 4 (departure from xterm ReallyReset) and on resize.
     let w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69lX");
     assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
     let d = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[!pY");
     assert_eq!((d.shown().cell_at(0, 6).unwrap().text, d.shown().cell_at(1, 0).unwrap().text), ("A", "Y"));
-    let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
-    r.resize(10, 5, None);
-    assert_eq!((r.shown().cursor().col(), r.shown().cursor().waits_to_wrap()), (6, true));
-    r.feed(b"Z");
-    assert_eq!((r.shown().cell_at(0, 6).unwrap().text, r.shown().cell_at(1, 0).unwrap().text), ("e", "Z"));
-    let mut rw = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
-    rw.resize(12, 4, None);
-    assert_eq!((rw.shown().cursor().col(), rw.shown().cursor().waits_to_wrap()), (6, true));
-    rw.feed(b"Z");
-    assert_eq!((rw.shown().cell_at(0, 6).unwrap().text, rw.shown().cell_at(1, 0).unwrap().text), ("e", "Z"));
+    let l3 = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"pX");
+    assert_eq!((l3.shown().cell_at(0, 6).unwrap().text, l3.shown().cell_at(1, 0).unwrap().text), ("X", " "));
+    let l3e = term(10, 4, "\x1b[1;10HA\x1b[63\"pX");
+    assert_eq!((l3e.shown().cell_at(0, 9).unwrap().text, l3e.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    for (cols, rows) in [(10, 5), (12, 4)] {
+        let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7");
+        r.resize(cols, rows, None);
+        assert!(!r.shown().cursor().waits_to_wrap() && !r.saved(false).waits_to_wrap());
+        r.feed(b"Z");
+        assert_eq!((r.shown().cell_at(0, 6).unwrap().text, r.shown().cell_at(1, 0).unwrap().text), ("Z", " "));
+    }
     let mut edge = term(6, 3, "\x1b[?69h\x1b[2;6s\x1b[1;2Habcde\x1b[?69l");
     assert!(edge.shown().cursor().waits_to_wrap());
     edge.feed(b"W");
@@ -2988,22 +2990,28 @@ fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
     l3.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
     l4_dst.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
     assert_eq!((l3.shown().cell_at(0, 0).unwrap().text, l4_dst.shown().cell_at(0, 0).unwrap().text), ("X", "X"));
-    // Interior pending wrap survives DECSCL lowering to level 3, and replay preserves wrap, pen, modes, and level 3.
-    for seq in [
-        "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p",
-        "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63;1\"p\x1b[31m\x1b[?25l\x1b7\x1b[2;3r\x1b8",
-    ] {
-        let mut l3w = term(10, 4, seq);
-        let mut dst = Term::new(10, 4);
-        dst.feed(&l3w.replay());
-        assert_eq!(
-            (dst.level4, dst.margins(), dst.screen.cursor_shown, dst.screen.cursor.style),
-            (false, l3w.margins(), l3w.screen.cursor_shown, l3w.screen.cursor.style)
-        );
-        l3w.feed(b"X");
-        dst.feed(b"X");
-        assert_eq!((l3w.shown().cell_at(0, 6).unwrap().text, l3w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
-        assert_eq!((dst.shown().cell_at(0, 6).unwrap().text, dst.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    // DECSCL < 4 and resize drop interior wrap: alt-screen ?1049h/?1049l + CSI 6n, wide DECRC, and resize(6,4) agree across replay.
+    let (mut alt, mut alt_dst) = (term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p\x1b[?1049h"), Term::new(10, 4));
+    alt_dst.feed(&alt.replay());
+    for t in [&mut alt, &mut alt_dst] {
+        t.feed(b"X");
+        assert_eq!((t.shown().cell_at(0, 6).unwrap().text, t.shown().cell_at(1, 0).unwrap().text), ("X", " "));
+        t.feed(b"\x1b[?1049l\x1b[6n");
+    }
+    assert_eq!((alt.take(0).reply, alt_dst.take(0).reply), (b"\x1b[1;7R".to_vec(), b"\x1b[1;7R".to_vec()));
+    let (mut wide, mut wide_dst) =
+        (term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p\x1b7\x1b[1;7H\u{754c}\x1b8"), Term::new(10, 4));
+    wide_dst.feed(&wide.replay());
+    for t in [&mut wide, &mut wide_dst] {
+        t.feed(b"X");
+        assert_eq!((t.shown().cell_at(0, 6).unwrap().text, t.shown().cell_at(1, 0).unwrap().text), ("X", " "));
+    }
+    let (mut nrw, mut nrw_dst) = (term(10, 4, "\x1b[?69h\x1b[1;7s\x1b[1;1Habcdefg"), Term::new(6, 4));
+    nrw.resize(6, 4, None);
+    nrw_dst.feed(&nrw.replay());
+    for t in [&mut nrw, &mut nrw_dst] {
+        t.feed(b"Z");
+        assert_eq!((t.shown().cell_at(1, 0).unwrap().text, t.shown().cell_at(2, 0).unwrap().text), ("Z", " "));
     }
     // Cursor saved in origin mode before margins were set and restored outside them is not clamped by replay.
     let mut pre = term(10, 4, "\x1b[?6h\x1b[1;2H\x1b7\x1b[?69h\x1b[4;8s\x1b8");
