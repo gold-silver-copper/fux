@@ -779,7 +779,7 @@ takes a desktop's number removes the desktop's socket when it ends).
 <!-- referee:departures -->
 | Cases | Differs from | In | What fux does, and why |
 | --- | --- | --- | --- |
-| `terminfo/smglp`, `terminfo/smglr`, `terminfo/smgrp` | old, xterm | text, cursor | No left and right margins: `CSI ? 69 h` is ignored and `CSI s` always saves the cursor. Nothing in the corpus's sessions sets them |
+| `terminfo/smglp`, `terminfo/smglr`, `terminfo/smgrp` | tmux | text, cursor | Left and right margins (`CSI ? 69 h`, then `CSI Pl ; Pr s`) as DEC STD 070 and xterm keep them; tmux has none: it takes `CSI s` for a cursor save and prints across the whole row |
 | `terminfo/mc5+mc4` | xterm | text, cursor | No printer: the printer codes are ignored and the text between them is shown; xterm sends that text to its printer |
 | `terminfo/meml+memu` | xterm | text | No memory lock (`ESC l`, `ESC m`): xterm keeps the rows above the cursor from scrolling |
 | `controls/newline-mode` | old, xterm | text, cursor | No line feed/new line mode (`CSI 20 h`): a line feed never returns to the first column |
