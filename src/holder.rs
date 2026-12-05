@@ -66,8 +66,6 @@ pub(crate) struct Holder {
     /// History taken from the emulator and not yet in `history`, in order: while there is any, no
     /// more is taken and no round ends well.
     owed: Vec<u8>,
-    /// The program's number, which leads its own process group: what `kill SIGNAL` is sent to.
-    program: i32,
 }
 
 /// Keeps the pane whose directory is the working directory until its program
@@ -221,13 +219,12 @@ impl Holder {
             ctl_line: Vec::new(),
             logged: 0,
             owed: Vec::new(),
-            program: 0,
         }
     }
 
     /// The birth of a pane: the FIFOs, `generation` 1, `holder` and `run`, which commits it; then the program
-    /// is started, its number written to `pid`, and the pane kept until the program ends.
-    fn start(&mut self, mut program: Command) -> Result<(), Failed> {
+    /// is started, its number written to `pid`, and the pane kept until it ends or goes: the holder's end.
+    fn start(mut self, mut program: Command) -> Result<(), Failed> {
         // Which run this is: 128 bits that no other run has, written once and in no round.
         let run = || {
             let mut bits = [0; 16];
@@ -255,10 +252,15 @@ impl Holder {
                 return Err(Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy())));
             }
         };
-        self.program = child.id().cast_signed();
+        // The program's number, which leads its own process group: what `kill SIGNAL` is sent to. (A pid_t
+        // always fits; one that did not could not be signalled, so the program is not kept.)
+        let Ok(pid) = i32::try_from(child.id()) else {
+            let _ = child.kill().and_then(|()| child.wait());
+            return Err(format!("the program's number {} is out of range", child.id()).into());
+        };
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
-        if let Err(e) = replace("pid", format!("{}\n", self.program).as_bytes()) {
+        if let Err(e) = replace("pid", format!("{pid}\n").as_bytes()) {
             self.log(&format!("the program runs, but its `pid` could not be written: {e}"));
         }
         let waiter = std::thread::Builder::new().spawn(move || {
@@ -272,10 +274,11 @@ impl Holder {
             let _ = end_writer.write_all(state.as_bytes());
         });
         waiter.map_err(|e| format!("cannot start a thread: {e}"))?;
-        Ok(self.run(&input, &ctl, &mut ended)?)
+        Ok(self.run(pid, &input, &ctl, &mut ended)?)
     }
 
-    fn run(&mut self, input: &File, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
+    /// Keeps the pane of the program `pid` until it ends, or the pane is closed: either is the holder's end.
+    fn run(mut self, pid: i32, input: &File, ctl: &File, ended: &mut PipeReader) -> Result<(), String> {
         // The program runs (it may have removed its folder already): what cannot be written is logged.
         if let Err(e) = self.publish(None) {
             self.log(&format!("cannot write the pane's files: {e}"));
@@ -331,13 +334,7 @@ impl Holder {
             if ended_now != 0 {
                 let mut state = String::new();
                 let _ = ended.read_to_string(&mut state);
-                // What the program wrote last is still in the pty: read it, up to 4 MiB.
-                self.drain(4 << 20);
-                self.pty = None;
-                // (What cannot be written of the last screen is said in the log.)
-                if let Err(e) = self.publish(Some(&state)) {
-                    self.log(&format!("cannot write the last screen (the program {state}): {e}"));
-                }
+                self.end(&state);
                 return Ok(());
             }
             // `ctl` is the sentinel: a holder that finds it gone (the pane closed, its folder removed) leaves
@@ -357,7 +354,7 @@ impl Holder {
                         Some(line) if line.trim().is_empty() => {}
                         Some(line) => {
                             pace.dirty.get_or_insert_with(Instant::now);
-                            self.command(&line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
+                            self.command(pid, &line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
                         }
                     }
                 }
@@ -375,6 +372,18 @@ impl Holder {
                 let n = master.write(waiting).unwrap_or(0);
                 waiting.drain(..n.min(waiting.len()));
             }
+        }
+    }
+
+    /// The program ended (`state`): the last round, which takes the FIFOs away. It takes the holder, so
+    /// nothing is done after it.
+    fn end(mut self, state: &str) {
+        // What the program wrote last is still in the pty: read it, up to 4 MiB.
+        self.drain(4 << 20);
+        self.pty = None;
+        // (What cannot be written of the last screen is said in the log.)
+        if let Err(e) = self.publish(Some(state)) {
+            self.log(&format!("cannot write the last screen (the program {state}): {e}"));
         }
     }
 
@@ -405,7 +414,8 @@ impl Holder {
         let buffer = buffer.get_mut(..(*left).min(buffer.len())).unwrap_or_default();
         let Some(n @ 1..) = self.pty.as_ref().and_then(|(m, _)| (&*m).read(buffer).ok()) else { return false };
         self.term.feed(buffer.get(..n).unwrap_or(&[]));
-        self.collect(READ_BUDGET);
+        // (Past answers, refusals and history, an `Out` taken with `over` above 0 has nothing: so too below.)
+        let _ = self.collect(READ_BUDGET);
         *left = left.saturating_sub(n);
         true
     }
@@ -441,7 +451,7 @@ impl Holder {
         out
     }
 
-    fn command(&mut self, line: &str) -> Result<(), String> {
+    fn command(&mut self, pid: i32, line: &str) -> Result<(), String> {
         match line.parse::<Ctl>()? {
             // Anyone may have something noticed, as a program's own notice.
             Ctl::Notify(text) => self.term.notice(&text),
@@ -453,7 +463,7 @@ impl Holder {
             }
             // A signal goes to the group the program leads. (The holder has not seen it end: while any
             // member of the group lives its number is not given out again.)
-            Ctl::Kill(Some(signal)) => return sys::signal_to(-self.program, signal).map_err(|e| e.to_string()),
+            Ctl::Kill(Some(signal)) => return sys::signal_to(-pid, signal).map_err(|e| e.to_string()),
             Ctl::Resize { cols, rows, cell } => {
                 // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
                 let cell = cell.map(|CellPx { w, h }| CellPx { w: w.min(u16::MAX / cols), h: h.min(u16::MAX / rows) });
@@ -470,7 +480,7 @@ impl Holder {
             // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
             Ctl::Colours(colours) => self.term.tell_colours(colours),
         }
-        self.collect(READ_BUDGET);
+        let _ = self.collect(READ_BUDGET);
         Ok(())
     }
 

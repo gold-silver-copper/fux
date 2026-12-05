@@ -1864,7 +1864,7 @@ fn what_a_row_keeps_of_a_character_is_decided_before_anything_moves() {
         [(40, astra, false), (35, format!("\x1b[2G{sol}"), false), (35, format!("\x1b[4G{sol}"), true)]
     {
         let mut term = term(cols, 2, &start);
-        term.take(0);
+        let _ = term.take(0); // (Cleared: `full` sees only what is refused after.)
         let before = row(&term, 0);
         term.feed("\u{fe0f}".as_bytes());
         assert_eq!(full(&mut term), !fits, "{cols} {}", &start[..6]);
@@ -1892,7 +1892,7 @@ fn what_a_row_keeps_of_a_character_is_decided_before_anything_moves() {
     // A mark after a character cut by a resize stays on its own: the cut lost bytes, the tail
     // that became a blank gained one (sol).
     let mut joined = term(16, 4, &format!("{}{heart}\u{fe0f}x\x1b]133;A\x07y", c.repeat(32)));
-    joined.take(0);
+    let _ = joined.take(0); // (Cleared: `full` sees only what is refused after.)
     joined.resize(34, 4, None);
     assert!(full(&mut joined));
     assert_eq!((at(&joined, 0, 32), at(&joined, 0, 33)), (one(heart), one(" ")));
@@ -1977,7 +1977,7 @@ fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
     let c = format!("\u{e9}{}", "\u{301}".repeat(63));
     let mut joined = Term::new(16, 4);
     joined.feed(format!("{}x\x1b]133;A\x07y", c.repeat(33)).as_bytes());
-    joined.take(0);
+    let _ = joined.take(0); // (Cleared: the check below sees only what the resize refused.)
     joined.resize(33, 4, None);
     let row = &joined.screen.main.grid[0];
     let texts: Vec<&str> = row.cells().iter().map(|cell| row.str(cell)).collect();

@@ -411,6 +411,7 @@ impl Tail {
 
 /// What the emulator produces besides the screen, for the holder to take: history when enough waits, or all at once.
 #[derive(Default)]
+#[must_use = "it has the program's answers, which are lost when it is dropped"]
 pub struct Out {
     /// Answers to the program's queries, to be written to it.
     pub reply: Vec<u8>,
