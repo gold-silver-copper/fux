@@ -483,6 +483,192 @@ fn a_round_of_writing_comes_40_times_a_second_under_output_and_up_to_125_times_w
 }
 
 #[test]
+fn the_holders_loop_looks_every_2_s_refills_25_ms_after_the_last_fill_and_writes_rounds_when_due() {
+    use crate::holder::{Pace, Tick};
+    use std::time::{Duration, Instant};
+    let (t, ms) = (Instant::now(), Duration::from_millis);
+    let (mut pace, at) = (Pace::new([t; 4]), |n: u64| t + ms(n));
+    let whole = pace.budget;
+    // Nothing to do: a wait for the look, 2 s on; then the look, and the next 2 s on.
+    assert_eq!(pace.next(at(0), false), Tick::Wait(2000));
+    assert_eq!((pace.next(at(2000), false), pace.next(at(2000), false)), (Tick::Look, Tick::Wait(2000)));
+    // A budget read out is whole again 25 ms after the last time it was (at once, past that).
+    pace.budget = 0;
+    assert_eq!((pace.next(at(2000), false), pace.budget), (Tick::Wait(0), whole));
+    pace.budget = 0;
+    assert_eq!((pace.next(at(2010), false), pace.budget), (Tick::Wait(15), 0));
+    assert_eq!((pace.next(at(2025), false), pace.budget), (Tick::Wait(0), whole));
+    // A change is written 25 ms after the last round (at once, past that), or 8 ms once the program went quiet.
+    pace.dirty = Some(at(2030));
+    assert_eq!(pace.next(at(2030), false), Tick::Round);
+    pace.published(at(2030));
+    (pace.dirty, pace.heard, pace.budget) = (Some(at(2031)), at(2031), 1);
+    assert_eq!((pace.next(at(2031), false), pace.next(at(2038), false)), (Tick::Wait(7), Tick::Round));
+    // Written, nothing is due but the look; a program that draws is shown half a second after a change.
+    pace.published(at(2038));
+    assert_eq!((pace.next(at(2038), false), pace.budget), (Tick::Wait(1962), whole));
+    pace.dirty = Some(at(2040));
+    assert_eq!((pace.next(at(2040), true), pace.next(at(2540), true)), (Tick::Wait(500), Tick::Round));
+}
+
+/// A pane's directory as a map, where `fail` in 1000 writes fail (a history append or `alt` removal part way), and
+/// `ops` has each, with whether it was done; `refuse` fails the next write of that name. Changes come while
+/// `generation` is odd; `shown` turns to a whole alt.
+pub(crate) struct Fake {
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    rng: input_prop::Rng,
+    fail: usize,
+    refuse: Option<&'static str>,
+    ops: Vec<(String, bool)>,
+}
+
+impl Fake {
+    fn new(seed: u64, fail: usize) -> Self {
+        let files = ["main", "in", "ctl"].map(|name| (name.to_string(), Vec::new())).into();
+        Fake { files, rng: input_prop::Rng(!seed), fail, refuse: None, ops: Vec::new() }
+    }
+
+    fn generation(&self) -> u64 {
+        self.files.get("generation").map_or(0, |n| String::from_utf8_lossy(n).trim().parse().unwrap())
+    }
+
+    fn op(&mut self, name: &str) -> std::io::Result<()> {
+        assert!(name == "generation" || self.generation() % 2 == 1, "{name} written while generation is even");
+        let ok = self.refuse.take_if(|refused| *refused == name).is_none() && self.rng.pick(1000) >= self.fail;
+        self.ops.push((name.into(), ok));
+        if ok { Ok(()) } else { Err(std::io::Error::other("no room")) }
+    }
+
+    pub(crate) fn put(&mut self, name: &str, bytes: Option<&[u8]>) -> std::io::Result<()> {
+        let done = self.op(name);
+        let alt = |file: &String| file.starts_with("alt/");
+        match (name, bytes) {
+            ("alt", None) if done.is_err() => self.files.retain(|file, _| !alt(file) || self.rng.bool()),
+            _ if done.is_err() => {}
+            ("alt", None) => self.files.retain(|file, _| file != "alt" && !alt(file)),
+            ("shown", Some(b"alt")) if !crate::holder::ALT.iter().all(|f| self.files.contains_key(*f)) => {
+                panic!("shown turned to an alt not whole")
+            }
+            ("history" | "main" | "alt", Some(_)) => _ = self.files.entry(name.into()).or_default(),
+            (_, Some(bytes)) => _ = self.files.insert(name.into(), bytes.to_vec()),
+            (_, None) => _ = self.files.remove(name),
+        }
+        done
+    }
+
+    pub(crate) fn append(&mut self, text: &[u8]) -> (usize, std::io::Result<()>) {
+        let done = self.op("history+");
+        let n = if done.is_ok() { text.len() } else { self.rng.pick(text.len().max(1)) };
+        self.files.entry("history".into()).or_default().extend_from_slice(&text[..n]);
+        (n, done)
+    }
+}
+
+#[test]
+fn a_round_writes_history_first_fills_alt_before_shown_turns_to_it_and_state_and_generation_last() {
+    let mut holder = crate::holder::Holder::new(Term::new(12, 3));
+    holder.fake = Some(Fake::new(0, 0));
+    let mut round = |bytes: &[u8], ended, names: &[&str]| {
+        holder.term.feed(bytes);
+        holder.fake.as_mut().unwrap().ops.clear();
+        holder.publish(ended).unwrap();
+        let ops: Vec<_> = holder.fake.as_ref().unwrap().ops.iter().map(|(op, _)| op.clone()).collect();
+        assert_eq!(ops, names);
+    };
+    let pane = ["generation", "title", "marks", "marks.dropped", "size", "modes", "history"];
+    let main = ["main/lines", "main/screen", "main/screen.styled", "main/cursor"];
+    let alt = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor", "shown", "clipboard", "state"];
+    let first = [&pane[..], &main, &alt, &["generation"]].concat();
+    round(b"\x1b[?1049h\x1b[Hthere\x1b]52;c;aGk=\x07", None, &first);
+    let last = ["shown", "alt", "cwd", "notice", "state", "in", "ctl", "generation"];
+    let last = [&["generation", "history+"][..], &main, &last].concat();
+    round(b"\x1b[?1049l1\r\n2\r\n3\r\n4\r\n\x1b]7;file:///tmp\x07\x1b]9;hi\x07", Some("exited 3"), &last);
+}
+
+#[test]
+fn a_round_whose_writes_fail_still_tries_state_keeps_the_fifos_and_leaves_generation_odd_on_every_seed() {
+    // A holder fed output, whose writes fail at random, ended after 40 rounds: a round ends well (`generation`
+    // even) when every write did, history's last try too; after a failed write only `state`, tried in every
+    // round it changed; the FIFOs go after all else; `history` is a start of the emulator's, all of it when well.
+    let pieces = concat!(
+        "one line\r\n|two\r\nthree\r\n|\x1b[?1049h\x1b[Hthere|\x1b[?1049l|\x1b]0;a title\x07|\x1b]52;c;aGk=\x07|",
+        "\x1b]7;file://localhost/tmp/x\x07|\x1b]7;file://elsewhere.invalid/y\x07|\x1b]9;hi\x07",
+    );
+    let pieces: Vec<&[u8]> = pieces.split('|').map(str::as_bytes).collect();
+    // A title whose removal failed, gone meanwhile, is written again when the program sets it back.
+    let mut holder = crate::holder::Holder::new(Term::new(12, 3));
+    holder.fake = Some(Fake::new(0, 0));
+    holder.term.feed(b"\x1b]0;A\x07");
+    holder.publish(None).unwrap();
+    holder.fake.as_mut().unwrap().refuse = Some("title");
+    holder.term.feed(b"\x1b]0;\x07");
+    assert!(holder.publish(None).is_err());
+    holder.fake.as_mut().unwrap().files.remove("title");
+    holder.term.feed(b"\x1b]0;A\x07");
+    let (done, fake) = (holder.publish(None).is_ok(), holder.fake.as_ref().unwrap());
+    assert!(done && fake.files.get("title").is_some_and(|title| title == b"A\n"), "{:?}", fake.ops);
+    let mut tried = 0;
+    for seed in 0..256 {
+        println!("seed={seed}");
+        let mut rng = input_prop::Rng(seed);
+        let mut holder = crate::holder::Holder::new(Term::new(12, 3));
+        // (Every seed's first `main/screen` fails: a round that ends well after it has the screen as it is.)
+        let fake = Fake { refuse: Some("main/screen"), ..Fake::new(seed, [0, 50, 200, 500][rng.pick(4)]) };
+        holder.fake = Some(fake);
+        let (mut twin, mut history) = (Term::new(12, 3), Vec::new());
+        for round in 0..60 {
+            for piece in (0..rng.pick(4)).map(|_| *rng.choose(&pieces)).filter(|_| round < 40) {
+                holder.term.feed(piece);
+                twin.feed(piece);
+                history.extend_from_slice(twin.take(0).history.as_bytes());
+            }
+            let ended = (round >= 40).then_some("exited 3");
+            let fake = holder.fake.as_mut().unwrap();
+            fake.fail = if round == 59 { 0 } else { fake.fail };
+            let (was, state) = (fake.generation(), fake.files.get("state").cloned());
+            fake.ops.clear();
+            let result = holder.publish(ended);
+            let (fake, done) = (holder.fake.as_ref().unwrap(), result.is_ok());
+            let ops = &fake.ops;
+            if was % 2 == 0 && !ops[0].1 {
+                assert!(!done && fake.generation() == was && ops.len() == 1 && ops[0].0 == "generation", "{ops:?}");
+                continue;
+            }
+            // (A history append that failed counts when no later one in the round wrote the rest.)
+            let fine = |ops: &[(String, bool)]| {
+                let last = ops.iter().rev().find(|(name, _)| name == "history+");
+                ops.iter().all(|(name, ok)| *ok || name == "history+") && last.is_none_or(|(_, ok)| *ok)
+            };
+            assert_eq!((done, fake.generation() % 2 == 0), (fine(ops), fine(ops)), "{ops:?} {result:?}");
+            if let Some(at) = ops.iter().position(|(name, ok)| !ok && name != "history+") {
+                assert!(ops[at + 1..].iter().all(|(name, _)| name == "state"), "{ops:?}");
+            }
+            let stated = ops.iter().position(|(name, _)| name == "state");
+            if state != Some(format!("{}\n", ended.unwrap_or("hungup")).into_bytes()) {
+                tried += usize::from(!fine(&ops[..stated.expect("state is tried")]));
+            }
+            for (at, _) in ops.iter().enumerate().filter(|(_, (name, _))| name == "in" || name == "ctl") {
+                assert!(ended.is_some() && fine(&ops[..at]), "the FIFOs went in {ops:?}");
+            }
+            let written = fake.files.get("history").cloned().unwrap_or_default();
+            assert!(history.starts_with(&written) && (!done || written == history), "history: {written:?}");
+            let screen = |alt| files::render(&holder.term, alt).map(|files| files.screen.into_bytes());
+            let (main, alt, file) = (screen(false), screen(true), |name: &str| fake.files.get(name));
+            let shown = Some(if alt.is_some() { &b"alt"[..] } else { b"main" });
+            let agree = file("main/screen") == main.as_ref() && file("alt/screen") == alt.as_ref();
+            assert!(!done || (agree && file("shown").map(Vec::as_slice) == shown), "the screens: {ops:?}");
+            if ended.is_some() && done {
+                assert!(!fake.files.contains_key("in") && !fake.files.contains_key("ctl"));
+                break;
+            }
+            assert!(round < 59, "the last round never ended well");
+        }
+    }
+    // (The seeds reach rounds that try `state` after a write that failed.)
+    assert!(tried > 20, "{tried}");
+}
+
+#[test]
 fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_once() {
     // 17 MiB of one line, given to the holder whole: it is ended after 8 MiB of it, and after 8 MiB
     // of what follows, before a character rather than in it (`é` would straddle 16 MiB).
@@ -533,21 +719,21 @@ mod input_prop {
     use std::io::{self, Read};
     use std::{path::PathBuf, sync::atomic, sync::mpsc, time::Duration, time::Instant};
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(super) fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-        fn pick(&mut self, n: usize) -> usize {
+        pub(super) fn pick(&mut self, n: usize) -> usize {
             (self.next() as usize) % n
         }
-        fn bool(&mut self) -> bool {
+        pub(super) fn bool(&mut self) -> bool {
             self.next() & 1 == 1
         }
-        fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        pub(super) fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
             &items[self.pick(items.len())]
         }
     }
