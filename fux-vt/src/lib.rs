@@ -928,32 +928,25 @@ impl Term {
         self.h_margins.get()
     }
 
-    #[inline]
     fn set_h_margins(&mut self, margins: Margins) {
         self.h_margins = margins;
         self.lr = margins != Margins::full(self.screen.cols());
     }
 
-    #[inline]
     fn in_lr(&self, col: usize) -> bool {
         !self.lr || self.in_lr_slow(col)
     }
 
-    #[cold]
-    #[inline(never)]
     fn in_lr_slow(&self, col: usize) -> bool {
         let (left, right) = self.h_margins();
         (left..=right).contains(&col)
     }
 
     /// Exclusive right column limit for printing from `col`: right margin + 1 unless already past it.
-    #[inline]
     fn print_limit(&self, col: usize) -> usize {
         if self.lr { self.print_limit_lr(col) } else { self.screen.cols() }
     }
 
-    #[cold]
-    #[inline(never)]
     fn print_limit_lr(&self, col: usize) -> usize {
         let right = self.h_margins().1;
         if col <= right { right + 1 } else { self.screen.cols() }
@@ -1369,8 +1362,6 @@ impl Term {
 
     /// Scrolls columns `left..=right` of rows `from..=bottom` up (`up`) or down by `n`,
     /// repairing wide characters straddling either margin; nothing goes to history.
-    #[cold]
-    #[inline(never)]
     fn scroll_lr(&mut self, from: usize, n: usize, up: bool) {
         let (bottom, (left, right)) = (self.margins().1, self.h_margins());
         if from > bottom {
@@ -1398,8 +1389,6 @@ impl Term {
     }
 
     /// IL/DL while left and right margins are narrowed: scrolls inside the margins if `col` is within them.
-    #[cold]
-    #[inline(never)]
     fn edit_lines_lr(&mut self, row: usize, col: usize, n: usize, insert: bool) {
         if self.in_lr_slow(col) {
             self.scroll_lr(row, n, !insert);
@@ -1445,22 +1434,15 @@ impl Term {
         self.screen.cursor.wrap = false;
     }
 
-    #[inline]
     fn carriage_return(&mut self) {
         if self.lr {
-            self.carriage_return_lr();
+            let left = self.h_margins().0;
+            let to = if self.screen.cursor.origin || self.screen.cursor.col >= left { left } else { 0 };
+            self.move_to_col(to);
         } else {
             self.screen.cursor.col = 0;
             self.screen.cursor.wrap = false;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn carriage_return_lr(&mut self) {
-        let left = self.h_margins().0;
-        let to = if self.screen.cursor.origin || self.screen.cursor.col >= left { left } else { 0 };
-        self.move_to_col(to);
     }
 
     /// Forgets the character printed last if its cell is one of `cells`, in reading order.
@@ -1551,7 +1533,6 @@ impl Term {
     /// end (and the first half of a wide character cut there). Its text cut, the log says so.
     /// (Only a character of more than one part can lose any, and few are: one printed alone is
     /// not asked about.)
-    #[cold]
     fn kept<'t>(&mut self, row: usize, col: usize, text: &'t str, wide: bool, has: Option<usize>) -> (&'t str, bool) {
         let (limit, in_lr) = (self.h_margins().1 + 1, self.in_lr(col));
         let grid = &self.screen.buffer().grid;
@@ -1573,19 +1554,12 @@ impl Term {
 
     /// Puts a character at the cursor, on the next row if this one has no room, and moves on. In insert
     /// mode it puts in the columns it takes but the `has` it has there already (none, where it wraps).
-    #[inline]
     fn place(&mut self, text: &str, pen: (Style, u16), wide: bool, has: usize) {
         if self.lr {
-            self.place_lr(text, pen, wide, has);
+            self.place_as::<true>(text, pen, wide, has);
         } else {
             self.place_as::<false>(text, pen, wide, has);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn place_lr(&mut self, text: &str, pen: (Style, u16), wide: bool, has: usize) {
-        self.place_as::<true>(text, pen, wide, has);
     }
 
     fn place_as<const LR: bool>(&mut self, text: &str, pen: (Style, u16), wide: bool, mut has: usize) {
@@ -1696,7 +1670,6 @@ impl Term {
     }
 
     /// Takes back the links that no cell has (nor the one the character printed last would give back).
-    #[cold]
     fn sweep(&mut self) {
         let mut used = vec![false; LINKS_MAX + 1];
         let under = self.cluster.and_then(|last| last.at).map(|(.., cell)| cell);
@@ -1934,19 +1907,12 @@ impl Term {
 
     /// Prints `run`, printable ASCII after a character printed, as `print` of each byte would:
     /// what goes on the cursor's row is written at once.
-    #[inline]
     fn print_run(&mut self, run: &[u8]) {
         if self.lr {
-            self.print_run_lr(run);
+            self.print_run_as::<true>(run);
         } else {
             self.print_run_as::<false>(run);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn print_run_lr(&mut self, run: &[u8]) {
-        self.print_run_as::<true>(run);
     }
 
     fn print_run_as<const LR: bool>(&mut self, mut run: &[u8]) {
@@ -2111,8 +2077,6 @@ impl Term {
 
     /// DECBI (`ESC 6`) and DECFI (`ESC 9`): move a column back or forward, or shift the columns
     /// between the margins across the scrolling region when at the margin it would cross.
-    #[cold]
-    #[inline(never)]
     fn index_column(&mut self, forward: bool) {
         self.screen.cursor.wrap = false;
         let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
@@ -2130,8 +2094,6 @@ impl Term {
     }
 
     /// Shifts columns `from..=right` of every row in the scrolling region `n` columns right (`on`) or left.
-    #[cold]
-    #[inline(never)]
     fn shift_columns(&mut self, from: usize, n: usize, on: bool) {
         let ((top, bottom), end) = (self.margins(), self.h_margins().1 + 1);
         for y in top..=bottom {
@@ -2139,8 +2101,6 @@ impl Term {
         }
     }
 
-    #[cold]
-    #[inline(never)]
     fn set_lr_margins(&mut self, left_1: usize) {
         let cols = self.screen.cols();
         if let Some(margins) = Margins::new(left_1 - 1, self.arg(1, cols).min(cols) - 1, cols) {
@@ -2759,8 +2719,6 @@ impl Term {
     /// character), as xterm's `xtermParseRect` reads them (screen.c:2633): 0 or none is the first or last row or
     /// column; in origin mode counted from the margins' corner and within them, else within the screen; empty, the
     /// function is ignored. The cursor stays, and every row goes on from the one above as it did.
-    #[cold]
-    #[inline(never)]
     fn area(&mut self, last: u8) {
         let ((top, bottom), (left, right)) = match self.screen.cursor.origin {
             true => (self.margins(), self.h_margins()),
@@ -2834,8 +2792,6 @@ impl Term {
         (t..=b).for_each(|y| self.grid().each(y, l..r + 1, &mut each));
     }
 
-    #[cold]
-    #[inline(never)]
     fn report_cursor(&mut self, extended: bool) {
         let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
         let (r, c) = if self.screen.cursor.origin {
@@ -2852,8 +2808,6 @@ impl Term {
     /// does (charproc.c:4645-4736): no printer (15), keys unlocked (25), a North American keyboard, ready, an
     /// LK201 (26), no locator and its type unknown (55, 56), no room for macros (DECMSR, 62) and their
     /// checksum (DECCKSR, 63), no errors on the line (75), no sessions (85).
-    #[cold]
-    #[inline(never)]
     fn report_status(&mut self) {
         let level = self.level;
         let answer = match self.arg(0, 0) {
@@ -2883,8 +2837,6 @@ impl Term {
     /// for; a screen comes back neither cleared nor with the cursor moved; 1048 saves or restores the cursor; and a
     /// kept mode never put aside comes back reset (xterm's save_modes start zeroed and keep no "was saved" bit).
     /// What DECSET or DECRST is to set it to, if anything (so `private_mode` has one caller, inlined in `csi`).
-    #[cold]
-    #[inline(never)]
     fn saved_mode(&mut self, mode: usize, restore: bool) -> Option<bool> {
         let place = match mode {
             1047 | 1049 => 47,
@@ -2916,8 +2868,6 @@ impl Term {
     }
 
     /// A soft reset (DECSTR / DECSCL): modes, DECLRMM and the margins back to how they start.
-    #[cold]
-    #[inline(never)]
     fn soft_reset(&mut self) {
         (self.insert, self.screen.autowrap, self.screen.cursor_shown, self.screen.declrmm) = (false, true, true, false);
         // (DECSACE stays, as in xterm, which resets it with RIS alone: charproc.c:14521.)
