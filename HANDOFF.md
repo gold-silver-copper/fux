@@ -195,6 +195,9 @@ about two minutes.
   failed system call is reported, never retried). The holder keeps the pty's slave open while the
   program runs, which keeps a program's last output on macOS too. No Windows.
 - The pane folder's format: D114 (folder per screen, `shown`, `generation`).
+- No `Term::replay`: koh and fux draw through `Term::frame` (the visible screen, cursor and input modes),
+  and nothing used replay. Hidden state (protection, DECSACE, the level, saved pens, the drawn mark) stays
+  exact inside fux-vt and never reaches a terminal: re-enacting it as escape sequences is a search, not a copy.
 - No pictures: neither Kitty graphics (D119) nor sixel. A sixel string and a Kitty graphics command
   are read to their end and ignored. The kitty keyboard protocol stays.
 

@@ -78,12 +78,6 @@ impl Cell {
         Cell::space(Style { bg: style.bg, flags: UNDRAWN, ..Style::default() })
     }
 
-    /// Something was drawn in it since it was cleared (xterm's CHARDRAWN): not a scroll's or a resize's blank, nor one
-    /// of an erase to the row's end.
-    pub fn is_drawn(&self) -> bool {
-        self.style.flags & UNDRAWN == 0
-    }
-
     /// The same, drawn.
     pub fn drawn(self) -> Cell {
         Cell { style: Style { flags: self.style.flags & !UNDRAWN, ..self.style }, ..self }

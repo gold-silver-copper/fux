@@ -5,16 +5,16 @@
 
 mod base64;
 pub mod files;
+mod frame;
 mod grid;
-mod replay;
 #[cfg(test)]
 mod tests;
 pub mod width;
 
 pub use crate::base64::encode_base64 as base64_encode;
+pub use crate::frame::Frame;
 use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
 pub use crate::grid::{CellRef, Row, Width};
-pub use crate::replay::Frame;
 use crate::width::{Joiner, width};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -902,12 +902,6 @@ impl Term {
         self.h_margins.get()
     }
 
-    /// Whether the left and right margins are narrower than the screen.
-    #[inline]
-    pub(crate) fn has_lr(&self) -> bool {
-        self.lr
-    }
-
     #[inline]
     fn set_h_margins(&mut self, margins: Margins) {
         self.h_margins = margins;
@@ -1234,7 +1228,7 @@ impl Term {
 
     /// Blanks the cells from `from` up to `to`, each a row and a column: the rows between whole. A protected cell
     /// stays under ISO's protection, or any with `selective` (DECSED, DECSEL: `Guard`); whether one may have. As
-    /// xterm's ClearInLine (util.c:2253), a blank before a row's end or a cell kept is drawn (`Cell::is_drawn`).
+    /// xterm's ClearInLine (util.c:2253), a blank before a row's end or a cell kept is drawn (not `UNDRAWN`).
     fn erase(&mut self, mut from: (usize, usize), mut to: (usize, usize), selective: bool) -> bool {
         let guard = self.guard == Guard::Iso || (selective && self.guard == Guard::Dec);
         let (blank, cols) = (self.blank(), self.screen.cols());
@@ -2521,7 +2515,7 @@ impl Term {
                 let checked_protection = self.erase(from, to, self.csi.private == b'?');
                 let whole = last == b'J' && from == first && to == end;
                 let kept = || self.screen.buffer().grid.iter().any(|row| row.cells().iter().any(Cell::is_protected));
-                // (Both screens erased whole, nothing kept, with no link open, as a replay begins: `Links::clean`;
+                // (Both screens erased whole, nothing kept, with no link open: `Links::clean`;
                 // and none of a protection kept, none asked for: `Guard`.)
                 if whole && !(checked_protection && kept()) {
                     self.screen.links.clean |=

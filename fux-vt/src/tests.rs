@@ -3,10 +3,10 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::replay::told;
+use crate::frame::told;
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
-    MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
+    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Width, files, with_next,
 };
 
 impl Term {
@@ -1554,9 +1554,6 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
     term.feed(b"\x1b[?2031l");
     term.tell_colours(dark);
     assert_eq!(term.take(0).reply, b"");
-    // A replay tells none of the outer terminal's colours: they are its own.
-    let replay = String::from_utf8_lossy(&term.replay()).into_owned();
-    assert!(!replay.contains("\x1b]1") && !replay.contains("\x1b]4"));
 }
 
 #[test]
@@ -1962,14 +1959,14 @@ fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
     }
     let style = term(4, 1, "\x1b[4:3;6m").screen.cursor.style;
     assert_eq!((style.underline, style.blink), (Some(Underline::Curly), Some(Blink::Rapid)));
-    // 5 and 6 replace each other; a cell keeps which through `screen.styled` and a replay.
+    // 5 and 6 replace each other; a cell keeps which through `screen.styled` and a frame.
     for (codes, blink) in [("6;5", Some(Blink::Slow)), ("5;6", Some(Blink::Rapid)), ("6;25", None)] {
         assert_eq!(term(4, 1, &format!("\x1b[{codes}m")).screen.cursor.style.blink, blink, "{codes}");
     }
     let first = term(4, 1, "\x1b[5ma\x1b[6mb\x1b[25mc");
     let read = Term { screen: files::read_screen(&first.styled(), 4), ..Term::new(4, 1) };
-    let replayed = term(4, 1, &String::from_utf8(first.replay()).unwrap());
-    for t in [&first, &read, &replayed] {
+    let framed = term(4, 1, &String::from_utf8(first.frame(&mut Frame::default(), (4, 1))).unwrap());
+    for t in [&first, &read, &framed] {
         let blinks: Vec<_> = (0..3).map(|x| t.screen.cell_at(0, x).unwrap().style.blink).collect();
         assert_eq!(blinks, [Some(Blink::Slow), Some(Blink::Rapid), None]);
     }
@@ -2157,187 +2154,6 @@ const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08a
         \x1b[?2026l|\x1b[!p|\x1b[63;1\"p|\x1b[64;1\"p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\|\
         \x1b[1\"q|\x1b[\"q|\x1bV|\x1bW|\x1b[?J|\x1b[?1K|\x1b[2*x|\x1b[1;2;2;4${|\x1b[88;2;2;3;5$x|\x1b[2;1;3;4;;1;3$v|\x1b[1;1;2;3;1;7$r|\x1b[1;2;2;5;0$t";
 
-#[test]
-fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
-    let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
-    // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
-    // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
-    let state = |term: &Term, of: &Term| {
-        let (screen, (top, bottom), (left, right)) = (&term.screen, term.margins(), term.h_margins());
-        let (rows, cols, alt) = (screen.rows(), screen.cols(), of.screen.is_alt());
-        // (Told otherwise: a saved cursor past the screen is where DECRC brings it back.)
-        let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
-            row: c.row.min(rows - 1),
-            col: c.col.min(cols - 1),
-            wrap: c.wrap && c.col < cols && (c.col + 1 == cols || (term.level4 && c.col > 0)),
-            ..c
-        });
-        // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
-        // or outside horizontal margins on the saved cursor's row, which DECRC brings back.)
-        let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        let raw_col = live.col.min(cols - 1);
-        let can_reach = !(restored.col < raw_col && restored.col <= right && raw_col > right)
-            && !(restored.col > raw_col && restored.col >= left && raw_col < left);
-        let outside_h = !(left..=right).contains(&raw_col);
-        let need_v = live.origin && restored.origin && live.row > bottom && restored.row == live.row;
-        let need_h =
-            live.origin && restored.origin && live.row >= top && outside_h && restored.row == live.row && can_reach;
-        let edge = if raw_col <= right { right + 1 } else { cols };
-        let off_edge = live.wrap && live.col < cols && raw_col > 0 && raw_col + 1 != edge;
-        let need_wrap = term.has_lr()
-            && term.level4
-            && off_edge
-            && (!live.origin || live.row >= top)
-            && live.origin == restored.origin
-            && (restored.row, restored.col, restored.wrap) == (live.row, raw_col, true);
-        let restore = need_v || need_h || need_wrap;
-        let reach = (need_v && can_reach) || need_h || need_wrap;
-        if live.origin && !restore {
-            live.row = live.row.clamp(top, bottom);
-        }
-        if live.origin && !reach {
-            live.col = live.col.clamp(left, right);
-        }
-        if off_edge && term.has_lr() && !need_wrap {
-            live.wrap = false;
-        }
-        let live_grid = if alt { &screen.alt.grid } else { &screen.main.grid };
-        let live_wide = live_grid.get(live.row).and_then(|r| r.cells().get(live.col)).is_some_and(Cell::is_wide);
-        let restored_waits = restored.wrap && restored.col == live.col && restore;
-        if live_wide && !restored_waits {
-            live.wrap = false;
-        }
-        let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
-        let grids = alt_grid.map(|(buffer, which)| {
-            let grid = &buffer.grid;
-            let shown = (which == screen.which).then_some(live);
-            let saved = saved[usize::from(which == Which::Alt)];
-            let waits = |y: usize| shown.is_some_and(|c| c.wrap && c.row == y && c.col + 1 == cols);
-            let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
-                let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
-                // (Not told: the first row going on from the one before; a gap but before a wide character
-                // wrapped, and under a cursor that waits to wrap there, whose character is printed again.)
-                // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first; a cell
-                // never drawn that begins a row wrapped into, ends one that goes on or a cursor waits on, as drawn.)
-                let cols = row.cells().len();
-                let cells = (0..cols).filter_map(|x| row.linked(x, Some(&screen.links))).enumerate();
-                let tail = |x: usize| row.cells().get(x).is_some_and(Cell::is_tail);
-                let on = |x: usize, c: Cursor| c.wrap && c.row == y && (c.col == x || (c.col == x + 1 && tail(c.col)));
-                let cell = |(x, c): (usize, CellRef)| {
-                    let (raw, waits) = (row.cells().get(x), shown.is_some_and(|c| on(x, c)));
-                    let ends = (x == 0 && y > 0 && row.continues()) || (goes_on && x + 1 == cols) || waits;
-                    let marks = (raw.is_some_and(Cell::is_protected), ends || raw.is_some_and(Cell::is_drawn));
-                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from), marks)
-                };
-                let cells: Vec<(String, _, _, _, _)> = cells.map(cell).collect();
-                (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
-            });
-            // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
-            (which == Which::Main || alt).then(|| (rows.collect::<Vec<_>>(), cursor(saved)))
-        });
-        // (Not told: a colour the program did not set, nor the tab stops past the right edge.)
-        let colours: Vec<_> = of.palette.0.keys().map(|slot| term.palette.0.get(slot).copied()).collect();
-        let tabs = term.tabs[..cols].to_vec();
-        let modes = (screen.is_alt(), screen.modes(), screen.autowrap, screen.cursor_shown, screen.cursor_shape);
-        // (Not told: a title or icon name the program never set.)
-        let named = |name: &Option<String>, of: &Option<String>| of.as_ref().and(name.clone());
-        let titles = (named(&term.title, &of.title), named(&term.icon, &of.icon));
-        // (Not told: the keyboard flags pushed beneath the program's, nor the alternate screen's with the main
-        // one shown.)
-        let keys = [(&screen.main, &of.screen.main), (&screen.alt, &of.screen.alt)].map(|(buffer, of)| {
-            let (flags, kept) = &buffer.keys;
-            (*flags, kept[kept.len().saturating_sub(of.keys.1.len())..].to_vec())
-        });
-        let keys = &keys[..1 + usize::from(alt)];
-        let link = screen.links.get(screen.links.active).map(String::from);
-        let more = (
-            screen.sync,
-            term.insert,
-            term.level4,
-            (top, bottom),
-            (screen.declrmm, (left, right)),
-            titles,
-            keys.to_vec(),
-            link,
-            (term.guard, term.extent),
-        );
-        (grids, cursor(live), modes, more, tabs, colours)
-    };
-    // Eight seeds of 2 500 steps, a failure naming its seed; SEED=n runs seed n alone for 20 000 (to sweep many).
-    let one = std::env::var("SEED").ok().and_then(|s| s.parse::<u64>().ok());
-    let (seeds, steps) = one.map_or((1..=8, 2_500), |n| (n..=n, 20_000));
-    let (seed, mut a, mut seen, mut skipped) = (std::cell::Cell::new(0), Term::new(9, 4), [0usize; 7], 0);
-    let next = |n: usize| {
-        let s = seed.get() ^ (seed.get() << 13);
-        let s = s ^ (s >> 7);
-        seed.set(s ^ (s << 17));
-        (seed.get() % n as u64) as usize
-    };
-    for (n, step) in seeds.clone().flat_map(|n| (0..steps).map(move |step| (n, step))) {
-        if step == 0 {
-            seed.set(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-            a = Term::new(9, 4);
-        }
-        let at = format!("seed {n} step {step}");
-        let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
-        a.feed(&chunk);
-        if next(25) == 0 {
-            a.resize(1 + next(12), 1 + next(5), None);
-        }
-        // (Not told: a character whose parts are not one printed anew, as one between them was dropped
-        // (it had no room); what follows it moves. Such a screen is not compared.)
-        let anew = |text: &str| {
-            let mut joiner = crate::width::Joiner::default();
-            text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
-        };
-        let grids = [&a.screen.main.grid, &a.screen.alt.grid];
-        if !grids.iter().flat_map(|grid| grid.iter()).all(|row| row.iter().all(|cell| anew(cell.text))) {
-            skipped += 1;
-            continue;
-        }
-        // Into a terminal left in a state of its own by the same bits, and into a new one.
-        let junk: Vec<u8> = (0..next(9)).flat_map(|_| bits[next(bits.len())]).copied().collect();
-        let (replay, size) = (a.replay(), (a.screen.cols(), a.screen.rows()));
-        let [mut b, mut c] = [Term::new(size.0, size.1), Term::new(size.0, size.1)];
-        b.feed(&junk);
-        // (At times a terminal whose table of links is full and that swept it just now.)
-        if step % 16 == 0 {
-            b.screen.links.uris = (0..4096).map(|n| (0, format!("http://{n}").into())).collect();
-            b.screen.links.wait = usize::MAX;
-        }
-        let past = b.tabs[size.0..].to_vec();
-        b.feed(&replay);
-        assert!(b.tabs[size.0..] == past, "{at}: the tab stops past the edge are the terminal's");
-        c.feed(&replay);
-        let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
-        let replayed = String::from_utf8_lossy(&replay);
-        assert_eq!(state(&a, &a), state(&b, &a), "{at}: {what:?}, into {junk:?}, replay {replayed:?}");
-        assert!(c.replay() == replay, "{at}: {what:?}");
-        let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
-        for (n, seen) in [
-            screen.is_alt(),
-            screen.cursor.wrap,
-            screen.cursor.origin && a.margins() != (0, screen.rows() - 1),
-            grid.iter().skip(1).any(Row::continues),
-            grid.iter().any(Row::gap),
-            !screen.buffer().keys.1.is_empty(),
-            a.tabs.iter().take(screen.cols()).enumerate().any(|(col, stop)| *stop != col.is_multiple_of(8)),
-        ]
-        .into_iter()
-        .zip(&mut seen)
-        {
-            *seen += usize::from(n);
-        }
-    }
-    eprintln!(
-        "alt, waits, origin in a region, wrapped rows, gaps, keys pushed aside, tab stops moved: {seen:?} of {}, \
-        {skipped} not compared",
-        seeds.count() * steps
-    );
-    assert!(seen.iter().all(|n| *n > 100) && skipped < 20, "{seen:?} {skipped}");
-}
-
 /// Whether `frame` says only what `Term::frame` may: text, CUP, CHA, SGR, EL, ECH, a link (OSC 8), the input
 /// modes and their keypad's, synchronized output, the cursor's look, the kitty flags assigned: never autowrap.
 fn only_frames_say(frame: &str) -> bool {
@@ -2380,7 +2196,6 @@ fn only_frames_say(frame: &str) -> bool {
 #[test]
 fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
     let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    let mut next = numbers(9);
     // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a cluster
     // a terminal not joining it draws past the edge, by its first; a wide character the edge cuts, as a blank),
     // blanks outside the screen, the cursor's place on it and its looks, the input modes with the keyboard flags.
@@ -2404,7 +2219,7 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         (cells, cursor, screen.modes(), screen.cursor_shown, screen.cursor_shape)
     };
     // (Not compared: a screen with a character whose parts are not one printed anew, as one between them was
-    // dropped; a frame prints it anew, as a replay does, whose test has such screens.)
+    // dropped; a frame prints it anew.)
     let anew = |term: &Term| {
         let grid = &term.screen.buffer().grid;
         grid.iter().flat_map(|row| row.iter()).all(|cell| {
@@ -2413,11 +2228,15 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         })
     };
     let (mut compared, mut skipped, mut quiet, mut apart, mut narrow) = (0, 0, 0, 0, 0);
-    for round in 0..100 {
+    // A seed a round, a failure naming its seed; SEED=n runs seed n alone.
+    let one = std::env::var("SEED").ok().and_then(|s| s.parse::<u64>().ok());
+    let seeds = one.map_or(0..400, |n| n..n + 1);
+    for seed in seeds.clone() {
+        let mut next = numbers(seed);
         let (cols, rows) = (1 + next(12), 1 + next(5));
         // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to: of `a`'s size,
         // or, one round in two, of its own, which changes apart from `a`'s.
-        let own = round % 2 == 1;
+        let own = seed % 2 == 1;
         let mut size = if own { (1 + next(12), 1 + next(5)) } else { (cols, rows) };
         let [mut a, mut again] = [0; 2].map(|_| Term::new(cols, rows));
         let mut b = Term::new(size.0, size.1);
@@ -2448,9 +2267,9 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
                 continue;
             }
             let frame = a.frame(&mut sent, size);
-            assert!(frame == again.frame(&mut sent_again, size), "round {round} step {step}");
+            assert!(frame == again.frame(&mut sent_again, size), "seed {seed} step {step}");
             let said = String::from_utf8(frame).unwrap();
-            assert!(only_frames_say(&said), "round {round} step {step}: {said:?}");
+            assert!(only_frames_say(&said), "seed {seed} step {step}: {said:?}");
             // (`b`'s autowrap is on, and frames never turn it off: a row clipped to its width scrolls nothing,
             // the first frame to a terminal narrower than the screen too.)
             narrow += usize::from(std::mem::take(&mut unknown) && size.0 < a.screen.cols() && said.contains('H'));
@@ -2465,159 +2284,18 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             compared += 1;
             apart += usize::from(size != (a.screen.cols(), a.screen.rows()));
             let what = String::from_utf8_lossy(&chunk);
-            assert!(b.screen.autowrap, "round {round} step {step}");
-            assert_eq!(state(&a, size), state(&b, size), "round {round} step {step}: {what:?}, frame {said:?}");
+            assert!(b.screen.autowrap, "seed {seed} step {step}");
+            assert_eq!(state(&a, size), state(&b, size), "seed {seed} step {step}: {what:?}, frame {said:?}");
         }
     }
     eprintln!(
-        "compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}, \
+        "seeds {seeds:?}: compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}, \
         {narrow} first frames narrower"
     );
     assert!(
-        compared > 10_000 && apart > 3_000 && skipped > 5_000 && quiet > 100 && narrow > 100,
+        one.is_some() || (compared > 40_000 && apart > 12_000 && skipped > 20_000 && quiet > 400 && narrow > 400),
         "{compared} {apart} {skipped} {quiet} {narrow}"
     );
-}
-
-#[test]
-fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases() {
-    let dirty = "\x1b]0;mine\x07\x1b[22t\x1b[?1049h\x1b[>31u\x1b[?1049l\x1b[=5u\x1b[>7u\x1b[4h\x1b[3g\x1b[5G\x1bH\
-        \x1b(0\x0e\x1b[2;3r\x1b[?6h\x1b]4;2;#010203\x07\x1b[?1000h\x1b[?2026h\x1b[44m";
-    // A terminal fed `dirty`, then the replay of one fed `fed`, and the replay.
-    let replayed = |cols, rows, fed: &str| {
-        let (mut a, mut b) = (Term::new(cols, rows), Term::new(cols, rows));
-        a.feed(fed.as_bytes());
-        let replay = a.replay();
-        b.feed(dirty.as_bytes());
-        b.feed(&replay);
-        (a, b, String::from_utf8(replay).unwrap())
-    };
-    let texts = |term: &Term| -> Vec<Vec<String>> {
-        let rows = term.screen.buffer().grid.iter();
-        rows.map(|row| row.iter().map(|cell| cell.text.to_string()).collect()).collect()
-    };
-    let at = |term: &Term| (term.screen.cursor.row, term.screen.cursor.col, term.screen.cursor.wrap);
-    // A cursor waiting to wrap: its character printed again with no U+200B, which a copy would hold (opus).
-    let (a, b, replay) = replayed(4, 2, "abcd");
-    assert!(!replay.contains('\u{200b}') && texts(&a) == texts(&b) && at(&b) == (0, 3, true), "{replay:?}");
-    // Two halves of a flag printed apart: kept apart by U+200B, the second put by its column (sol, opus).
-    let (a, b, replay) = replayed(6, 2, "\u{1f1e6}x\x1b[2G\u{1f1e6}");
-    assert!(replay.contains("\x1b[2G\u{200b}\u{1f1e6}") && texts(&a) == texts(&b), "{replay:?}");
-    // What follows a ZWJ sequence, which xterm measures otherwise, is put by its column (sol).
-    let (a, b, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}X");
-    assert!(replay.contains("\x1b[3GX") && texts(&a) == texts(&b), "{replay:?}");
-    // A cursor in origin mode below the region: brought back by DECRC, as VPR stops at the margin (sol, opus);
-    // moved off the saved cursor's row, it is at the region's bottom. From the saved column it is moved by CUF
-    // or CUB, never CHA, which Alacritty takes to put it into the region (e2e).
-    let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8");
-    let after = replay.rsplit("\x1b8").next().unwrap_or_default();
-    assert!(!after.contains('G') && !replay.contains('e') && at(&a) == at(&b) && b.screen.cursor.origin, "{replay:?}");
-    for (moved, by, col) in [("\x1b[3C", "\x1b8\x1b[3C", 4), ("\x1b[D", "\x1b8\x1b[1D", 0)] {
-        let (a, b, replay) = replayed(9, 5, &format!("\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8{moved}"));
-        assert!(replay.contains(by) && at(&a) == at(&b) && at(&b) == (4, col, false), "{replay:?}");
-    }
-    // A saved cursor that waits to wrap where the cursor does: the wait is DECRC's, nothing printed again.
-    let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert!(!replay.contains("\x1b8\x1b[D") && at(&a) == at(&b) && texts(&a) == texts(&b), "{replay:?}");
-    let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8\x1b[A");
-    assert_eq!(at(&b), (2, 8, false));
-    let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert_eq!(at(&b), (4, 8, true));
-    // With the alternate screen shown, the tab stops are set on the main one too, as kitty keeps each screen's
-    // own (e2e); the main screen's cursor is as it saved it.
-    let (_, mut b, replay) = replayed(9, 3, "\x1b[3g\x1b[1;5H\x1bH\x1b[2;3H\x1b7\x1b[?1049h");
-    let main = &replay[..replay.rfind("\x1b[?1049h").unwrap_or_default()];
-    assert!(main.contains("\x1b[4G\x1b[g\x1b[5G\x1bH") && main.ends_with("\x1b[9G\x1b[g\x1b8"), "{replay:?}");
-    b.feed(b"\x1b[?1049l\x1b8");
-    assert!(b.screen.main.saved.row == 1 && at(&b) == (1, 2, false), "{replay:?}");
-    // The hidden alternate screen's flags on top are none: the next program there finds none of the flags one
-    // before it left, and none is popped (kitty, foot; e2e).
-    let (_, mut b, _) = replayed(9, 2, "x");
-    b.feed(b"\x1b[?1049h");
-    assert_eq!(b.screen.alt.keys, (0, vec![0]));
-    // Kitty's flags on a terminal with one stack, from its own: those of the screen shown (grok).
-    let kitty = |replay: &str| {
-        let (mut word, mut stack) = (31u8, vec![1u8, 3]);
-        for part in replay.split("\x1b[").skip(1) {
-            let Some(how) = part.chars().next().filter(|c| "=<>".contains(*c)) else { continue };
-            let body: String = part[1..].chars().take_while(|c| c.is_ascii_digit() || *c == ';').collect();
-            if !part[1 + body.len()..].starts_with('u') {
-                continue;
-            }
-            let mut numbers = body.split(';').map(|n| n.parse::<u8>().ok());
-            let (n, mode) = (numbers.next().flatten(), numbers.next().flatten().unwrap_or(1));
-            match how {
-                '=' => word = [n.unwrap_or(0), word | n.unwrap_or(0), word & !n.unwrap_or(0)][usize::from(mode) - 1],
-                '>' => stack.push(std::mem::replace(&mut word, n.unwrap_or(0))),
-                _ => (0..n.unwrap_or(1)).for_each(|_| word = stack.pop().unwrap_or(0)),
-            }
-        }
-        word
-    };
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[?1049h\x1b[=31u\x1b[?1049l\x1b[=1u").2), 1);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[?1049h\x1b[=31u\x1b[?1049l").2), 0);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[=2u\x1b[>5u\x1b[?1049h").2), 0);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[=2u\x1b[>5u").2), 5);
-    // Tab stops a program cleared on a wide screen stay cleared as it grows again (astra).
-    let mut a = Term::new(40, 2);
-    a.feed(b"\x1b[3g");
-    a.resize(12, 2, None);
-    let mut b = Term::new(12, 2);
-    b.feed(dirty.as_bytes());
-    b.feed(&a.replay());
-    for term in [&mut a, &mut b] {
-        term.resize(40, 2, None);
-        term.feed(b"\x1b[1;12H\t");
-    }
-    assert_eq!(at(&a), at(&b));
-    // The title and the icon's name apart (astra); none sent if none was set (opus).
-    let (_, b, _) = replayed(9, 2, "\x1b]0;both\x07\x1b[22t\x1b]2;window\x07");
-    assert_eq!((b.icon.as_deref(), b.title()), (Some("both"), "window"));
-    let (_, b, replay) = replayed(9, 2, "x");
-    assert!(!replay.contains("\x1b]0;") && !replay.contains("\x1b]2;") && b.title() == "mine");
-    // A title and an icon's name set empty are sent empty, which clears the terminal's (astra, sol).
-    let (_, b, replay) = replayed(9, 2, "\x1b]2;temp\x07\x1b]2;\x07\x1b]1;\x1b\\");
-    assert!(replay.contains("\x1b]0;\x1b\\") && b.title.as_deref() == Some("") && b.icon == b.title);
-    // Tab stops past the edge are the terminal's: a client widened later has its own there (opus).
-    let (mut a, mut b) = (Term::new(20, 2), Term::new(20, 2));
-    b.feed(&a.replay());
-    for term in [&mut a, &mut b] {
-        term.resize(40, 2, None);
-        term.feed(b"\x1b[1;30H\t");
-    }
-    assert!(at(&a) == at(&b) && at(&b).1 == 32);
-    // Under an entry of a holder's own (as koh pushes), the flags beneath are kept: the holder pops what was
-    // pushed above it (sol, astra); none is popped of the terminal's (the client's own `>2u`) nor its palette.
-    for (fed, pushed) in [("", 0), ("\x1b[=1u", 0), ("\x1b[=1u\x1b[>5u", 1), ("\x1b[?1049h\x1b[>3u", 0)] {
-        let (mut a, mut b) = (Term::new(9, 2), Term::new(9, 2));
-        a.feed(fed.as_bytes());
-        b.feed(b"\x1b]4;3;#010203\x07\x1b[>2u\x1b[>0u");
-        b.feed(&a.replay());
-        assert_eq!(b.screen.buffer().keys.0, a.screen.buffer().keys.0, "{fed:?}");
-        b.feed(format!("\x1b[?1049l\x1b[<{}u", pushed + 1).as_bytes());
-        assert!(b.screen.main.keys.0 == 2 && b.palette(3) == Some([1, 2, 3]), "{fed:?}");
-    }
-    // A cut string ends on a terminal that keeps CAN in it (grok, opus); a cluster a terminal draws wider at
-    // a row's end leaves nothing past where it ends here: one that does not join U+200D draws two (sol).
-    let (_, _, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}");
-    assert!(replay.starts_with("\x18\x1b\\"));
-    // Such a cluster that the terminal would draw past the row's end is told by its first character, as the
-    // rest would wrap there, at the bottom scrolling the screen (sol, e2e on xterm and Alacritty).
-    for (cols, rows, fed, want) in [
-        (3, 1, "\u{1f468}\u{200d}\u{1f469}", ["\u{1f468}", "", " "]),
-        (4, 2, "\x1b[2;2H\u{1f468}\u{200d}\u{1f469}\x1b[1;1Htop", ["t", "o", "p"]),
-        (4, 2, "abcdef\u{1f468}\u{200d}\u{1f469}", ["a", "b", "c"]),
-        (4, 2, "ab\u{1f468}\u{200d}\u{1f469}c", ["a", "b", "\u{1f468}"]),
-    ] {
-        let (a, _, replay) = replayed(cols, rows, fed);
-        let mut b = Term::new(cols, rows);
-        b.feed(replay.replace('\u{200d}', "").as_bytes());
-        let texts = texts(&b);
-        assert!(texts[0][..3] == want && at(&a) == at(&b), "{fed:?}: {texts:?} {replay:?}");
-    }
-    let mut b = Term::new(8, 1);
-    b.feed(replay.replace('\u{200d}', "").as_bytes());
-    assert_eq!(texts(&b)[0][2..], [" "; 6], "{replay:?}");
 }
 
 /// Each non-blank cell of the screen shown, in reading order, with its link's target.
@@ -2690,7 +2368,7 @@ fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
     assert!(t.take(0).refused == [crate::LINKS_FULL] && t.screen.links.uris.len() == 4096);
     t.feed(b"\x1b[41;1H\x1b[2K\x1b]8;;http://new\x1b\\y");
     assert_eq!(cell(&t, 40, 0), None);
-    // Both screens erased whole have their links back at once (as a replay into a terminal wants).
+    // Both screens erased whole have their links back at once.
     t.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
     assert_eq!((cell(&t, 0, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
     // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none,
@@ -2946,98 +2624,6 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
 }
 
 #[test]
-fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
-    let mut src = Term::new(10, 4);
-    src.feed(b"\x1b[?69h\x1b[3;7s\x1b[2;3r\x1b[?6h\x1b[1;1Habcde");
-    assert!(src.shown().cursor().waits_to_wrap());
-    let mut dst = Term::new(10, 4);
-    dst.feed(b"\x1b[?69h\x1b[1;4s\x1b[1;1HZZZZ");
-    dst.feed(&src.replay());
-    assert_eq!((dst.screen.declrmm, dst.h_margins(), dst.margins()), (true, (2, 6), (1, 2)));
-    assert_eq!(
-        (dst.shown().cursor().row(), dst.shown().cursor().col(), dst.shown().cursor().waits_to_wrap()),
-        (1, 6, true)
-    );
-    // Replay from a terminal without DECLRMM clears a dirty receiver's DECLRMM and margins.
-    let plain = Term::new(10, 4);
-    dst.feed(&plain.replay());
-    assert_eq!((dst.screen.declrmm, dst.h_margins()), (false, (0, 9)));
-    // Live cursor saved below the vertical scroll region with narrowed left/right margins: next print lands identically.
-    let mut below = term(12, 5, "\x1b[?69h\x1b[3;6s\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8");
-    let mut below_replayed = Term::new(12, 5);
-    below_replayed.feed(&below.replay());
-    below.feed(b"Z");
-    below_replayed.feed(b"Z");
-    assert_eq!(below.shown().cell_at(4, 3).unwrap().text, "Z");
-    assert_eq!(below_replayed.shown().cell_at(4, 3).unwrap().text, "Z");
-    // Pending wrap saved at an interior right margin survives replay and wraps on DECRC + next print.
-    let mut sw = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7\x1b[2;1H");
-    let mut sw_replayed = Term::new(10, 4);
-    sw_replayed.feed(&sw.replay());
-    sw.feed(b"\x1b8X");
-    sw_replayed.feed(b"\x1b8X");
-    assert_eq!((sw.shown().cell_at(0, 6).unwrap().text, sw.shown().cell_at(1, 2).unwrap().text), ("e", "X"));
-    assert_eq!(
-        (sw_replayed.shown().cell_at(0, 6).unwrap().text, sw_replayed.shown().cell_at(1, 2).unwrap().text),
-        ("e", "X")
-    );
-    // Off-edge interior pending wrap left by ?69l survives replay: next print wraps identically.
-    let mut off = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69l");
-    let mut off_replayed = Term::new(10, 4);
-    off_replayed.feed(&off.replay());
-    off.feed(b"X");
-    off_replayed.feed(b"X");
-    assert_eq!((off.shown().cell_at(0, 6).unwrap().text, off.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
-    assert_eq!(
-        (off_replayed.shown().cell_at(0, 6).unwrap().text, off_replayed.shown().cell_at(1, 0).unwrap().text),
-        ("A", "X")
-    );
-    // Conformance level survives replay in both directions: level 4 into level 3, and level 3 into level 4.
-    let mut l4 = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA");
-    let mut l3_dst = term(10, 4, "\x1b[63;1\"p");
-    l3_dst.feed(&l4.replay());
-    l4.feed(b"X");
-    l3_dst.feed(b"X");
-    assert_eq!((l4.shown().cell_at(1, 2).unwrap().text, l3_dst.shown().cell_at(1, 2).unwrap().text), ("X", "X"));
-    let mut l3 = term(10, 4, "\x1b[63\"p");
-    let mut l4_dst = Term::new(10, 4);
-    l4_dst.feed(&l3.replay());
-    l3.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
-    l4_dst.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
-    assert_eq!((l3.shown().cell_at(0, 0).unwrap().text, l4_dst.shown().cell_at(0, 0).unwrap().text), ("X", "X"));
-    // DECSCL < 4 and resize drop interior wrap: alt-screen ?1049h/?1049l + CSI 6n, wide DECRC, and resize(6,4) agree across replay.
-    let (mut alt, mut alt_dst) = (term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p\x1b[?1049h"), Term::new(10, 4));
-    alt_dst.feed(&alt.replay());
-    for t in [&mut alt, &mut alt_dst] {
-        t.feed(b"X");
-        assert_eq!((t.shown().cell_at(0, 6).unwrap().text, t.shown().cell_at(1, 0).unwrap().text), ("X", " "));
-        t.feed(b"\x1b[?1049l\x1b[6n");
-    }
-    assert_eq!((alt.take(0).reply, alt_dst.take(0).reply), (b"\x1b[1;7R".to_vec(), b"\x1b[1;7R".to_vec()));
-    let (mut wide, mut wide_dst) =
-        (term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p\x1b7\x1b[1;7H\u{754c}\x1b8"), Term::new(10, 4));
-    wide_dst.feed(&wide.replay());
-    for t in [&mut wide, &mut wide_dst] {
-        t.feed(b"X");
-        assert_eq!((t.shown().cell_at(0, 6).unwrap().text, t.shown().cell_at(1, 0).unwrap().text), ("X", " "));
-    }
-    let (mut nrw, mut nrw_dst) = (term(10, 4, "\x1b[?69h\x1b[1;7s\x1b[1;1Habcdefg"), Term::new(6, 4));
-    nrw.resize(6, 4, None);
-    nrw_dst.feed(&nrw.replay());
-    for t in [&mut nrw, &mut nrw_dst] {
-        t.feed(b"Z");
-        assert_eq!((t.shown().cell_at(1, 0).unwrap().text, t.shown().cell_at(2, 0).unwrap().text), ("Z", " "));
-    }
-    // Cursor saved in origin mode before margins were set and restored outside them is not clamped by replay.
-    let mut pre = term(10, 4, "\x1b[?6h\x1b[1;2H\x1b7\x1b[?69h\x1b[4;8s\x1b8");
-    let mut pre_replayed = Term::new(10, 4);
-    pre_replayed.feed(&pre.replay());
-    pre.feed(b"X");
-    pre_replayed.feed(b"X");
-    assert_eq!((pre.shown().cell_at(0, 1).unwrap().text, pre_replayed.shown().cell_at(0, 1).unwrap().text), ("X", "X"));
-}
-
-#[test]
 fn forward_tab_right_margin_bound_applies_only_inside_vertical_scroll_region() {
     let mut t = term(12, 5, "\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[1;3H\t");
     assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (0, 8));
@@ -3135,7 +2721,7 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
     let mut t = term(4, 3, "abcd\r\nefgh\r\nij\x1b[1;2;3;3;1$r");
     assert_eq!(bold(&t), ".BBB/BBBB/BB..");
     // A cell nothing was drawn in is passed over, a space printed is not, nor the blank of an erase short of the row's
-    // end (xterm 411: screen.c:2995-3001, util.c:2253): so too after a replay, a resize, and of DECCRA's copy (drawn).
+    // end (xterm 411: screen.c:2995-3001, util.c:2253): so too after a resize, and of DECCRA's copy (drawn).
     assert_eq!(bold(&term(4, 3, "a b\x1b[1;1;1;4;1$r")), "BBB./..../....");
     for (fed, then, bolds) in [
         ("a ", "", "BB../..../...."),
@@ -3151,11 +2737,9 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
         ("ab界\x1b[3GX", "", "BBB./..../...."),
     ] {
         let mut t = term(4, 3, fed);
-        let mut r = Term::new(4, 3);
-        r.feed(&t.replay());
         let mut wide = term(4, 3, fed);
         wide.resize(5, 3, None);
-        for t in [&mut t, &mut r, &mut wide] {
+        for t in [&mut t, &mut wide] {
             t.feed(format!("{then}\x1b[1;1;2;4;1$r").as_bytes());
             assert_eq!(bold(t), bolds, "{fed:?}");
         }
@@ -3174,48 +2758,4 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
     // Either half of a wide character restyles both.
     let wide = term(4, 1, "日x\x1b[1;2;1;2;7$r");
     assert!((0..2).all(|x| wide.shown().cell_at(0, x).unwrap().style.is_reverse()));
-}
-
-#[test]
-fn a_replay_is_followed_by_the_cells_printed_and_erased_after_its_source() {
-    // Into a new terminal and one with ISO-protected junk, DECSACE 1 and level 3.
-    let junk = "\x1bVZZZZZZ\r\nZZZZZZ\x1bW\x1b[1*x\x1b[63\"p";
-    for (source, then) in [
-        // No protection asked for since a reset (DECSTR): DECSEL takes a protected cell, on either screen.
-        ("\x1b[1\"qA\x1b[!p\x1b[1;4H\x1b7\x1b[2;5Hxy", "\x1b[1;1H\x1b[?2K\x1b8B\x1b[?K"),
-        ("\x1b[?1049h\x1b[1\"qA\x1b[!p", "\x1b[?2K"),
-        // DEC's, a saved pen protected and DECSACE 2, at level 3; ISO's.
-        ("\x1b[63\"p\x1b[1\"qA\x1b[0\"qB\x1b[1;5H\x1b[1\"q\x1b7\x1b[0\"q\x1b[2*x", "\x1b8C\x1b[?2J\x1b[1;1;2;6;1$r"),
-        ("\x1bVA\x1bWB\x1bV", "C\x1b[1;1H\x1b[2K\x1b[64\"p\x1b[1;1;2;2;1$r"),
-        // None asked for since an erase of the whole screen kept nothing: the pen, a saved one and the cell a cursor
-        // waits on still protect, on either screen.
-        ("\x1b[1\"q\x1b[?2J", "A\x1b[0\"q\x1b[?2K"),
-        ("\x1b[?1049h\x1b[1\"q\x1b[?2J", "A\x1b[0\"q\x1b[?2K"),
-        ("\x1b[1\"q\x1b7\x1b[0\"q\x1b[?2J", "\x1b8A\x1b[0\"q\x1b[?2K"),
-        ("\x1b[1\"qABCDEF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
-        // A wait the saved cursor has is brought back, its cell not printed again.
-        ("abcdef\x1b7\x1b[2J\x1b8", "\x1b[1;6;1;6;7$rX"),
-        ("\x1b[?1049h\x1b[1\"q\x1b[?2JABCDEF\x1b7\x1bW\x1b[1;6Hx\x1b8", "Y\x1b[0\"q\x1b[1;1H\x1b[?2K"),
-        ("\x1b[?1049hABCDEF\x1b[1\"q\x1b7\x1b[?47l\x1b[?2J\x1b[?47h\x1b8", "\x1b[0\"q\x1b[?2K"),
-        // The erase that kept nothing was of the main screen, the alternate one shown: no saved pen protected.
-        ("\x1b[?47hA\x1b[?47l\x1b[1\"q\x1b[?2J\x1b[?47h\x1b[1;2H", "B\x1b[0\"q\x1b[?2K"),
-        ("\x1b[?1049habcde\x1b[1\"qF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
-        // A saved wait whose pen is not the pen's; text DECALN and DECCARA made under a protected pen; a wait carried
-        // from the main screen (mode 47); one SD leaves over a blank, one over a blank with others like it.
-        ("\x1b[?47habcdef\x1b7\x1b[?47l\x1b[1\"q\x1b[?2J\x1b[?47h\x1b[1;6HF", "X\x1b[0\"q\x1b[?2K"),
-        ("\x1b[?47h\x1b#8\x1b[?47l\x1b[1\"q\x1b[?2J\x1b#8\x1b[?47h", "\x1b[1;1HX\x1b[0\"q\x1b[?2K"),
-        ("A\x1b[?47h\x1b[2*x\x1b[1\"q\x1b[?2J\x1b[1;1;1;3;7$r\x1b[2;1H", "X\x1b[0\"q\x1b[?2K"),
-        ("\x1b[?47h\x1b[1;6Hx\x1b[?47l\x1b[1;1H\x1b[1\"q\x1b[?2JABCDEF\x1b[?47h", "Y\x1b[0\"q\x1b[1;1H\x1b[?2K"),
-        ("\x1b[63\"p\x1b[?1049h\x1bV\x1b[?Jabcdef\x1b[T", "X\x1b[64\"p\x1b[2*x\x1b[;;;;7$r\x1b[0\"q\x1b[?2J"),
-        ("\x1b[?1049h\x1b[1\"q\x1b[?2J\x1b[2;1H\x1b[X\x1b[Habcdef\x1b[S", "X\x1b[2*x\x1b[;;;;7$r\x1b[0\"q\x1b[?2J"),
-    ] {
-        for into in ["", junk] {
-            let (mut a, mut b) = (term(6, 2, source), term(6, 2, into));
-            b.feed(&a.replay());
-            for t in [&mut a, &mut b] {
-                t.feed(format!("{then}\x1bP$q\"q\x1b\\\x1bP$q*x\x1b\\").as_bytes());
-            }
-            assert_eq!((a.styled(), a.take(0).reply), (b.styled(), b.take(0).reply), "{source:?} into {into:?}");
-        }
-    }
 }

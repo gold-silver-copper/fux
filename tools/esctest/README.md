@@ -55,7 +55,7 @@ Departures that no esctest failure shows:
   page memory, the rectangle ignored; esctest, like xterm, sends Pp=0 with a rectangle and wants its sum.
 - DECSCL lowering below VT level 4 (`CSI 61..63 " p`) clears any pending wrap unless the cursor is at the
   physical right edge (a departure from xterm's `ReallyReset`, which leaves `do_wrap` set at a former
-  interior right margin): below level 4 DECLRMM is unavailable, so an interior wrap cannot be formed or replayed.
+  interior right margin): below level 4 DECLRMM is unavailable, so an interior wrap cannot be formed.
 
 ## Updating it
 
