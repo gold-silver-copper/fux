@@ -467,10 +467,13 @@ impl Grid {
         }
     }
 
-    /// `f` on the looks of each of cells `cells` of row `row`, its text as it was.
+    /// `f` on the looks of each of cells `cells` of row `row`, its text as it was: a gap given more than a blank's
+    /// is a gap no more, as one would not be left so (`Term::place_as`).
     pub fn restyle(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Style)) {
         if let Some(row) = self.rows.get_mut(row) {
-            row.cells.get_mut(cells).into_iter().flatten().for_each(|cell| f(&mut cell.style));
+            row.cells.get_mut(cells.clone()).into_iter().flatten().for_each(|cell| f(&mut cell.style));
+            let blank = |gap: &usize| row.cells.get(*gap).is_some_and(|c| c.drawn() == Cell::blank(c.style).drawn());
+            row.gaps.retain(|gap| !cells.contains(gap) || blank(gap));
         }
     }
 

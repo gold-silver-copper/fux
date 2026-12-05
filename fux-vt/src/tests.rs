@@ -2160,13 +2160,6 @@ const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08a
 #[test]
 fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
     let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut next = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed % n as u64) as usize
-    };
     let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
     // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
     // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
@@ -2271,9 +2264,22 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         );
         (grids, cursor(live), modes, more, tabs, colours)
     };
-    let mut a = Term::new(9, 4);
-    let (mut seen, mut skipped) = ([0usize; 7], 0);
-    for step in 0..20_000 {
+    // Eight seeds of 2 500 steps, a failure naming its seed; SEED=n runs seed n alone for 20 000 (to sweep many).
+    let one = std::env::var("SEED").ok().and_then(|s| s.parse::<u64>().ok());
+    let (seeds, steps) = one.map_or((1..=8, 2_500), |n| (n..=n, 20_000));
+    let (seed, mut a, mut seen, mut skipped) = (std::cell::Cell::new(0), Term::new(9, 4), [0usize; 7], 0);
+    let next = |n: usize| {
+        let s = seed.get() ^ (seed.get() << 13);
+        let s = s ^ (s >> 7);
+        seed.set(s ^ (s << 17));
+        (seed.get() % n as u64) as usize
+    };
+    for (n, step) in seeds.clone().flat_map(|n| (0..steps).map(move |step| (n, step))) {
+        if step == 0 {
+            seed.set(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            a = Term::new(9, 4);
+        }
+        let at = format!("seed {n} step {step}");
         let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
         a.feed(&chunk);
         if next(25) == 0 {
@@ -2302,12 +2308,12 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         }
         let past = b.tabs[size.0..].to_vec();
         b.feed(&replay);
-        assert!(b.tabs[size.0..] == past, "step {step}: the tab stops past the edge are the terminal's");
+        assert!(b.tabs[size.0..] == past, "{at}: the tab stops past the edge are the terminal's");
         c.feed(&replay);
         let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
         let replayed = String::from_utf8_lossy(&replay);
-        assert_eq!(state(&a, &a), state(&b, &a), "step {step}: {what:?}, into {junk:?}, replay {replayed:?}");
-        assert!(c.replay() == replay, "step {step}: {what:?}");
+        assert_eq!(state(&a, &a), state(&b, &a), "{at}: {what:?}, into {junk:?}, replay {replayed:?}");
+        assert!(c.replay() == replay, "{at}: {what:?}");
         let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
         for (n, seen) in [
             screen.is_alt(),
@@ -2325,8 +2331,9 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         }
     }
     eprintln!(
-        "alt, waits, origin in a region, wrapped rows, gaps, keys pushed aside, tab stops moved: {seen:?} of 20000, \
-        {skipped} not compared"
+        "alt, waits, origin in a region, wrapped rows, gaps, keys pushed aside, tab stops moved: {seen:?} of {}, \
+        {skipped} not compared",
+        seeds.count() * steps
     );
     assert!(seen.iter().all(|n| *n > 100) && skipped < 20, "{seen:?} {skipped}");
 }

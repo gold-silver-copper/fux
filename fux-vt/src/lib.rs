@@ -1498,7 +1498,8 @@ impl Term {
         let Some(grown) = grown else {
             return self.refuse("a character lost its end: it was over 128 bytes");
         };
-        let (wide, pen, was_wide) = (width(grown) == 2, (cell.style, cell.link), cell.is_wide());
+        // (A cell joined is drawn, as any written.)
+        let (wide, pen, was_wide) = (width(grown) == 2, (cell.drawn().style, cell.link), cell.is_wide());
         // U+FE0F asked an emoji for its picture, which takes a second column: the character is
         // put again, in a place of its own (if it has room for its text there), and at a row's end
         // it wraps whole.
