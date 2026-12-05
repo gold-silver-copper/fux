@@ -48,9 +48,10 @@ impl Term {
     /// stack cannot be emptied (a program's `CSI 23 t` may bring back one the terminal had); modes 2048 and 2031, as
     /// the reports a program asked for are its holder's to send; the outer colours told (`Term::tell_colours`), the
     /// terminal's own. With the main screen shown, the alternate one (xterm clears it as it leaves it and tmux drops
-    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: no protection asked
-    /// for since a reset, with a cell, the pen or a saved cursor told protected, as DEC's (only a reset makes it
-    /// none); a cursor in origin mode
+    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: while no protection is asked
+    /// for (since a reset, or an erase of the whole screen that kept nothing), what DECSCA alone would protect, as
+    /// unprotected: the pen, and with a cell told protected (the reset then told after the screen shown is painted)
+    /// that screen's saved cursor's pen and the character a cursor waits on there; a cursor in origin mode
     /// above the scroll region (only DECRC puts one there, and the saved cursor it would come from is wanted for its
     /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings it
     /// back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's CHA
@@ -111,20 +112,35 @@ impl Term {
             if temp_lr { raw_col } else { h_margins.1 },
             need_wrap,
         );
+        // (Anything told protected, while no protection was asked for since a reset: `Guard`.)
+        let buffers =
+            [Some(&self.screen.main), (shown == Which::Alt).then_some(&self.screen.alt)].into_iter().flatten();
+        let mut styles = buffers.flat_map(|buffer| buffer.grid.iter().flat_map(Row::cells).map(|cell| cell.style));
+        let pens = [self.screen.main.saved.style, self.screen.alt.saved.style];
+        let told =
+            styles.any(Style::protects) || pens.iter().take(1 + usize::from(shown == Which::Alt)).any(|s| s.protects());
+        let reset = self.guard == Guard::Off && told;
         for which in [Some(Which::Main), (shown == Which::Alt).then_some(Which::Alt)].into_iter().flatten() {
             let buffer = if which == Which::Alt { &self.screen.alt } else { &self.screen.main };
             if which == Which::Alt {
                 // (On the main screen too, where kitty keeps its own; its cursor as saved.)
                 self.tab_stops(&mut out);
                 out.push_str("\x1b8\x1b[?1049h");
-                if self.screen.main.saved.style.flags & PROTECTED != 0 {
+                if self.screen.main.saved.style.protects() {
                     out.push_str("\x1b[0\"q");
                 }
             }
-            let grid = &buffer.grid;
-            save_cursor(buffer.saved, (grid.len(), grid.cols()), self.level4, &mut out);
+            let (grid, size) = (&buffer.grid, (buffer.grid.len(), buffer.grid.cols()));
+            save_cursor(buffer.saved, size, self.level4, None, &mut out);
             let wait = (which == shown && live_at.2 && live_at.1 + 1 == grid.cols()).then_some(live_at.0);
             paint(grid, wait, &self.screen.links, &mut out);
+            if reset && which == shown {
+                // (None asked for since a reset, told by one (DECSTR, which takes the saved cursor of the screen shown
+                // too, as xterm's): that cursor saved again.)
+                out.push_str("\x1b[!p");
+                let saved = Cursor { style: buffer.saved.style.visual(), ..buffer.saved };
+                save_cursor(saved, size, self.level4, Some((grid, &self.screen.links)), &mut out);
+            }
             // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
             let (flags, kept) = &buffer.keys;
             for (i, flags) in kept.iter().chain([flags]).enumerate() {
@@ -160,23 +176,15 @@ impl Term {
             live_at,
             (margins.0, place_h),
             restore.then_some((saved.1, saved.2, need_wrap)),
-            &self.screen.links,
+            (&self.screen.links, !reset),
             &mut out,
         );
-        // The pen's protection, and whose it is: ISO's (SPA, then EPA if the pen has none) or DEC's; none asked for
-        // since a reset is DEC's if anything told is protected (as no sequence but a reset makes it so).
-        let buffers =
-            [Some(&self.screen.main), (shown == Which::Alt).then_some(&self.screen.alt)].into_iter().flatten();
-        let styles = buffers.flat_map(|buffer| buffer.grid.iter().flat_map(Row::cells).map(|cell| cell.style));
-        let saved = [self.screen.main.saved.style, self.screen.alt.saved.style]
-            .into_iter()
-            .take(1 + usize::from(shown == Which::Alt));
-        let told = styles.chain(saved).chain([cursor.style]).any(|style| style.flags & PROTECTED != 0);
-        let protected = cursor.style.flags & PROTECTED != 0;
+        // The pen's protection, and whose it is: ISO's (SPA, then EPA if the pen has none), DEC's or none.
+        let protected = cursor.style.protects();
         let _ = match self.guard {
             Guard::Iso => write!(out, "\x1bV{}", if protected { "" } else { "\x1bW" }),
-            Guard::Off if !told => Ok(()),
-            _ => write!(out, "\x1b[{}\"q", u8::from(protected)),
+            Guard::Dec => write!(out, "\x1b[{}\"q", u8::from(protected)),
+            Guard::Off => Ok(()),
         };
         if temp_lr {
             out.push_str("\x1b[?69l");
@@ -391,13 +399,13 @@ fn paint(grid: &[Row], wait: Option<usize>, links: &Links, out: &mut String) {
 }
 
 /// How many of `cells` are up to the last that is not a blank of the default pen.
-fn used(cells: &[Cell]) -> usize {
+pub(crate) fn used(cells: &[Cell]) -> usize {
     cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
 }
 
 /// The pen's looks `to`, if `style` does not have them already (its protection stays as it was: `protect`).
 fn pen(style: &mut Style, to: Style, out: &mut String) {
-    let to = Style { flags: (to.flags & !PROTECTED) | (style.flags & PROTECTED), ..to };
+    let to = Style { flags: to.visual().flags | (style.flags & PROTECTED), ..to };
     if std::mem::replace(style, to) != to {
         to.sgr(out);
     }
@@ -405,9 +413,9 @@ fn pen(style: &mut Style, to: Style, out: &mut String) {
 
 /// The pen's protection `to`'s (DECSCA), if `style` does not have it already.
 fn protect(style: &mut Style, to: Style, out: &mut String) {
-    if (style.flags ^ to.flags) & PROTECTED != 0 {
+    if style.protects() != to.protects() {
         style.flags ^= PROTECTED;
-        let _ = write!(out, "\x1b[{}\"q", u8::from(to.flags & PROTECTED != 0));
+        let _ = write!(out, "\x1b[{}\"q", u8::from(to.protects()));
     }
 }
 
@@ -450,9 +458,16 @@ fn print<const PROTECT: bool>(
     odd
 }
 
-/// Saves `cursor` (DECSC) before the screen is painted, temporarily setting a right margin at `cursor.col`
-/// if it waits to wrap at an interior column so the saved wrap survives replay; resets DECLRMM and DECOM afterward.
-fn save_cursor(cursor: Cursor, (rows, cols): (usize, usize), level4: bool, out: &mut String) {
+/// Saves `cursor` (DECSC), temporarily setting a right margin at `cursor.col` if it waits to wrap at an interior
+/// column so the saved wrap survives replay; resets DECLRMM and DECOM afterward. Where it waits, a space is printed
+/// before the screen is painted, or after, the character there again (but a wide one's first half: a space).
+fn save_cursor(
+    cursor: Cursor,
+    (rows, cols): (usize, usize),
+    level4: bool,
+    painted: Option<(&[Row], &Links)>,
+    out: &mut String,
+) {
     let (row, col) = (cursor.row.min(rows.saturating_sub(1)), cursor.col.min(cols.saturating_sub(1)));
     let interior = level4 && cursor.wrap && cursor.col > 0 && cursor.col + 1 < cols;
     let waits = cursor.wrap && (cursor.col + 1 == cols || interior);
@@ -461,14 +476,16 @@ fn save_cursor(cursor: Cursor, (rows, cols): (usize, usize), level4: bool, out: 
     }
     let on = if cursor.origin { 'h' } else { 'l' };
     let _ = write!(out, "\x1b[?6{on}\x1b[{};{}H", row + 1, col + 1);
-    if waits {
-        out.push_str("\x0f\x1b(B ");
+    let painted = painted.and_then(|(grid, links)| Some((grid.get(row)?, links)));
+    match painted.filter(|(cells, _)| waits && !cells.cells().get(col).is_some_and(Cell::is_wide)) {
+        Some((cells, links)) => again(cells, col, col + 1, (links, false), out),
+        None if waits => out.push_str("\x0f\x1b(B "),
+        None => {}
     }
     cursor.style.sgr(out);
     let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);
-    let protected = cursor.style.flags & PROTECTED != 0;
     let _ = write!(out, "\x1b({g0}\x1b){g1}{}", if set { '\x0e' } else { '\x0f' });
-    out.push_str(if protected { "\x1b[1\"q\x1b7\x1b[0\"q" } else { "\x1b7" });
+    out.push_str(if cursor.style.protects() { "\x1b[1\"q\x1b7\x1b[0\"q" } else { "\x1b7" });
     if interior {
         out.push_str("\x1b[?69l");
     }
@@ -485,7 +502,7 @@ fn place(
     (row, col, waits): (usize, usize, bool),
     (top, (left, right)): (usize, (usize, usize)),
     restore: Option<(usize, bool, bool)>,
-    links: &Links,
+    links: (&Links, bool),
     out: &mut String,
 ) {
     let wide_head = grid.get(row).and_then(|r| r.cells().get(col)).is_some_and(Cell::is_wide);
@@ -507,33 +524,39 @@ fn place(
             if cursor.origin { ('h', row.saturating_sub(top), col.saturating_sub(left)) } else { ('l', row, col) };
         let _ = write!(out, "\x1b[?6{on}\x1b[{};{}H", at_row + 1, at_col + 1);
     }
-    if let Some(cells) = grid.get(row).filter(|_| waits && !already_waits) {
-        let tail = cells.cells().get(col).is_some_and(Cell::is_tail);
-        let x = col.saturating_sub(usize::from(tail));
-        if let Some(cell) = cells.cells().get(x).filter(|cell| tail || !cell.is_wide()) {
-            // (U+200B if the character before would take it into its own, as in `paint`.)
-            let mut joiner = Joiner::default();
-            let before = cells.cells().iter().take(x).rev().find(|cell| !cell.is_tail());
-            joiner.apart(before.map(|cell| cells.str(cell)).unwrap_or_default());
-            let joins = joiner.apart(cells.str(cell));
-            out.push_str(if tail { "\x08" } else { "" });
-            out.push_str(if cell.is_protected() { "\x1b[1\"q" } else { "" });
-            cell.style.sgr(out);
-            let link = cell.link;
-            if link != 0 {
-                links.tell(link, out);
-            }
-            let edge = if col <= right { right + 1 } else { cells.cells().len() };
-            let text = told(cells.str(cell), edge.saturating_sub(x));
-            let _ = write!(out, "\x0f\x1b(B{}{text}", if joins { "\u{200b}" } else { "" });
-            if link != 0 {
-                links.tell(0, out);
-            }
-        }
+    let row =
+        grid.get(row).filter(|cells| waits && !already_waits && !cells.cells().get(col).is_some_and(Cell::is_wide));
+    let edge = if col <= right { right + 1 } else { row.map_or(0, |cells| cells.cells().len()) };
+    if let Some(row) = row {
+        again(row, col, edge, links, out);
     }
     cursor.style.sgr(out);
     let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);
     let _ = write!(out, "\x1b({g0}\x1b){g1}{}", if set { '\x0e' } else { '\x0f' });
+}
+
+/// Prints again the character at column `col` of `row` (the first half's, if it is a second), the cursor being
+/// there, in its looks, link and, with `protect`, protection (DECSCA, left so), the row's edge at `edge`.
+fn again(row: &Row, col: usize, edge: usize, (links, protect): (&Links, bool), out: &mut String) {
+    let tail = row.cells().get(col).is_some_and(Cell::is_tail);
+    let x = col.saturating_sub(usize::from(tail));
+    let Some(cell) = row.cells().get(x) else { return };
+    // (U+200B if the character before would take it into its own, as in `paint`.)
+    let mut joiner = Joiner::default();
+    let before = row.cells().iter().take(x).rev().find(|cell| !cell.is_tail());
+    joiner.apart(before.map(|cell| row.str(cell)).unwrap_or_default());
+    let joins = joiner.apart(row.str(cell));
+    out.push_str(if tail { "\x08" } else { "" });
+    out.push_str(if protect && cell.is_protected() { "\x1b[1\"q" } else { "" });
+    cell.style.sgr(out);
+    if cell.link != 0 {
+        links.tell(cell.link, out);
+    }
+    let text = told(row.str(cell), edge.saturating_sub(x));
+    let _ = write!(out, "\x0f\x1b(B{}{text}", if joins { "\u{200b}" } else { "" });
+    if cell.link != 0 {
+        links.tell(0, out);
+    }
 }
 
 /// What is printed of a cluster with `room` columns left in its row: one of more than one character that a

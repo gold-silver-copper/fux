@@ -2,7 +2,7 @@
 //! beyond its cells; and the rows that scroll.
 
 use crate::width::width;
-use crate::{Links, PROTECTED, Style};
+use crate::{Links, Style};
 use std::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
@@ -89,7 +89,7 @@ impl Cell {
 
     /// It is protected from a selective erase (DECSCA 1, or SPA).
     pub fn is_protected(&self) -> bool {
-        self.style.flags & PROTECTED != 0
+        self.style.protects()
     }
 
     /// The same, in `style`.
@@ -217,7 +217,7 @@ impl Row {
         Some(CellRef {
             text: self.str(cell),
             width,
-            style: Style { flags: cell.style.flags & !PROTECTED, ..cell.style },
+            style: cell.style.visual(),
             link: links.and_then(|links| links.get(cell.link)),
         })
     }
@@ -456,8 +456,9 @@ impl Grid {
     }
 
     /// Copies the cells of rows `rows` and columns `cols` to those from `to` on (DECCRA), as far as `end` (the last
-    /// row and column it may write), with their text, looks, protection and links: all taken first, so that a copy
-    /// over itself copies what was there. Half of a wide character, cut at an edge, is a blank (`Grid::each`).
+    /// row and column it may write), with their text, looks, protection and links: all those that fit taken first,
+    /// so that a copy over itself copies what was there. Half of a wide character cut at the copy's edge is a blank
+    /// of its looks, as is the other half of one written over (`Grid::each`).
     pub fn copy(
         &mut self,
         rows: RangeInclusive<usize>,
@@ -465,25 +466,29 @@ impl Grid {
         to: (usize, usize),
         end: (usize, usize),
     ) {
+        let room = |range: RangeInclusive<usize>, to: usize, end: usize| {
+            let n = (range.end() + 1).saturating_sub(*range.start()).min((end + 1).saturating_sub(to));
+            *range.start()..range.start() + n
+        };
+        let (rows, cols) = (room(rows, to.0, end.0), room(cols, to.1, end.1));
         let (mut text, mut taken) = (String::new(), Vec::new());
-        for row in self.rows.get(rows).into_iter().flatten() {
-            for cell in row.cells.get(cols.clone()).into_iter().flatten() {
+        for row in self.rows.get(rows.clone()).into_iter().flatten() {
+            for (x, cell) in cols.clone().zip(row.cells.get(cols.clone()).into_iter().flatten()) {
+                let cut = (x == cols.start && cell.is_tail()) || (x + 1 == cols.end && cell.is_wide());
+                let cell = if cut { Cell::space(cell.style) } else { *cell };
                 let at = text.len();
-                text.push_str(row.str(cell));
-                taken.push((*cell, at..text.len()));
+                text.push_str(row.str(&cell));
+                taken.push((cell, at..text.len()));
             }
         }
-        let wide = cols.end().saturating_sub(*cols.start()) + 1;
-        let high = taken.len() / wide;
         for (i, (cell, at)) in taken.into_iter().enumerate() {
-            let (y, x) = (to.0 + i / wide, to.1 + i % wide);
-            if let Some(row) = self.rows.get_mut(y).filter(|_| y <= end.0 && x <= end.1) {
+            let (y, x) = (to.0 + i / cols.len(), to.1 + i % cols.len());
+            if let Some(row) = self.rows.get_mut(y) {
                 row.set(x, cell, text.get(at).unwrap_or_default());
             }
         }
-        let last = end.1.min(to.1 + wide - 1);
-        for y in to.0..=end.0.min(to.0 + high.saturating_sub(1)) {
-            self.each(y, to.1..last + 1, |_| {});
+        for y in to.0..to.0 + rows.len() {
+            self.each(y, to.1..to.1 + cols.len(), |_| {});
         }
     }
 

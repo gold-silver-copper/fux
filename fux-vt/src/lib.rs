@@ -134,6 +134,16 @@ impl Style {
         self.flags & STRIKE != 0
     }
 
+    /// It protects what it writes (`PROTECTED`).
+    pub(crate) fn protects(self) -> bool {
+        self.flags & PROTECTED != 0
+    }
+
+    /// Its looks alone, all a reader is told (`CellRef`, `Cursor::style`, the pane's files): no protection.
+    pub(crate) fn visual(self) -> Style {
+        Style { flags: self.flags & !PROTECTED, ..self }
+    }
+
     /// Which of the kinds of underline that are not one plain line it has: 2 to 5, as SGR `4:N` counts them.
     fn kind(self) -> Option<u8> {
         self.underline.filter(|kind| *kind != Underline::Single).map(|kind| kind as u8)
@@ -442,7 +452,7 @@ impl Cursor {
 
     /// The look of what is written next: the pen (SGR), or for a saved cursor the one it brings back.
     pub fn style(&self) -> Style {
-        self.style
+        self.style.visual()
     }
 
     /// Whether it waits at the row's end to wrap: the next character goes on the next row.
@@ -2227,9 +2237,7 @@ impl Term {
             b"s" => format!("{};{}s", self.h_margins().0 + 1, self.h_margins().1 + 1),
             b" q" => format!("{} q", self.screen.cursor_shape.number()),
             // (As xterm, misc.c:4903: 1 only while DEC's protection is asked for.)
-            b"\"q" => {
-                format!("{}\"q", u8::from(self.guard == Guard::Dec && self.screen.cursor.style.flags & PROTECTED != 0))
-            }
+            b"\"q" => format!("{}\"q", u8::from(self.guard == Guard::Dec && self.screen.cursor.style.protects())),
             b"*x" => format!("{}*x", self.extent),
             _ => return self.respond("\x1bP0$r\x1b\\"),
         };
@@ -2496,15 +2504,15 @@ impl Term {
                 };
                 let guarded = self.erase(from, to, self.csi.private == b'?');
                 let whole = last == b'J' && from == first && to == end;
-                // (Both screens erased whole with no link open, as a replay begins: `Links::clean`.)
-                if whole && self.screen.links.active == 0 {
-                    self.screen.links.clean |= 1 << u8::from(self.screen.is_alt());
-                }
-                if whole
-                    && guarded
-                    && !self.screen.buffer().grid.iter().any(|row| row.cells().iter().any(Cell::is_protected))
-                {
-                    self.guard = Guard::Off;
+                let kept = || self.screen.buffer().grid.iter().any(|row| row.cells().iter().any(Cell::is_protected));
+                // (Both screens erased whole, nothing kept, with no link open, as a replay begins: `Links::clean`;
+                // and none of a protection kept, none asked for: `Guard`.)
+                if whole && !(guarded && kept()) {
+                    self.screen.links.clean |=
+                        u8::from(self.screen.links.active == 0) << u8::from(self.screen.is_alt());
+                    if guarded {
+                        self.guard = Guard::Off;
+                    }
                 }
             }
             (0, 0, b'X') => _ = self.erase((row, col), (row, col.saturating_add(n).min(self.screen.cols())), false),
@@ -2731,59 +2739,50 @@ impl Term {
             return;
         }
         self.cluster = None;
+        // DECCRA: to Ptd ; Pld, read as the rectangle's corner, as far as the screen or the margins (the page
+        // parameters are not read: there is one page, DEC's "last page" for any other).
+        if last == b'v' {
+            let to = (self.corner(5, (top, bottom), top), self.corner(6, (left, right), left));
+            return self.grid().copy(t..=b, l..=r, to, (bottom, right));
+        }
+        // DECFRA: Pch 32 to 126 (through the character set in GL), or from 160 on one a column wide (xterm takes past
+        // DEC's 255, charproc.c:5666; a wide one, which no cell holds, is ignored too); DECERA a space.
+        let narrow = |c: &char| width(c.encode_utf8(&mut [0; 4])) == 1;
+        let c = match (last, self.arg(0, 0)) {
+            (b'x', n @ (32..=126 | 160..)) => match u32::try_from(n).ok().and_then(char::from_u32).filter(narrow) {
+                Some(c) => c,
+                None => return,
+            },
+            (b'x', _) => return,
+            _ => ' ',
+        };
+        let gl = self.screen.cursor.graphics.get(usize::from(self.screen.cursor.shift)) == Some(&true);
+        let c = if gl { line_drawing(c) } else { c };
+        // DECCARA and DECRARA (ctlseqs): the looks each parameter from the fifth names (as many as are kept).
+        let mut ops = [0; 32];
+        ops.iter_mut().zip(self.csi.params.iter().skip(4)).for_each(|(op, param)| *op = param.0);
+        let ops = ops.get(..self.csi.params.len().saturating_sub(4)).unwrap_or(&ops);
         let (pen, cols, stream) = (self.pen(), self.screen.cols(), self.extent != 2 && matches!(last, b'r' | b't'));
-        let mut each: Box<dyn FnMut(&mut Cell)> = match last {
-            // DECCRA: to Ptd ; Pld, read as the rectangle's corner, as far as the screen or the margins (the page
-            // parameters are not read: there is one page, DEC's "last page" for any other).
-            b'v' => {
-                let to = (self.corner(5, (top, bottom), top), self.corner(6, (left, right), left));
-                return self.grid().copy(t..=b, l..=r, to, (bottom, right));
-            }
-            // DECFRA: Pch 32 to 126 (through the character set in GL), or from 160 on one a column wide (xterm takes
-            // past DEC's 255, charproc.c:5666; a wide one, which no cell holds, is ignored too); DECERA a space. As
-            // xterm's ScrnFillRectangle (screen.c:2678): in the pen's looks and protection, the colours the cell's
+        let (coloured, dec) = (pen.0.fg != Color::Default || pen.0.bg != Color::Default, self.guard == Guard::Dec);
+        let mut each = |cell: &mut Cell| match last {
+            // As xterm's ScrnFillRectangle (screen.c:2678): in the pen's looks and protection, the colours the cell's
             // unless the pen has one.
             b'x' | b'z' => {
-                let narrow = |c: &char| width(c.encode_utf8(&mut [0; 4])) == 1;
-                let c = match (last, self.arg(0, 0)) {
-                    (b'z', _) => ' ',
-                    (_, n @ (32..=126 | 160..)) => {
-                        match u32::try_from(n).ok().and_then(char::from_u32).filter(narrow) {
-                            Some(c) => c,
-                            None => return,
-                        }
-                    }
-                    _ => return,
-                };
-                let gl = self.screen.cursor.graphics.get(usize::from(self.screen.cursor.shift)) == Some(&true);
-                let c = if gl { line_drawing(c) } else { c };
-                let coloured = pen.0.fg != Color::Default || pen.0.bg != Color::Default;
-                Box::new(move |cell| {
-                    let (fg, bg) = if coloured { (pen.0.fg, pen.0.bg) } else { (cell.style.fg, cell.style.bg) };
-                    *cell = Cell::narrow(c, (Style { fg, bg, ..pen.0 }, pen.1));
-                })
+                let (fg, bg) = if coloured { (pen.0.fg, pen.0.bg) } else { (cell.style.fg, cell.style.bg) };
+                *cell = Cell::narrow(c, (Style { fg, bg, ..pen.0 }, pen.1));
             }
             // DECSERA: under DEC's protection a protected cell stays, the others are spaces in their own looks and
             // protection (xterm's ScrnWipeRectangle, screen.c:3092).
-            b'{' => {
-                let dec = self.guard == Guard::Dec;
-                Box::new(move |cell| *cell = if dec && cell.is_protected() { *cell } else { Cell::space(cell.style) })
-            }
-            // DECCARA and DECRARA (ctlseqs): the looks each parameter from the fifth names set or reset, or reversed;
-            // in a stream (DECSACE 0, 1) a cell with nothing in it stays as it is.
-            _ => {
-                let ops: Vec<u16> = self.csi.params.iter().skip(4).map(|p| p.0).collect();
-                let reverse = last == b't';
-                Box::new(move |cell| {
-                    if !(stream && *cell == Cell::blank(Style::default())) {
-                        ops.iter().for_each(|op| cell.style = change(cell.style, *op, reverse));
-                    }
-                })
-            }
+            b'{' if !(dec && cell.is_protected()) => *cell = Cell::space(cell.style),
+            b'{' => {}
+            _ => ops.iter().for_each(|op| cell.style = change(cell.style, *op, last == b't')),
         };
         for y in t..=b {
+            // (In a stream (DECSACE 0, 1) a cell never written stays as it is, as in xterm (screen.c:2995): here, a
+            // row's blanks past its last character.)
+            let written = self.screen.buffer().grid.get(y).map_or(0, |row| replay::used(row.cells()));
             let (from, to) = match stream {
-                true => (if y == t { l } else { 0 }, if y == b { r + 1 } else { cols }),
+                true => (if y == t { l } else { 0 }, (if y == b { r + 1 } else { cols }).min(written)),
                 false => (l, r + 1),
             };
             // (A wide character's looks are one: either half restyled restyles both.)
@@ -2822,7 +2821,8 @@ impl Term {
         let Cursor { row, col, wrap, .. } = self.screen.cursor;
         let wrap = wrap && (self.level4 || col + 1 == self.screen.cols());
         self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
-        (self.screen.main.saved, self.screen.alt.saved) = (Cursor::default(), Cursor::default());
+        // (The saved cursor of the screen shown alone, as xterm's DECSTR: charproc.c:14558.)
+        self.screen.buffer_mut().saved = Cursor::default();
     }
 
     fn move_rows(&mut self, n: usize, down: bool) {
