@@ -2,7 +2,7 @@
 //! beyond its cells; and the rows that scroll.
 
 use crate::width::width;
-use crate::{Links, Style};
+use crate::{Links, Style, UNDRAWN};
 use std::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
@@ -73,8 +73,20 @@ pub(crate) struct Cell {
 const _: () = assert!(size_of::<Cell>() <= 24);
 
 impl Cell {
+    /// A blank in `style`'s background, never drawn (`UNDRAWN`).
     pub fn blank(style: Style) -> Cell {
-        Cell::space(Style { bg: style.bg, ..Style::default() })
+        Cell::space(Style { bg: style.bg, flags: UNDRAWN, ..Style::default() })
+    }
+
+    /// Something was drawn in it since it was cleared (xterm's CHARDRAWN): not a scroll's or a resize's blank, nor one
+    /// of an erase to the row's end.
+    pub fn is_drawn(&self) -> bool {
+        self.style.flags & UNDRAWN == 0
+    }
+
+    /// The same, drawn.
+    pub fn drawn(self) -> Cell {
+        Cell { style: Style { flags: self.style.flags & !UNDRAWN, ..self.style }, ..self }
     }
 
     /// A space in `style`, of no link.
@@ -255,11 +267,11 @@ impl Row {
         self.cells.split_last().filter(|_| goes_on && self.gap()).map_or(&self.cells, |(_, text)| text)
     }
 
-    /// Writes blanks of `style` over `cells`. Its first cell written over, the row goes on from
-    /// none; a gap written over is none.
-    fn fill(&mut self, cells: Range<usize>, style: Style) {
+    /// Writes `blank` over `cells`. Its first cell written over, the row goes on from none; a gap written over is
+    /// none.
+    fn fill(&mut self, cells: Range<usize>, blank: Cell) {
         if let Some(over) = self.cells.get_mut(cells.clone()).filter(|over| !over.is_empty()) {
-            over.fill(Cell::blank(style));
+            over.fill(blank);
             self.continues &= cells.start > 0;
             self.gaps.retain(|gap| !cells.contains(gap));
             // (Written over whole with a blank, it has no cluster left.)
@@ -430,7 +442,7 @@ impl Grid {
             if let Some(lead) = cols.checked_sub(1).and_then(|lead| row.cells.get(lead).copied())
                 && row.cells.get(cols).is_some_and(Cell::is_tail)
             {
-                row.fill(cols - 1..cols, lead.style);
+                row.fill(cols - 1..cols, Cell::blank(lead.style));
             }
             row.cells.resize(cols, cell);
             row.gaps.retain(|gap| *gap < cols);
@@ -438,10 +450,10 @@ impl Grid {
         self.cols = cols;
     }
 
-    /// Writes blanks of `cell`'s looks over `cells` of row `row` (`Row::fill`).
-    pub fn fill(&mut self, row: usize, cells: Range<usize>, cell: Cell) {
+    /// Writes `blank` over `cells` of row `row` (`Row::fill`).
+    pub fn fill(&mut self, row: usize, cells: Range<usize>, blank: Cell) {
         if let Some(row) = self.rows.get_mut(row) {
-            row.fill(cells, cell.style);
+            row.fill(cells, blank);
         }
     }
 
@@ -455,10 +467,17 @@ impl Grid {
         }
     }
 
+    /// `f` on the looks of each of cells `cells` of row `row`, its text as it was.
+    pub fn restyle(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Style)) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.cells.get_mut(cells).into_iter().flatten().for_each(|cell| f(&mut cell.style));
+        }
+    }
+
     /// Copies the cells of rows `rows` and columns `cols` to those from `to` on (DECCRA), as far as `end` (the last
-    /// row and column it may write), with their text, looks, protection and links: all those that fit taken first,
-    /// so that a copy over itself copies what was there. Half of a wide character cut at the copy's edge is a blank
-    /// of its looks, as is the other half of one written over (`Grid::each`).
+    /// row and column it may write), with their text, looks, protection and links, drawn (xterm's, screen.c:2872):
+    /// all those that fit taken first, so that a copy over itself copies what was there. Half of a wide character cut
+    /// at the copy's edge is a blank of its looks, as is the other half of one written over (`Grid::each`).
     pub fn copy(
         &mut self,
         rows: RangeInclusive<usize>,
@@ -475,7 +494,7 @@ impl Grid {
         for row in self.rows.get(rows.clone()).into_iter().flatten() {
             for (x, cell) in cols.clone().zip(row.cells.get(cols.clone()).into_iter().flatten()) {
                 let cut = (x == cols.start && cell.is_tail()) || (x + 1 == cols.end && cell.is_wide());
-                let cell = if cut { Cell::space(cell.style) } else { *cell };
+                let cell = if cut { Cell::space(cell.style) } else { *cell }.drawn();
                 let at = text.len();
                 text.push_str(row.str(&cell));
                 taken.push((cell, at..text.len()));
@@ -531,7 +550,7 @@ impl Grid {
     /// already), going on from none and with no gap.
     pub fn empty(&mut self, row: usize, used: usize, blank: Cell) {
         if let Some(row) = self.rows.get_mut(row) {
-            row.fill(0..used, blank.style);
+            row.fill(0..used, blank);
             row.continues = false;
             row.gaps.clear();
             row.text.clear();
@@ -611,9 +630,9 @@ impl Grid {
                 }
                 let (kept, kept_wide) = row.kept(source.str(&cell), wide, |c| c == x || (wide && c == x + 1));
                 if !row.put(x, kept, kept_wide, (cell.style, cell.link)) {
-                    row.fill(x..x + 1 + usize::from(wide), blank.style);
+                    row.fill(x..x + 1 + usize::from(wide), blank);
                 } else if wide && !kept_wide {
-                    row.fill(x + 1..x + 2, blank.style);
+                    row.fill(x + 1..x + 2, blank);
                 }
             }
         }

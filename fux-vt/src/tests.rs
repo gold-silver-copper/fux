@@ -1231,7 +1231,7 @@ fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
             .grid
             .iter()
             .flat_map(|row| row.cells())
-            .all(|cell| cell.style == Style { bg: cell.style.bg, ..Style::default() })
+            .all(|cell| cell.style.visual() == Style { bg: cell.style.bg, ..Style::default() })
     );
     // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
     term.feed(b"\x1b[1;5HX\x1b[2;1HY");
@@ -2168,9 +2168,17 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         (seed % n as u64) as usize
     };
     let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
+    // (Told otherwise: with no protection asked for and the alternate screen shown, the protection of the pen and of
+    // the cell it waits on, if neither saved cursor's pen has one to bring back after EPA: `Term::replay`.)
+    let lossy = |t: &Term| {
+        let (screen, c) = (&t.screen, t.screen.cursor);
+        let under = screen.alt.grid.get(c.row).and_then(|row| row.cells().get(c.col)).is_some_and(Cell::is_protected);
+        let saved = [&screen.main, &screen.alt].iter().any(|buffer| buffer.saved.style.protects());
+        t.guard == Guard::Off && screen.is_alt() && !saved && (c.style.protects() || (c.wrap && under))
+    };
     // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
     // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
-    let state = |term: &Term, of: &Term, as_told: bool| {
+    let state = |term: &Term, of: &Term| {
         let (screen, (top, bottom), (left, right)) = (&term.screen, term.margins(), term.h_margins());
         let (rows, cols, alt) = (screen.rows(), screen.cols(), of.screen.is_alt());
         // (Told otherwise: a saved cursor past the screen is where DECRC brings it back.)
@@ -2183,6 +2191,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
         // or outside horizontal margins on the saved cursor's row, which DECRC brings back.)
         let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
+        live.style = if lossy(term) { live.style.visual() } else { live.style };
         let raw_col = live.col.min(cols - 1);
         let can_reach = !(restored.col < raw_col && restored.col <= right && raw_col > right)
             && !(restored.col > raw_col && restored.col >= left && raw_col < left);
@@ -2215,46 +2224,34 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         if live_wide && !restored_waits {
             live.wrap = false;
         }
-        // (Told otherwise: the pen's protection, while none is asked for (no sequence but DECSCA and SPA sets it).)
-        if as_told && term.guard == Guard::Off {
-            live.style = live.style.visual();
-        }
         let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
         let grids = alt_grid.map(|(buffer, which)| {
             let grid = &buffer.grid;
             let shown = (which == screen.which).then_some(live);
-            let mut saved = saved[usize::from(which == Which::Alt)];
-            // (Told otherwise, while no protection is asked for: on the screen shown, the protection of the saved
-            // cursor's pen and of the character a cursor waits on, which is printed again, as a live one's.)
-            let off = as_told && term.guard == Guard::Off && shown.is_some();
-            let waiting = shown.into_iter().chain(off.then_some(saved));
-            let waits = |y: usize| waiting.clone().any(|c| c.wrap && c.row == y && c.col + 1 == cols);
-            let on = |c: Cursor, y: usize, x: usize, row: &Row| {
-                c.wrap
-                    && c.row == y
-                    && (c.col == x || (c.col == x + 1 && row.cells().get(c.col).is_some_and(Cell::is_tail)))
-            };
+            let saved = saved[usize::from(which == Which::Alt)];
+            let waits = |y: usize| shown.is_some_and(|c| c.wrap && c.row == y && c.col + 1 == cols);
             let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
                 let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
                 // (Not told: the first row going on from the one before; a gap but before a wide character
                 // wrapped, and under a cursor that waits to wrap there, whose character is printed again.)
-                // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first.)
+                // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first; a cell
+                // never drawn that begins a row wrapped into, ends one that goes on or a cursor waits on, as drawn.)
                 let cols = row.cells().len();
                 let cells = (0..cols).filter_map(|x| row.linked(x, Some(&screen.links))).enumerate();
+                let tail = |x: usize| row.cells().get(x).is_some_and(Cell::is_tail);
+                let on = |x: usize, c: Cursor| c.wrap && c.row == y && (c.col == x || (c.col == x + 1 && tail(c.col)));
                 let cell = |(x, c): (usize, CellRef)| {
-                    let under = shown.into_iter().chain([saved]).any(|c| off && on(c, y, x, row));
-                    let protected = row.cells().get(x).is_some_and(Cell::is_protected) && !under;
-                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from), protected)
+                    let (raw, waits) = (row.cells().get(x), shown.is_some_and(|c| on(x, c)));
+                    let ends = (x == 0 && y > 0 && row.continues()) || (goes_on && x + 1 == cols) || waits;
+                    let protected = raw.is_some_and(Cell::is_protected) && !(waits && lossy(term));
+                    let marks = (protected, ends || raw.is_some_and(Cell::is_drawn));
+                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from), marks)
                 };
                 let cells: Vec<(String, _, _, _, _)> = cells.map(cell).collect();
                 (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
             });
-            let rows = rows.collect::<Vec<_>>();
-            if off {
-                saved.style = saved.style.visual();
-            }
             // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
-            (which == Which::Main || alt).then(|| (rows, cursor(saved)))
+            (which == Which::Main || alt).then(|| (rows.collect::<Vec<_>>(), cursor(saved)))
         });
         // (Not told: a colour the program did not set, nor the tab stops past the right edge.)
         let colours: Vec<_> = of.palette.0.keys().map(|slot| term.palette.0.get(slot).copied()).collect();
@@ -2319,13 +2316,8 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         c.feed(&replay);
         let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
         let replayed = String::from_utf8_lossy(&replay);
-        assert_eq!(
-            state(&a, &a, true),
-            state(&b, &a, true),
-            "step {step}: {what:?}, into {junk:?}, replay {replayed:?}"
-        );
-        // (A replay is its own, but where something was told otherwise.)
-        assert!(c.replay() == replay || state(&a, &a, false) != state(&a, &a, true), "step {step}: {what:?}");
+        assert_eq!(state(&a, &a), state(&b, &a), "step {step}: {what:?}, into {junk:?}, replay {replayed:?}");
+        assert!(c.replay() == replay || lossy(&a), "step {step}: {what:?}");
         let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
         for (n, seen) in [
             screen.is_alt(),
@@ -3145,8 +3137,36 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
     // a rectangle (DECSACE 2) is its corners' columns, every cell in it.
     let mut t = term(4, 3, "abcd\r\nefgh\r\nij\x1b[1;2;3;3;1$r");
     assert_eq!(bold(&t), ".BBB/BBBB/BB..");
-    // (A space printed is a character; as xterm (screen.c:2995) only a row's blanks past its last are not.)
+    // A cell nothing was drawn in is passed over, a space printed is not, nor the blank of an erase short of the row's
+    // end (xterm 411: screen.c:2995-3001, util.c:2253): so too after a replay, a resize, and of DECCRA's copy (drawn).
     assert_eq!(bold(&term(4, 3, "a b\x1b[1;1;1;4;1$r")), "BBB./..../....");
+    for (fed, then, bolds) in [
+        ("a ", "", "BB../..../...."),
+        ("abc\x1b[2G\x1b[X", "", "BBB./..../...."),
+        ("abcd\x1b[2G\x1b[K", "", "B.../..../...."),
+        ("A\x1b[3GB", "", "B.B./..../...."),
+        ("a\x1b[1;1;1;4;1;2;1;1$v", "", "B.../BBBB/...."),
+        ("a\r\nb", "\x1b[S", "B.../..../...."),
+    ] {
+        let mut t = term(4, 3, fed);
+        let mut r = Term::new(4, 3);
+        r.feed(&t.replay());
+        let mut wide = term(4, 3, fed);
+        wide.resize(5, 3, None);
+        for t in [&mut t, &mut r, &mut wide] {
+            t.feed(format!("{then}\x1b[1;1;2;4;1$r").as_bytes());
+            assert_eq!(bold(t), bolds, "{fed:?}");
+        }
+    }
+    // In a rectangle such a cell is drawn first. DECSACE keeps any Ps and tells it (charproc.c:5697, misc.c:4979).
+    assert_eq!(bold(&term(4, 3, "a\x1b[2*x\x1b[1;1;1;4;1$r")), "BBBB/..../....");
+    let mut three = term(4, 3, "abcd\r\nefgh\r\nij\x1b[2*x\x1b[3*x\x1b[1;2;3;3;1$r\x1bP$q*x\x1b\\");
+    assert_eq!((bold(&three), &three.take(0).reply[..]), (".BBB/BBBB/BB..".into(), &b"\x1bP1$r3*x\x1b\\"[..]));
+    // The text is as it was: a wrap's gap stays.
+    let mut gap = term(3, 2, "ab界");
+    let text = gap.plain();
+    gap.feed(b"\x1b[2*x\x1b[1;3;1;3;99$r");
+    assert_eq!(gap.plain(), text);
     t.feed(b"\x1b[2*x\x1b[1;2;3;3;1$t");
     assert_eq!(bold(&t), "...B/B..B/B.B.");
     // Either half of a wide character restyles both.
@@ -3165,6 +3185,12 @@ fn a_replay_is_followed_by_the_cells_printed_and_erased_after_its_source() {
         // DEC's, a saved pen protected and DECSACE 2, at level 3; ISO's.
         ("\x1b[63\"p\x1b[1\"qA\x1b[0\"qB\x1b[1;5H\x1b[1\"q\x1b7\x1b[0\"q\x1b[2*x", "\x1b8C\x1b[?2J\x1b[1;1;2;6;1$r"),
         ("\x1bVA\x1bWB\x1bV", "C\x1b[1;1H\x1b[2K\x1b[64\"p\x1b[1;1;2;2;1$r"),
+        // None asked for since an erase of the whole screen kept nothing: the pen, a saved one and the cell a cursor
+        // waits on still protect, on either screen.
+        ("\x1b[1\"q\x1b[?2J", "A\x1b[0\"q\x1b[?2K"),
+        ("\x1b[?1049h\x1b[1\"q\x1b[?2J", "A\x1b[0\"q\x1b[?2K"),
+        ("\x1b[1\"q\x1b7\x1b[0\"q\x1b[?2J", "\x1b8A\x1b[0\"q\x1b[?2K"),
+        ("\x1b[1\"qABCDEF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
     ] {
         for into in ["", junk] {
             let (mut a, mut b) = (term(6, 2, source), term(6, 2, into));

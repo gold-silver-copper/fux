@@ -2,7 +2,7 @@
 
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
-use crate::{Cursor, CursorShape, Guard, Links, Modes, MouseMode, PROTECTED, Style, Term, Which, with_next};
+use crate::{Buffer, Cursor, CursorShape, Guard, Links, Modes, MouseMode, PROTECTED, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
@@ -27,7 +27,11 @@ impl Term {
     /// 11); the title and the icon's name the program set, empty too; the scroll region; the cursor (origin mode,
     /// place, pen and its protection, DEC's or ISO's, character sets); DECSACE; the modes; synchronized output
     /// ended, but if the program has it on; the link (OSC 8) open, if one is, so that what is printed next is part
-    /// of it. A cell's link is told around it, each ended at its row's end, and its protection before it. A row the
+    /// of it. A cell's link is told around it, each ended at its row's end, and its protection before it; one never
+    /// drawn (`Cell::is_drawn`) is erased (EL), not printed. With no protection asked for (`Guard`) and something told
+    /// protected, that is told as a program comes to it, by DECSCA and an erase of a whole screen that keeps nothing:
+    /// with the main screen shown, of the alternate one, at the end; else of the alternate one as it is entered, which
+    /// is then painted in the pen's protection, and what has none printed again after EPA. A row the
     /// text wraps into is told by wrapping into it, a cursor that waits to wrap by printing its row's last character
     /// again, as a program does; after a cell that is not one ASCII character the next is put by its column (CHA),
     /// in case a terminal measures it otherwise, and a row the next does not go on from is erased past its last cell
@@ -48,10 +52,9 @@ impl Term {
     /// stack cannot be emptied (a program's `CSI 23 t` may bring back one the terminal had); modes 2048 and 2031, as
     /// the reports a program asked for are its holder's to send; the outer colours told (`Term::tell_colours`), the
     /// terminal's own. With the main screen shown, the alternate one (xterm clears it as it leaves it and tmux drops
-    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: while no protection is asked
-    /// for (since a reset, or an erase of the whole screen that kept nothing), what DECSCA alone would protect, as
-    /// unprotected: the pen, and with a cell told protected (the reset then told after the screen shown is painted)
-    /// that screen's saved cursor's pen and the character a cursor waits on there; a cursor in origin mode
+    /// it) with its saved cursor and keyboard flags (those on top are none); a cell never drawn that a wrap or wait
+    /// needs printed; after that EPA, the protection of the pen or the cell it waits on, unless a saved cursor's pen
+    /// has one to bring back (DECRC: DECSCA and SPA ask for protection). Told otherwise: a cursor in origin mode
     /// above the scroll region (only DECRC puts one there, and the saved cursor it would come from is wanted for its
     /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings it
     /// back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's CHA
@@ -112,14 +115,14 @@ impl Term {
             if temp_lr { raw_col } else { h_margins.1 },
             need_wrap,
         );
-        // (Anything told protected, while no protection was asked for since a reset: `Guard`.)
-        let buffers =
-            [Some(&self.screen.main), (shown == Which::Alt).then_some(&self.screen.alt)].into_iter().flatten();
-        let mut styles = buffers.flat_map(|buffer| buffer.grid.iter().flat_map(Row::cells).map(|cell| cell.style));
-        let pens = [self.screen.main.saved.style, self.screen.alt.saved.style];
-        let told =
-            styles.any(Style::protects) || pens.iter().take(1 + usize::from(shown == Which::Alt)).any(|s| s.protects());
-        let reset = self.guard == Guard::Off && told;
+        // (Where the cursor's wait is made by printing its character again, as `place` does.)
+        let wide = grid.get(live_at.0).and_then(|row| row.cells().get(live_at.1)).is_some_and(Cell::is_wide);
+        let again = !wide && !(restore && saved.1 == live_at.1 && saved.2 && need_wrap);
+        // (Anything told protected, while no protection is asked for: `Guard`.)
+        let protected = |buffer: &Buffer| buffer.grid.iter().flat_map(Row::cells).any(Cell::is_protected);
+        let told = [Some(&self.screen.main), (shown == Which::Alt).then_some(&self.screen.alt)].into_iter().flatten();
+        let off = self.guard == Guard::Off
+            && (cursor.style.protects() || told.into_iter().any(|b| b.saved.style.protects() || protected(b)));
         for which in [Some(Which::Main), (shown == Which::Alt).then_some(Which::Alt)].into_iter().flatten() {
             let buffer = if which == Which::Alt { &self.screen.alt } else { &self.screen.main };
             if which == Which::Alt {
@@ -130,16 +133,19 @@ impl Term {
                     out.push_str("\x1b[0\"q");
                 }
             }
-            let (grid, size) = (&buffer.grid, (buffer.grid.len(), buffer.grid.cols()));
-            save_cursor(buffer.saved, size, self.level4, None, &mut out);
-            let wait = (which == shown && live_at.2 && live_at.1 + 1 == grid.cols()).then_some(live_at.0);
-            paint(grid, wait, &self.screen.links, &mut out);
-            if reset && which == shown {
-                // (None asked for since a reset, told by one (DECSTR, which takes the saved cursor of the screen shown
-                // too, as xterm's): that cursor saved again.)
-                out.push_str("\x1b[!p");
-                let saved = Cursor { style: buffer.saved.style.visual(), ..buffer.saved };
-                save_cursor(saved, size, self.level4, Some((grid, &self.screen.links)), &mut out);
+            let grid = &buffer.grid;
+            save_cursor(buffer.saved, (grid.len(), grid.cols()), self.level4, &mut out);
+            let wait = (which == shown && live_at.2).then_some((live_at.0, live_at.1, again));
+            // (None asked for, the alternate screen shown: an erase of it, empty yet, that keeps nothing; then the
+            // pen's protection, after EPA, from a saved cursor that has it, if one does.)
+            let under = grid.get(live_at.0).and_then(|row| row.cells().get(live_at.1));
+            let needs = cursor.style.protects() || under.is_some_and(|cell| live_at.2 && cell.is_protected());
+            let pen = (off && which == Which::Alt).then_some(needs || protected(buffer));
+            let _ = pen.map(|pen| write!(out, "\x1b[{}\"q\x1b[?2J", u8::from(pen)));
+            if paint(grid, wait, &self.screen.links, pen, &mut out) && needs {
+                let from = [(&self.screen.alt, "\x1b8"), (&self.screen.main, "\x1b[?47l\x1b8\x1b[?47h")];
+                let from = from.into_iter().find(|(buffer, _)| buffer.saved.style.protects());
+                out.push_str(from.map_or("", |(_, how)| how));
             }
             // (Never a bare `CSI u`, which a terminal that knows no flags may take for DECRC.)
             let (flags, kept) = &buffer.keys;
@@ -176,21 +182,27 @@ impl Term {
             live_at,
             (margins.0, place_h),
             restore.then_some((saved.1, saved.2, need_wrap)),
-            (&self.screen.links, !reset),
+            (&self.screen.links, !(off && shown == Which::Alt)),
             &mut out,
         );
         // The pen's protection, and whose it is: ISO's (SPA, then EPA if the pen has none), DEC's or none.
         let protected = cursor.style.protects();
         let _ = match self.guard {
             Guard::Iso => write!(out, "\x1bV{}", if protected { "" } else { "\x1bW" }),
-            Guard::Dec => write!(out, "\x1b[{}\"q", u8::from(protected)),
-            Guard::Off => Ok(()),
+            Guard::Off if !off => Ok(()),
+            Guard::Off if shown == Which::Alt => out.write_str(if protected { "" } else { "\x1bW" }),
+            _ => write!(out, "\x1b[{}\"q", u8::from(protected)),
         };
         if temp_lr {
             out.push_str("\x1b[?69l");
             if self.screen.declrmm {
                 out.push_str("\x1b[?69h");
             }
+        }
+        // (None asked for, the main screen shown: as the source may have come to it, by an erase that keeps nothing,
+        // of the alternate screen (not told), the cursor saved there and brought back.)
+        if off && shown == Which::Main {
+            out.push_str("\x1b[?47h\x1b7\x1b[2J\x1b[?2J\x1b8\x1b[?47l");
         }
         // The modes that are not as a reset leaves them (the keypad's as most terminals know it).
         let (screen, mut modes) = (&self.screen, self.screen.modes);
@@ -241,11 +253,11 @@ impl Term {
                 Style::default()
             });
             // (The cells it has room for: not a wide character's first half, its second cut off.)
-            let end = used(row.cells()).min(cols);
+            let end = used(row.cells(), false).min(cols);
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
-            let odd =
-                print::<false>(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
+            let (edge, told) = (cols.min(row.cells().len()), (links, false, (false, false, None)));
+            let odd = print::<false>(row, end, edge, &mut Joiner::default(), style, told, &mut out);
             if end < cols {
                 pen(style, Style::default(), &mut out);
                 if odd {
@@ -365,25 +377,33 @@ fn same(Shot(old, was): &Shot, row: &Row, links: &Links) -> bool {
 
 /// The rows of a screen, cleared first, each from its first column: a row that the next goes on from is
 /// written to its end, and the next is wrapped into (a wide character that had no room in the last cell
-/// leaves its gap there, but on the row where a cursor `waits`, which writes it over); another ends where its
+/// leaves its gap there, but where the cursor `wait`s, which writes it over); another ends where its
 /// blanks do. After a cell that is not one ASCII character the next is put by its column, but where it is
 /// wrapped into, and after the last of a row that ends so the rest is erased. U+200B keeps apart two characters
-/// that would read as one where they are kept as one.
-fn paint(grid: &[Row], wait: Option<usize>, links: &Links, out: &mut String) {
+/// that would read as one where they are kept as one. A cell is drawn or not as it is (`print`), the gap too (ICH
+/// or ECH); protected or not as it is, or all printed in the pen's protection `fix`, and if that is one, those
+/// with none printed again with none (EPA): whether they were. (`wait`: row, column, whether printed again.)
+fn paint(grid: &[Row], wait: Option<(usize, usize, bool)>, links: &Links, fix: Option<bool>, out: &mut String) -> bool {
     out.push_str("\x1b[m\x1b[2J\x0f\x1b(B");
     let (mut style, mut joiner) = (Style::default(), Joiner::default());
-    for (y, (row, goes_on)) in with_next(grid).enumerate() {
+    let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
+        let wide = grid.get(y + 1).and_then(|next| next.cells().first()).is_some_and(Cell::is_wide);
+        let (cells, at) = (row.cells(), |x: usize| wait.filter(|wait| (wait.0, wait.1) == (y, x)));
+        let gap = goes_on && wide && row.gap() && at(cells.len().saturating_sub(1)).is_none();
+        let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(cells, true) };
+        // (Wrapped into, a row has a character at least.)
         let wrapped = y > 0 && row.continues();
+        let again = wait.filter(|wait| wait.0 == y && wait.2).map(|wait| wait.1);
+        (y, row, (wrapped, goes_on, again), gap, used.max(usize::from(wrapped)).max(again.map_or(0, |x| x + 1)))
+    });
+    let rows: Vec<_> = rows.collect();
+    for &(y, row, ends @ (wrapped, goes_on, _), gap, end) in &rows {
         if !wrapped {
             let _ = write!(out, "\x1b[{};1H", y + 1);
             joiner = Joiner::default();
         }
-        let wide = grid.get(y + 1).and_then(|next| next.cells().first()).is_some_and(Cell::is_wide);
-        let (cells, gap) = (row.cells(), goes_on && wide && row.gap() && wait != Some(y));
-        let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(cells) };
-        // (Wrapped into, a row has a character at least.)
-        let end = used.max(usize::from(wrapped));
-        if print::<true>(row, end, row.cells().len(), &mut joiner, &mut style, links, out)
+        let how = (links, fix.is_none(), ends);
+        if print::<true>(row, end, row.cells().len(), &mut joiner, &mut style, how, out)
             && !goes_on
             && end < row.cells().len()
         {
@@ -392,15 +412,36 @@ fn paint(grid: &[Row], wait: Option<usize>, links: &Links, out: &mut String) {
         }
         if let Some(last) = row.cells().last().filter(|_| gap) {
             pen(&mut style, last.style, out);
-            let _ = write!(out, "\x1b[{}G\x1b[X", row.cells().len());
+            let _ = write!(out, "\x1b[{}G\x1b[{}", row.cells().len(), if last.is_drawn() { '@' } else { 'X' });
         }
     }
-    protect(&mut style, Style::default(), out);
+    if fix.is_none() {
+        protect(&mut style, Style::default(), out);
+    }
+    let mut any = false;
+    for (y, row, ends, _, end) in rows.into_iter().filter(|_| fix == Some(true)) {
+        for (x, cell) in row.cells().iter().enumerate().take(end) {
+            if !cell.is_tail() && !cell.is_protected() && printed(x, cell, ends, row.cells().len()) {
+                out.push_str(if std::mem::replace(&mut any, true) { "" } else { "\x1bW" });
+                let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+                again(row, x, row.cells().len(), (links, false), out);
+            }
+        }
+    }
+    any
 }
 
-/// How many of `cells` are up to the last that is not a blank of the default pen.
-pub(crate) fn used(cells: &[Cell]) -> usize {
-    cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
+/// Whether `print` prints cell `x` of a row `len` long: drawn, or the first of a row `wrapped` into, the last of one
+/// that `goes_on` or where the cursor waits (`again`).
+fn printed(x: usize, cell: &Cell, (wrapped, goes_on, again): (bool, bool, Option<usize>), len: usize) -> bool {
+    cell.is_drawn() || (x == 0 && wrapped) || (goes_on && x + 1 == len) || again == Some(x)
+}
+
+/// How many of `cells` are up to the last that is not a blank of the default pen (nor, if `drawn`, drawn).
+fn used(cells: &[Cell], drawn: bool) -> usize {
+    let blank = Cell::blank(Style::default());
+    let blank = |cell: &Cell| if drawn { *cell == blank } else { cell.drawn() == blank.drawn() };
+    cells.iter().rposition(|cell| !blank(cell)).map_or(0, |last| last + 1)
 }
 
 /// The pen's looks `to`, if `style` does not have them already (its protection stays as it was: `protect`).
@@ -422,26 +463,36 @@ fn protect(style: &mut Style, to: Style, out: &mut String) {
 /// Prints the cells of `row` before column `end`, from where the cursor is, in their pens and links, the row's
 /// edge (where a cluster drawn past it is told by its first character) at column `edge`: after a cell that is
 /// not one ASCII character the next is put by its column (CHA), and U+200B keeps apart two characters that
-/// would read as one where they are kept as one (`joiner` has those printed before); with `PROTECT`, each cell's
-/// protection (`protect`). Whether the last is not one ASCII character.
-fn print<const PROTECT: bool>(
+/// would read as one where they are kept as one (`joiner` has those printed before). With `REPLAY`, each cell's
+/// protection (`protect`), if `toggles`, and one not `printed` erased (EL) with what follows. Whether the last is
+/// not one ASCII character, or the rest of the row is not as a reset leaves it.
+fn print<const REPLAY: bool>(
     row: &Row,
     end: usize,
     edge: usize,
     joiner: &mut Joiner,
     style: &mut Style,
-    links: &Links,
+    (links, toggles, ends): (&Links, bool, (bool, bool, Option<usize>)),
     out: &mut String,
 ) -> bool {
-    let (mut odd, mut link) = (false, 0);
+    let (mut odd, mut link, blank) = (false, 0, Cell::blank(Style::default()));
+    let (mut erased, len) = (blank, row.cells().len());
     for (x, cell) in row.cells().iter().enumerate().take(end).filter(|(_, cell)| !cell.is_tail()) {
+        if REPLAY && !printed(x, cell, ends, len) {
+            if std::mem::replace(&mut erased, *cell) != *cell {
+                pen(style, cell.style, out);
+                let _ = write!(out, "\x1b[{}G\x1b[K", x + 1);
+            }
+            odd = true;
+            continue;
+        }
         if std::mem::take(&mut odd) {
             let _ = write!(out, "\x1b[{}G", x + 1);
         }
         if std::mem::replace(&mut link, cell.link) != cell.link {
             links.tell(link, out);
         }
-        if PROTECT {
+        if REPLAY && toggles {
             protect(style, cell.style, out);
         }
         pen(style, cell.style, out);
@@ -455,19 +506,12 @@ fn print<const PROTECT: bool>(
     if link != 0 {
         links.tell(0, out);
     }
-    odd
+    odd || erased != blank
 }
 
-/// Saves `cursor` (DECSC), temporarily setting a right margin at `cursor.col` if it waits to wrap at an interior
-/// column so the saved wrap survives replay; resets DECLRMM and DECOM afterward. Where it waits, a space is printed
-/// before the screen is painted, or after, the character there again (but a wide one's first half: a space).
-fn save_cursor(
-    cursor: Cursor,
-    (rows, cols): (usize, usize),
-    level4: bool,
-    painted: Option<(&[Row], &Links)>,
-    out: &mut String,
-) {
+/// Saves `cursor` (DECSC) before the screen is painted, temporarily setting a right margin at `cursor.col`
+/// if it waits to wrap at an interior column so the saved wrap survives replay; resets DECLRMM and DECOM afterward.
+fn save_cursor(cursor: Cursor, (rows, cols): (usize, usize), level4: bool, out: &mut String) {
     let (row, col) = (cursor.row.min(rows.saturating_sub(1)), cursor.col.min(cols.saturating_sub(1)));
     let interior = level4 && cursor.wrap && cursor.col > 0 && cursor.col + 1 < cols;
     let waits = cursor.wrap && (cursor.col + 1 == cols || interior);
@@ -476,11 +520,8 @@ fn save_cursor(
     }
     let on = if cursor.origin { 'h' } else { 'l' };
     let _ = write!(out, "\x1b[?6{on}\x1b[{};{}H", row + 1, col + 1);
-    let painted = painted.and_then(|(grid, links)| Some((grid.get(row)?, links)));
-    match painted.filter(|(cells, _)| waits && !cells.cells().get(col).is_some_and(Cell::is_wide)) {
-        Some((cells, links)) => again(cells, col, col + 1, (links, false), out),
-        None if waits => out.push_str("\x0f\x1b(B "),
-        None => {}
+    if waits {
+        out.push_str("\x0f\x1b(B ");
     }
     cursor.style.sgr(out);
     let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);

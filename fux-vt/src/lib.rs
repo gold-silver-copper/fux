@@ -80,6 +80,8 @@ pub const HIDDEN: u8 = 16;
 pub const STRIKE: u8 = 32;
 /// A cell's protection (DECSCA 1, or SPA): no look, and never told to a reader (`CellRef`, the pane's files).
 pub(crate) const PROTECTED: u8 = 64;
+/// A cell nothing was drawn in since it was cleared (xterm's CHARDRAWN unset): no look either, and in no pen.
+pub(crate) const UNDRAWN: u8 = 128;
 
 /// The underline style of a cell, when underlined: SGR `4:N` numbers them 1 to 5.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -139,9 +141,9 @@ impl Style {
         self.flags & PROTECTED != 0
     }
 
-    /// Its looks alone, all a reader is told (`CellRef`, `Cursor::style`, the pane's files): no protection.
+    /// Its looks alone, all a reader is told (`CellRef`, `Cursor::style`, the pane's files): no protection, no UNDRAWN.
     pub(crate) fn visual(self) -> Style {
-        Style { flags: self.flags & !PROTECTED, ..self }
+        Style { flags: self.flags & !(PROTECTED | UNDRAWN), ..self }
     }
 
     /// Which of the kinds of underline that are not one plain line it has: 2 to 5, as SGR `4:N` counts them.
@@ -693,8 +695,8 @@ pub struct Term {
     level4: bool,
     /// Whose protection was asked for last: what the erases keep (`Guard`).
     guard: Guard,
-    /// DECSACE's Ps: 2, DECCARA and DECRARA change a rectangle; 0 and 1, a stream of cells.
-    extent: u8,
+    /// DECSACE's Ps: 2, DECCARA and DECRARA change a rectangle; any other, a stream of cells.
+    extent: u16,
     tabs: Vec<bool>,
     last: char,
     /// The character printed last, and what the next one needs to know to join it; and the text
@@ -1205,9 +1207,10 @@ impl Term {
     /// The cells of a row in `col..end` go `n` columns on, blanks coming in at `col` (`on`), or back
     /// over the `n` at `col`, blanks coming in at `end`. The marks in `marks..end` go with their cells
     /// (one on a cell taken out, to where that part begins), half a wide character becomes a blank,
-    /// and the row's first cell, whichever that is now, says if the row goes on.
+    /// and the row's first cell, whichever that is now, says if the row goes on. Those coming in at `col` are drawn
+    /// (xterm's ICH, screen.c:1382).
     fn shift(&mut self, row: usize, col: usize, end: usize, n: usize, on: bool, marks: usize) {
-        let blank = self.blank();
+        let blank = if on { self.blank().drawn() } else { self.blank() };
         let goes_on = col == 0 && end == self.screen.cols() && self.screen.row_wraps(row);
         self.split(row, col);
         if !on {
@@ -1230,7 +1233,8 @@ impl Term {
     }
 
     /// Blanks the cells from `from` up to `to`, each a row and a column: the rows between whole. A protected cell
-    /// stays under ISO's protection, or any with `selective` (DECSED, DECSEL: `Guard`); whether one may have.
+    /// stays under ISO's protection, or any with `selective` (DECSED, DECSEL: `Guard`); whether one may have. As
+    /// xterm's ClearInLine (util.c:2253), a blank before a row's end or a cell kept is drawn (`Cell::is_drawn`).
     fn erase(&mut self, mut from: (usize, usize), mut to: (usize, usize), selective: bool) -> bool {
         let guard = self.guard == Guard::Iso || (selective && self.guard == Guard::Dec);
         let (blank, cols) = (self.blank(), self.screen.cols());
@@ -1245,12 +1249,17 @@ impl Term {
                 self.parts(row + 1);
             }
             if guard {
-                self.grid().each(row, start..end, |cell| *cell = if cell.is_protected() { *cell } else { blank });
+                let kept = (start..end).rev().find(|&x| self.screen.cell(row, x).is_some_and(Cell::is_protected));
+                let (split, mut x) = (if end < cols { end } else { kept.unwrap_or(start) }, start..end);
+                self.grid().each(row, start..end, |cell| {
+                    let blank = if x.next().is_some_and(|x| x < split) { blank.drawn() } else { blank };
+                    *cell = if cell.is_protected() { *cell } else { blank };
+                });
                 if start == 0 {
                     self.grid().set_continues(row, false);
                 }
             } else {
-                self.grid().fill(row, start..end, blank);
+                self.grid().fill(row, start..end, if end < cols { blank.drawn() } else { blank });
             }
         }
         self.screen.cursor.wrap = false;
@@ -1577,7 +1586,7 @@ impl Term {
                 let (waiting, row) = (self.screen.cursor.wrap, self.screen.cursor.row);
                 if !LR {
                     let last = self.screen.buffer().grid.get(row).and_then(|row| row.cells().last());
-                    if !waiting && last.is_some_and(|last| *last == Cell::blank(last.style)) {
+                    if !waiting && last.is_some_and(|last| last.drawn() == Cell::blank(last.style).drawn()) {
                         self.grid().set_gap(row);
                     }
                     (self.screen.cursor.col, has) = (0, 0);
@@ -1785,7 +1794,8 @@ impl Term {
             places.map(|(row, col, waits)| (row, if waits { col.min(cols - 1) } else { col }));
         // Blank rows below the cursor go first; a row with something on it is never dropped:
         // rows go to history from the top, and the cursor with them if text below it needs the room.
-        let blank_row = |row: &Row| row.cells().iter().all(|c| *c == blank) && !row.continues() && !row.gap();
+        let blank_row =
+            |row: &Row| row.cells().iter().all(|c| c.drawn() == blank.drawn()) && !row.continues() && !row.gap();
         while wrapped.len() > rows.max(cursor_at.0 + 1) && wrapped.last().is_some_and(blank_row) {
             wrapped.pop();
         }
@@ -2502,15 +2512,15 @@ impl Term {
                     2 => (first, end),
                     _ => return,
                 };
-                let guarded = self.erase(from, to, self.csi.private == b'?');
+                let checked_protection = self.erase(from, to, self.csi.private == b'?');
                 let whole = last == b'J' && from == first && to == end;
                 let kept = || self.screen.buffer().grid.iter().any(|row| row.cells().iter().any(Cell::is_protected));
                 // (Both screens erased whole, nothing kept, with no link open, as a replay begins: `Links::clean`;
                 // and none of a protection kept, none asked for: `Guard`.)
-                if whole && !(guarded && kept()) {
+                if whole && !(checked_protection && kept()) {
                     self.screen.links.clean |=
                         u8::from(self.screen.links.active == 0) << u8::from(self.screen.is_alt());
-                    if guarded {
+                    if checked_protection {
                         self.guard = Guard::Off;
                     }
                 }
@@ -2528,7 +2538,8 @@ impl Term {
                 }
             }
             (0, b'$', b'v' | b'x' | b'z' | b'{' | b'r' | b't') if self.level4 => self.area(last),
-            (0, b'*', b'x') if self.arg(0, 0) <= 2 => self.extent = self.arg(0, 0) as u8,
+            // DECSACE: any Ps kept and told (xterm, charproc.c:5697, misc.c:4979); 2 alone is a rectangle.
+            (0, b'*', b'x') => self.extent = self.csi.params.first().map_or(0, |p| p.0),
             (0, 0, b'@' | b'P') if self.in_lr(col) => {
                 self.shift(row, col, self.h_margins().1 + 1, n, last == b'@', col);
                 self.screen.cursor.wrap = false;
@@ -2745,6 +2756,32 @@ impl Term {
             let to = (self.corner(5, (top, bottom), top), self.corner(6, (left, right), left));
             return self.grid().copy(t..=b, l..=r, to, (bottom, right));
         }
+        // DECCARA and DECRARA (ctlseqs): the looks each parameter from the fifth names (as many as are kept), not the
+        // text. In a stream (DECSACE but 2) across rows' ends, a cell never drawn as it was; in a rectangle such a cell
+        // is first a drawn blank (xterm's ScrnMarkRectangle, screen.c:2995-3001).
+        if matches!(last, b'r' | b't') {
+            let mut ops = [0; 32];
+            ops.iter_mut().zip(self.csi.params.iter().skip(4)).for_each(|(op, param)| *op = param.0);
+            let ops = ops.get(..self.csi.params.len().saturating_sub(4)).unwrap_or(&ops);
+            let (cols, stream) = (self.screen.cols(), self.extent != 2);
+            let mut mark = |style: &mut Style| {
+                if style.flags & UNDRAWN == 0 || !stream {
+                    style.flags &= !UNDRAWN;
+                    ops.iter().for_each(|op| *style = change(*style, *op, last == b't'));
+                }
+            };
+            for y in t..=b {
+                let (from, to) = match stream {
+                    true => (if y == t { l } else { 0 }, if y == b { r + 1 } else { cols }),
+                    false => (l, r + 1),
+                };
+                // (A wide character's looks are one: either half restyled restyles both.)
+                let half = |x| usize::from(self.screen.cell(y, x).is_some_and(Cell::is_tail));
+                let cells = from.saturating_sub(half(from))..to + half(to);
+                self.grid().restyle(y, cells, &mut mark);
+            }
+            return;
+        }
         // DECFRA: Pch 32 to 126 (through the character set in GL), or from 160 on one a column wide (xterm takes past
         // DEC's 255, charproc.c:5666; a wide one, which no cell holds, is ignored too); DECERA a space.
         let narrow = |c: &char| width(c.encode_utf8(&mut [0; 4])) == 1;
@@ -2757,13 +2794,8 @@ impl Term {
             _ => ' ',
         };
         let gl = self.screen.cursor.graphics.get(usize::from(self.screen.cursor.shift)) == Some(&true);
-        let c = if gl { line_drawing(c) } else { c };
-        // DECCARA and DECRARA (ctlseqs): the looks each parameter from the fifth names (as many as are kept).
-        let mut ops = [0; 32];
-        ops.iter_mut().zip(self.csi.params.iter().skip(4)).for_each(|(op, param)| *op = param.0);
-        let ops = ops.get(..self.csi.params.len().saturating_sub(4)).unwrap_or(&ops);
-        let (pen, cols, stream) = (self.pen(), self.screen.cols(), self.extent != 2 && matches!(last, b'r' | b't'));
-        let (coloured, dec) = (pen.0.fg != Color::Default || pen.0.bg != Color::Default, self.guard == Guard::Dec);
+        let (c, pen, dec) = (if gl { line_drawing(c) } else { c }, self.pen(), self.guard == Guard::Dec);
+        let coloured = pen.0.fg != Color::Default || pen.0.bg != Color::Default;
         let mut each = |cell: &mut Cell| match last {
             // As xterm's ScrnFillRectangle (screen.c:2678): in the pen's looks and protection, the colours the cell's
             // unless the pen has one.
@@ -2773,24 +2805,10 @@ impl Term {
             }
             // DECSERA: under DEC's protection a protected cell stays, the others are spaces in their own looks and
             // protection (xterm's ScrnWipeRectangle, screen.c:3092).
-            b'{' if !(dec && cell.is_protected()) => *cell = Cell::space(cell.style),
-            b'{' => {}
-            _ => ops.iter().for_each(|op| cell.style = change(cell.style, *op, last == b't')),
+            _ if !(dec && cell.is_protected()) => *cell = Cell::space(cell.style).drawn(),
+            _ => {}
         };
-        for y in t..=b {
-            // (In a stream (DECSACE 0, 1) a cell never written stays as it is, as in xterm (screen.c:2995): here, a
-            // row's blanks past its last character.)
-            let written = self.screen.buffer().grid.get(y).map_or(0, |row| replay::used(row.cells()));
-            let (from, to) = match stream {
-                true => (if y == t { l } else { 0 }, (if y == b { r + 1 } else { cols }).min(written)),
-                false => (l, r + 1),
-            };
-            // (A wide character's looks are one: either half restyled restyles both.)
-            let half =
-                |x| usize::from(matches!(last, b'r' | b't') && self.screen.cell(y, x).is_some_and(Cell::is_tail));
-            let cells = from.saturating_sub(half(from))..to + half(to);
-            self.grid().each(y, cells, &mut each);
-        }
+        (t..=b).for_each(|y| self.grid().each(y, l..r + 1, &mut each));
     }
 
     #[cold]
@@ -3007,23 +3025,25 @@ fn reflow<'a>(
     let blank = Cell::blank(Style::default());
     // The lines, what fills the rest of each one's last row (the colour of the blanks it ended
     // in), and whether its first row goes on from the row before still (history's last, or a row
-    // that is kept as it is); and for each old row the line it is part of and where in it the row starts.
+    // that is kept as it is), and the blanks cut off its end that were drawn, kept where its last row has room; and
+    // for each old row the line it is part of and where in it the row starts.
     // (Each cell of a line with the row it is of, which has its text, and its place there.)
-    type Line<'a> = (Vec<(&'a Row, Cell, (usize, usize))>, Cell, bool);
+    type Line<'a> = (Vec<(&'a Row, Cell, (usize, usize))>, Cell, bool, &'a [Cell]);
     let mut lines: Vec<Line> = Vec::new();
     let mut origin: Vec<(usize, usize)> = Vec::new();
     let mut old = old.enumerate().peekable();
     while let Some((y, row)) = old.next() {
         if lines.is_empty() || !row.continues() || keep.contains(&y) {
-            lines.push((Vec::new(), blank, row.continues()));
+            lines.push((Vec::new(), blank, row.continues(), &[]));
         }
         let goes_on = old.peek().is_some_and(|(_, next)| next.continues()) && !keep.contains(&y);
         let (text, cells) = (row.text(true).len(), row.cells());
         // (What is cut off a line's end is what is the same as the fill, and nothing else.)
         let end = cells.last().map_or(blank, |last| Cell::blank(last.style));
-        let mut used = match goes_on {
-            true => text,
-            false => cells.iter().rposition(|cell| *cell != end).map_or(0, |last| last + 1),
+        let last = |same: fn(&Cell, &Cell) -> bool| cells.iter().rposition(|cell| !same(cell, &end));
+        let [mut used, drawn] = match goes_on {
+            true => [text, text],
+            false => [last(|a, b| a.drawn() == b.drawn()), last(Cell::eq)].map(|last| last.map_or(0, |last| last + 1)),
         };
         if places.first().is_some_and(|cursor| cursor.0 == y) && !goes_on {
             used = used.max(places.first().map_or(0, |cursor| cursor.1).min(cells.len()));
@@ -3033,17 +3053,18 @@ fn reflow<'a>(
             used = used.min(cols - usize::from(cells.get(cols).is_some_and(Cell::is_tail)));
         }
         let number = lines.len().saturating_sub(1);
-        let Some((line, fill, _)) = lines.last_mut() else { continue };
+        let Some((line, fill, _, tail)) = lines.last_mut() else { continue };
         origin.push((number, line.len()));
         line.extend(cells.iter().take(used).enumerate().map(|(x, cell)| (row, *cell, (y, x))));
         *fill = if used < cells.len() { end } else { blank };
+        *tail = cells.get(used..drawn).filter(|_| !keep.contains(&y)).unwrap_or_default();
     }
     // The new rows, and for each the line it is part of and where in it the row starts; and
     // the places of the cells whose text grew or shrank in its new row, and by how many bytes;
     // and whether a new row's room cut one.
     let (mut rows, mut starts): (Vec<Row>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     let (mut grew, mut cut) = (Vec::new(), false);
-    for (number, (line, fill, on)) in lines.iter().enumerate() {
+    for (number, (line, fill, on, tail)) in lines.iter().enumerate() {
         let (mut row, mut continues) = (Row::default(), *on);
         starts.push((number, 0));
         let mut i = 0;
@@ -3072,6 +3093,9 @@ fn reflow<'a>(
                 }
             }
             i += unit;
+        }
+        for cell in tail.iter().take(cols.saturating_sub(row.cells().len())) {
+            row.push(cell, &Row::default());
         }
         rows.push(row.end(cols, *fill, continues, false));
     }
