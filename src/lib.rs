@@ -363,7 +363,7 @@ fn wait(args: &[OsString]) -> Result<(), String> {
 fn run(args: &[OsString]) -> Result<(), Failed> {
     let rest = args.get(1..).unwrap_or(&[]);
     let done = match args.first().and_then(|a| a.to_str()) {
-        Some("dir") => say(session()?.as_os_str().as_bytes()),
+        Some("dir") if rest.is_empty() => say(session()?.as_os_str().as_bytes()),
         Some("start") => return start(rest),
         Some("wait") => wait(rest),
         Some("lib") if rest.is_empty() => lib(),

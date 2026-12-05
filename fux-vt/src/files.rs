@@ -226,7 +226,7 @@ impl FromStr for Ctl {
 
     fn from_str(line: &str) -> Result<Ctl, &'static str> {
         let mut words = line.split_whitespace();
-        let number = |word: &str| word.parse::<u16>().ok().filter(|_| !word.starts_with(['+', '0']));
+        let number = |word: &str| word.parse::<NonZeroU16>().ok().filter(|_| !word.starts_with(['+', '0']));
         Ok(match words.next() {
             // (The words after `notify`, as they are.)
             Some("notify") => Ctl::Notify(line.trim_start().strip_prefix("notify").unwrap_or_default().trim().into()),
@@ -241,9 +241,8 @@ impl FromStr for Ctl {
                 // (The text says `SIZE_MAX`: it is 500.)
                 const _: () = assert!(SIZE_MAX == 500);
                 let wrong = "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none";
-                let side = |word: Option<&str>| {
-                    word.and_then(number).filter(|n| usize::from(*n) <= SIZE_MAX).and_then(NonZeroU16::new).ok_or(wrong)
-                };
+                let side =
+                    |word: Option<&str>| word.and_then(number).filter(|n| usize::from(n.get()) <= SIZE_MAX).ok_or(wrong);
                 let (cols, rows) = (side(words.next())?, side(words.next())?);
                 let cell = match [(); 3].map(|()| words.next().map(number)) {
                     [None, ..] => None,

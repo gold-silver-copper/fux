@@ -1492,7 +1492,7 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     // In rows and columns, then in pixels of the cell told: of none, 0 and 0, and `CSI 14 t` and `16 t` are not answered.
     let mut term = term(8, 2, "\x1b[?2048h\x1b[?2048$p\x1b[14t\x1b[16t\x1b[18t");
     assert_eq!(term.take(0).reply, b"\x1b[48;2;8;0;0t\x1b[?2048;1$y\x1b[8;2;8t");
-    let cell = Some(CellPx { w: 10, h: 20 });
+    let cell = CellPx::new(10, 20);
     // A cell told with resize (also of the same size) is told in-band and answered at once.
     term.resize(8, 2, cell);
     term.feed(b"\x1b[14t\x1b[16t");
@@ -1511,7 +1511,7 @@ fn a_program_that_sets_mode_2048_is_told_its_size_at_once_and_after_each_resize_
     term.resize(9, 3, cell);
     assert_eq!(term.take(0).reply, b"\x1b[48;3;8;60;80t\x1b[?2048;2$y");
     // The largest cell is told whole, as `CSI 14 t` is.
-    term.resize(9, 3, Some(CellPx { w: u16::MAX, h: u16::MAX }));
+    term.resize(9, 3, CellPx::new(u16::MAX, u16::MAX));
     term.feed(b"\x1b[?2048h\x1b[14t");
     let (height, width) = (3 * 65535, 9 * 65535);
     assert_eq!(
@@ -2559,7 +2559,7 @@ fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
         Ctl::Kill(None),
         Ctl::Kill(Some(9)),
         Ctl::Resize { cols: side(80), rows: side(24), cell: None },
-        Ctl::Resize { cols: side(500), rows: side(1), cell: Some(CellPx { w: 9, h: u16::MAX }) },
+        Ctl::Resize { cols: side(500), rows: side(1), cell: CellPx::new(9, u16::MAX) },
         Ctl::Colours(colours),
         Ctl::Notify("a b".into()),
     ] {

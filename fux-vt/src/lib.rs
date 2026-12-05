@@ -24,6 +24,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString as _};
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
+use core::num::NonZeroU16;
 
 /// The most bytes one control string may have; a longer one is dropped and noted.
 pub const STRING_MAX: usize = 4 << 20;
@@ -660,11 +661,17 @@ impl Default for Told {
     }
 }
 
-/// The size of a terminal's cell in pixels: its width and its height.
+/// The size of a terminal's cell in pixels: its width and its height (both non-zero).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CellPx {
-    pub w: u16,
-    pub h: u16,
+    pub w: NonZeroU16,
+    pub h: NonZeroU16,
+}
+
+impl CellPx {
+    pub fn new(w: u16, h: u16) -> Option<Self> {
+        Some(CellPx { w: NonZeroU16::new(w)?, h: NonZeroU16::new(h)? })
+    }
 }
 
 /// A terminal's own colours, each as far as it said: its default foreground and background (OSC
@@ -1831,7 +1838,7 @@ impl Term {
     /// The screen's size in pixels, height and width, by the cell the holder told, if one is known.
     fn pixels(&self) -> Option<(usize, usize)> {
         let CellPx { w, h } = self.told.cell?;
-        Some((self.screen.rows() * usize::from(h), self.screen.cols() * usize::from(w)))
+        Some((self.screen.rows() * usize::from(h.get()), self.screen.cols() * usize::from(w.get())))
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.

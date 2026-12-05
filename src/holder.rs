@@ -116,9 +116,8 @@ pub fn hold(args: &[OsString]) -> Result<(), Failed> {
 /// A pty's size: in cells, and in pixels by the cell (width, height) of the terminal a viewer shows the
 /// pane on, as the emulator tells a program that asks (0 when not known; at most what a winsize holds).
 fn winsize(cols: u16, rows: u16, cell: Option<CellPx>) -> Winsize {
-    let CellPx { w, h } = cell.unwrap_or(CellPx { w: 0, h: 0 });
-    let (xpixel, ypixel) = (cols.saturating_mul(w), rows.saturating_mul(h));
-    Winsize { cols, rows, xpixel, ypixel }
+    let (w, h) = cell.map_or((0, 0), |c| (c.w.get(), c.h.get()));
+    Winsize { cols, rows, xpixel: cols.saturating_mul(w), ypixel: rows.saturating_mul(h) }
 }
 
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
@@ -164,9 +163,12 @@ pub(crate) enum Tick {
     Wait(i32),
 }
 
-/// One write of a round: a file's new bytes (`None`: it goes), or the directory the program says it is in (host, path).
+/// One write of a round: a cached pane file (`Sync`, `None` removes it), a one-shot file (`Once`),
+/// a notice (`Notice`), or the program's working directory (`Cwd(host, path)`).
 enum Step {
-    Put(&'static str, Option<Vec<u8>>),
+    Sync(&'static str, Option<Vec<u8>>),
+    Once(&'static str, Vec<u8>),
+    Notice(Vec<u8>),
     Cwd(String, String),
 }
 
@@ -466,7 +468,9 @@ impl Holder {
             Ctl::Kill(Some(signal)) => return sys::signal_to(-pid, signal).map_err(|e| e.to_string()),
             Ctl::Resize { cols, rows, cell } => {
                 // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
-                let cell = cell.map(|CellPx { w, h }| CellPx { w: w.min(u16::MAX / cols), h: h.min(u16::MAX / rows) });
+                let cell = cell.and_then(|c| {
+                    CellPx::new(c.w.get().min(u16::MAX / cols.get()), c.h.get().min(u16::MAX / rows.get()))
+                });
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
@@ -594,35 +598,36 @@ impl Holder {
         let owed = self.history();
         let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
         // (One file that cannot be written fails the round: it is written in a later one, the newest of each.)
-        let wrote = self.plan(out).into_iter().try_for_each(|step| {
-            let (name, bytes) = match step {
-                Step::Put(name, bytes) => (name, bytes),
-                // The directory the program says it is in: kept if it is one of this machine (no host named,
-                // or this one's name or address, asked only now), and forgotten if it is another machine's (a
-                // shell at the far end of ssh): a path of there means nothing here.
-                Step::Cwd(host, path) => {
-                    let same = |name: &str| name.eq_ignore_ascii_case(&host);
-                    let here = host.is_empty()
-                        || ["localhost", "127.0.0.1", "[::1]"].into_iter().any(same)
-                        || sys::host().is_some_and(|name| same(&name));
-                    match (here, path.starts_with('/')) {
-                        (true, true) => ("cwd", Some(format!("{path}\n").into_bytes())),
-                        (true, false) => return Ok(()),
-                        (false, _) => ("cwd", None),
-                    }
+        let wrote = self.plan(out).into_iter().try_for_each(|step| match step {
+            Step::Sync(name, bytes) => {
+                // (What a file that goes had is forgotten first, with `alt` all that was in it: removing may fail
+                // with it gone.)
+                if bytes.is_none() {
+                    self.written.retain(|file, _| *file != name && (name != "alt" || !ALT.contains(file)));
                 }
-            };
-            // (What a file that goes had is forgotten first, with `alt` all that was in it: removing may fail
-            // with it gone.)
-            if bytes.is_none() {
-                self.written.retain(|file, _| *file != name && (name != "alt" || !ALT.contains(file)));
-            }
-            self.noticed = self.noticed.wrapping_add(u32::from(name == "notice"));
-            self.put(name, bytes.as_deref())?;
-            if !["clipboard", "cwd", "notice"].contains(&name) {
+                self.put(name, bytes.as_deref())?;
                 self.written.insert(name, bytes);
+                Ok(())
             }
-            Ok(())
+            Step::Once(name, bytes) => self.put(name, Some(&bytes)),
+            Step::Notice(bytes) => {
+                self.noticed = self.noticed.wrapping_add(1);
+                self.put("notice", Some(&bytes))
+            }
+            // The directory the program says it is in: kept if it is one of this machine (no host named,
+            // or this one's name or address, asked only now), and forgotten if it is another machine's (a
+            // shell at the far end of ssh): a path of there means nothing here.
+            Step::Cwd(host, path) => {
+                let same = |name: &str| name.eq_ignore_ascii_case(&host);
+                let here = host.is_empty()
+                    || ["localhost", "127.0.0.1", "[::1]"].into_iter().any(same)
+                    || sys::host().is_some_and(|name| same(&name));
+                match (here, path.starts_with('/')) {
+                    (true, true) => self.put("cwd", Some(format!("{path}\n").as_bytes())),
+                    (true, false) => Ok(()),
+                    (false, _) => self.put("cwd", None),
+                }
+            }
         });
         let wrote = wrote.and(owed).and_then(|()| self.history());
         let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n").into_bytes());
@@ -673,11 +678,11 @@ impl Holder {
         let files = pane.into_iter().chain(hist).chain(main.into_iter().flatten()).chain(alt.into_iter().flatten());
         let files = files.chain(turn).chain(gone).map(|(name, text)| (name, text.map(String::into_bytes)));
         let files = files.filter(|(name, bytes)| self.written.get(name) != Some(bytes));
-        let mut plan: Vec<_> = files.map(|(name, bytes)| Step::Put(name, bytes)).collect();
+        let mut plan: Vec<_> = files.map(|(name, bytes)| Step::Sync(name, bytes)).collect();
         // What the program said once is this round's to write, as history is: what a round that
         // fails did not write of it is lost, and the log has the failure. A clipboard set again is
         // written again (what is on the terminal's clipboard may be another's by now).
-        plan.extend(out.clipboard.map(|bytes| Step::Put("clipboard", Some(bytes))));
+        plan.extend(out.clipboard.map(|bytes| Step::Once("clipboard", bytes)));
         // The directory the program says it is in, and on which host: whether it is kept is asked when it is
         // written. (The file is the program's to write too: what it says is written, whatever was written last.)
         plan.extend(out.cwd.map(|(host, path)| Step::Cwd(host, path)));
@@ -685,7 +690,7 @@ impl Holder {
         // one (so that the same words twice are two), then the words; the number alone is the bell.
         if let Some(text) = &out.notice {
             let notice = format!("{} {text}", self.noticed.wrapping_add(1)).trim_end().to_string() + "\n";
-            plan.push(Step::Put("notice", Some(notice.into_bytes())));
+            plan.push(Step::Notice(notice.into_bytes()));
         }
         plan
     }

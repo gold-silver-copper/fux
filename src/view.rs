@@ -550,8 +550,12 @@ impl View {
             // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
             // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
             // ESC held in it is let go.)
-            let late = old.is_some();
-            let (length, input) = match keys::read(rest, late || (whole && !self.kitty), late) {
+            let edge = match (old.is_some(), whole && !self.kitty) {
+                (true, _) => keys::Edge::Late,
+                (false, true) => keys::Edge::Pause,
+                (false, false) => keys::Edge::More,
+            };
+            let (length, input) = match keys::read(rest, edge) {
                 keys::Read::Input(length, input) => (length, input),
                 keys::Read::Wait if old.take().is_some() => continue,
                 keys::Read::Wait => {
