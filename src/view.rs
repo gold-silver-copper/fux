@@ -149,9 +149,8 @@ pub(crate) struct View {
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
     down: Vec<((u32, u8), (PathBuf, Folder))>,
-    /// If the terminal joins characters into clusters as fux does (its mode 2027): whether
-    /// this viewer was the one to turn that on.
-    joins: Option<bool>,
+    /// Whether the terminal joins characters into clusters as fux does (its mode 2027), and who turned that on.
+    joins: Joins,
     /// The pane that was told it has the keys (it asked to be told: mode 1004).
     pub(crate) told_focus: Option<PathBuf>,
     /// Each tab's `notice` as it was last looked at: the file's stamp, and whether it has one
@@ -170,17 +169,33 @@ pub(crate) struct View {
     typed: Vec<u8>,
     /// When a key last went to a pane: its echo is looked for often for a moment after.
     keyed: Option<Instant>,
+    /// While a paste comes in: whether its pane wants it marked (it ends as it began).
     pasting: Option<bool>,
-    /// The key scripts that still run, each with its folder, with when it started while the keys
-    /// wait for it (two seconds, or while a pane it showed is shown), and whether it showed a pane:
-    /// the keys wait for it again when that pane has ended. And how many were given a folder: the next one's is that number.
-    scripts: Vec<(Child, Own, Option<Instant>, bool)>,
+    /// The key scripts that still run. And how many were given a folder: the next one's is that number.
+    scripts: Vec<Script>,
     ran: usize,
     /// The viewer's folder in the session, `.view.XXXXXX`: its FIFO (`ctl`), where it was started (`cwd`).
     own: Own,
     ctl_line: Vec<u8>,
     #[cfg(test)]
     pub(crate) hook: Option<Vec<PathBuf>>,
+}
+
+/// Whether the terminal joins characters as fux does: no (or it has not said), it did already, or this viewer turned it on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joins {
+    No,
+    Theirs,
+    Ours,
+}
+
+/// A key script that still runs, with its folder (removed when it is let go); when it started while the keys wait for it (two seconds, or
+/// while a pane it showed is shown); and whether it showed a pane: the keys wait for it again when that pane has ended.
+struct Script {
+    child: Child,
+    _own: Own,
+    waits: Option<Instant>,
+    showed: bool,
 }
 
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
@@ -242,7 +257,7 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     view.leave(None);
     // The pane that was told it has the keys is told that it has them no more.
     view.tell(None);
-    if view.joins == Some(true) {
+    if view.joins == Joins::Ours {
         view.write("\x1b[?2027l".into());
     }
     // All of it is written before the terminal is put back; what could not be is why the viewer stopped.
@@ -278,7 +293,7 @@ impl View {
             pane: Pane::default(),
             message: String::new(),
             down: Vec::new(),
-            joins: None,
+            joins: Joins::No,
             told_focus: None,
             notices: HashMap::new(),
             cursor: String::new(),
@@ -314,12 +329,10 @@ impl View {
             // read, and what it changed is drawn), or until it shows a pane of its own.
             // One that takes longer than two seconds is left running and the keys go on.
             // (One that has ended is let go, and its folder with it.)
-            self.scripts.retain_mut(|(script, ..)| !matches!(script.try_wait(), Ok(Some(_))));
-            for (_, _, since, _) in
-                self.scripts.iter_mut().filter(|(_, _, since, _)| since.is_some_and(|at| at.elapsed() > SCRIPT_WAIT))
-            {
+            self.scripts.retain_mut(|script| !matches!(script.child.try_wait(), Ok(Some(_))));
+            for script in self.scripts.iter_mut().filter(|s| s.waits.is_some_and(|at| at.elapsed() > SCRIPT_WAIT)) {
                 self.message = "a key script is still running: keys no longer wait for it".into();
-                *since = None;
+                script.waits = None;
             }
             let n = (&*ctl).read(&mut buffer).unwrap_or(0);
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
@@ -380,7 +393,7 @@ impl View {
     fn waiting(&self) -> bool {
         #[cfg(test)]
         let false = self.hook.as_ref().is_some_and(|ran| !ran.is_empty()) else { return true };
-        self.scripts.iter().any(|(_, _, since, _)| since.is_some())
+        self.scripts.iter().any(|script| script.waits.is_some())
     }
     #[cfg(test)]
     pub(crate) const WAITING: fn(&Self) -> bool = Self::waiting;
@@ -484,8 +497,8 @@ impl View {
                 self.shown.retain(|(_, was)| *was != folder);
                 self.shown.push((dir.into(), folder));
                 // The keys are the shown pane's now: they wait for no script while it is shown.
-                for (.., since, showed) in self.scripts.iter_mut().filter(|(.., since, _)| since.is_some()) {
-                    (*since, *showed) = (None, true);
+                for script in self.scripts.iter_mut().filter(|script| script.waits.is_some()) {
+                    (script.waits, script.showed) = (None, true);
                 }
             }
             ("show", dir) => self.message = format!("no pane {dir}"),
@@ -580,9 +593,13 @@ impl View {
                 }
                 // The terminal's answer about joining characters into clusters (mode 2027): set (1,
                 // or 3 for good) or not set but known (2), which is then turned on.
-                Input::Report(Report::Mode(2027, state)) if self.joins.is_none() => {
-                    self.joins = matches!(state, 1..=3).then_some(state == 2);
-                    if self.joins == Some(true) {
+                Input::Report(Report::Mode(2027, state)) if self.joins == Joins::No => {
+                    self.joins = match state {
+                        2 => Joins::Ours,
+                        1 | 3 => Joins::Theirs,
+                        _ => Joins::No,
+                    };
+                    if self.joins == Joins::Ours {
                         self.write("\x1b[?2027h".into());
                     }
                 }
@@ -796,7 +813,7 @@ impl View {
         });
         script.current_dir(&folder.0).stdin(Stdio::null()).stdout(out).stderr(err);
         match told.and_then(|()| script.spawn()) {
-            Ok(child) => self.scripts.push((child, folder, Some(Instant::now()), false)),
+            Ok(child) => self.scripts.push(Script { child, _own: folder, waits: Some(Instant::now()), showed: false }),
             Err(e) => self.message = format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy()),
         }
     }
@@ -834,8 +851,8 @@ impl View {
         }
         if had && self.shown.is_empty() {
             // (A script that showed it and still runs has the keys wait for what it does next, as at its start.)
-            for (.., since, showed) in self.scripts.iter_mut().filter(|(.., showed)| *showed) {
-                (*since, *showed) = (Some(Instant::now()), false);
+            for script in self.scripts.iter_mut().filter(|script| script.showed) {
+                (script.waits, script.showed) = (Some(Instant::now()), false);
             }
         }
     }
@@ -898,7 +915,7 @@ impl View {
         };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
         let (pane, tabless, message, joins) =
-            (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins.is_some());
+            (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins != Joins::No);
         let from = From { pane, tabless, message, joins, window: self.window, seen, held, clipboard, cell };
         if !cleared && self.from.as_ref() == Some(&from) {
             return Ok(false);
@@ -946,7 +963,7 @@ impl View {
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
                     let first = x - usize::from(cell.width == Width::Tail && x > 0);
-                    if self.joins.is_none()
+                    if self.joins == Joins::No
                         && let Some(whole) = if first == x { Some(cell) } else { pane.screen.cell_at(y, first) }
                         && let spill @ 1.. = spill(whole.text)
                         && first + 1 + usize::from(whole.width == Width::Two) + spill > w
