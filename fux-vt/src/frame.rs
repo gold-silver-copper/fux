@@ -151,10 +151,10 @@ fn same(Shot(old, was): &Shot, row: &Row, links: &Links) -> bool {
         })
 }
 
-/// How many of `cells` are up to the last but a blank of the default pen, drawn or not.
+/// How many of `cells` are up to the last but one that looks a blank of the default pen (drawn, protected or not).
 fn used(cells: &[Cell]) -> usize {
-    let blank = Cell::blank(Style::default()).drawn();
-    cells.iter().rposition(|cell| cell.drawn() != blank).map_or(0, |last| last + 1)
+    let blank = Cell::space(Style::default());
+    cells.iter().rposition(|cell| cell.with_style(cell.style.visual()) != blank).map_or(0, |last| last + 1)
 }
 
 /// The pen's looks `to`, if `style` does not have them already.

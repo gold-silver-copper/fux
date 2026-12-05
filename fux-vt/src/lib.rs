@@ -79,7 +79,7 @@ pub const REVERSE: u8 = 8;
 pub const HIDDEN: u8 = 16;
 pub const STRIKE: u8 = 32;
 /// A cell's protection (DECSCA 1, or SPA): no look, and never told to a reader (`CellRef`, the pane's files).
-pub(crate) const PROTECTED: u8 = 64;
+const PROTECTED: u8 = 64;
 /// A cell nothing was drawn in since it was cleared (xterm's CHARDRAWN unset): no look either, and in no pen.
 pub(crate) const UNDRAWN: u8 = 128;
 
@@ -431,7 +431,7 @@ struct Last {
 }
 
 /// The cursor: where it is, and what a program saves and brings back with it (DECSC, DECRC).
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default)]
 pub struct Cursor {
     row: usize,
     col: usize,
@@ -718,11 +718,10 @@ pub struct Term {
     /// (A control byte came inside it and was dropped: what is left is not what was sent.)
     string_holed: bool,
     out: Out,
-    /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8;
-    /// the icon's name (OSC 0 sets both, OSC 1 the icon's alone, and is not put aside). None: never set.
-    title: Option<String>,
-    titles: Vec<Option<String>>,
-    icon: Option<String>,
+    /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8
+    /// (OSC 0 and 2 set it; OSC 1, the icon's name, is not kept).
+    title: String,
+    titles: Vec<String>,
     palette: Palette,
     h_margins: Margins,
     /// (Tests: every byte is printed alone, as runs of ASCII are to come out.)
@@ -866,9 +865,8 @@ impl Term {
             string: Vec::new(),
             string_holed: false,
             out: Out::default(),
-            title: None,
+            title: String::new(),
             titles: Vec::new(),
-            icon: None,
             palette: Palette::default(),
             h_margins: Margins::full(cols),
             #[cfg(test)]
@@ -898,7 +896,7 @@ impl Term {
     }
 
     /// The left and right margins: first and last columns, from 0 (DECSLRM).
-    pub(crate) fn h_margins(&self) -> (usize, usize) {
+    fn h_margins(&self) -> (usize, usize) {
         self.h_margins.get()
     }
 
@@ -999,7 +997,7 @@ impl Term {
 
     /// The window title the program set last, without control characters (empty: none).
     pub fn title(&self) -> &str {
-        self.title.as_deref().unwrap_or_default()
+        &self.title
     }
 
     /// How much history waits to be taken, in bytes.
@@ -2170,7 +2168,6 @@ impl Term {
                     out,
                     title,
                     titles: std::mem::take(&mut self.titles),
-                    icon: std::mem::take(&mut self.icon),
                     tail: self.tail,
                     marks: std::mem::take(&mut self.marks),
                     dropped: self.dropped,
@@ -2291,10 +2288,7 @@ impl Term {
                     self.refuse("a title over 256 characters was cut");
                 }
                 if number != "1" {
-                    self.title = Some(title.clone());
-                }
-                if number != "2" {
-                    self.icon = Some(title);
+                    self.title = title;
                 }
             }
             "4" | "10" | "11" => {
