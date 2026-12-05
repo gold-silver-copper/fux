@@ -3,7 +3,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::frame::told;
 use crate::{
     BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
     REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Width, files, with_next,
@@ -2196,9 +2195,9 @@ fn only_frames_say(frame: &str) -> bool {
 #[test]
 fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
     let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a cluster
-    // a terminal not joining it draws past the edge, by its first; a wide character the edge cuts, as a blank),
-    // blanks outside the screen, the cursor's place on it and its looks, the input modes with the keyboard flags.
+    // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a wide
+    // character the edge cuts, as a blank), blanks outside the screen, the cursor's place on it and its looks,
+    // the input modes with the keyboard flags. Of the terminal told, all of it is what it shows.
     let blank = Term::new(1, 1).screen.cell_at(0, 0).map(|c| (c.text.to_string(), c.width, c.style, None)).unwrap();
     let state = |term: &Term, (cols, rows): (usize, usize)| {
         let screen = &term.screen;
@@ -2207,7 +2206,7 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             .map(|y| {
                 let cell = |x: usize| match screen.cell_at(y, x) {
                     Some(c) if x < edge && (c.width != Width::Two || x + 1 < edge) => {
-                        (told(c.text, edge - x).to_string(), c.width, c.style, c.link.map(String::from))
+                        (c.text.to_string(), c.width, c.style, c.link.map(String::from))
                     }
                     _ => blank.clone(),
                 };
@@ -2217,6 +2216,14 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         let last = |n: usize| n.saturating_sub(1);
         let cursor = (screen.cursor.row.min(last(rows.min(screen.rows()))), screen.cursor.col.min(last(edge)));
         (cells, cursor, screen.modes(), screen.cursor_shown, screen.cursor_shape)
+    };
+    // (A cluster a terminal not joining it draws past the edge is told by its first character: which one, the
+    // test after this one says.)
+    let by_first = |(want, got): (&mut (String, _, _, _), &(String, _, _, _)), room: usize| {
+        let first = want.0.char_indices().nth(1).is_some_and(|(end, _)| want.0[..end] == got.0);
+        if first && crate::width::spread(&want.0) > room {
+            want.0.clone_from(&got.0);
+        }
     };
     // (Not compared: a screen with a character whose parts are not one printed anew, as one between them was
     // dropped; a frame prints it anew.)
@@ -2229,8 +2236,8 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
     };
     let (mut compared, mut skipped, mut quiet, mut apart, mut narrow) = (0, 0, 0, 0, 0);
     // A seed a round, a failure naming its seed; SEED=n runs seed n alone.
-    let one = std::env::var("SEED").ok().and_then(|s| s.parse::<u64>().ok());
-    let seeds = one.map_or(0..400, |n| n..n + 1);
+    let one = std::env::var("SEED").ok().map(|s| s.parse::<u64>().unwrap_or_else(|e| panic!("SEED={s:?}: {e}")));
+    let seeds = one.map_or(0..=399, |n| n..=n);
     for seed in seeds.clone() {
         let mut next = numbers(seed);
         let (cols, rows) = (1 + next(12), 1 + next(5));
@@ -2268,7 +2275,7 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             }
             let frame = a.frame(&mut sent, size);
             assert!(frame == again.frame(&mut sent_again, size), "seed {seed} step {step}");
-            let said = String::from_utf8(frame).unwrap();
+            let said = String::from_utf8(frame).unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
             assert!(only_frames_say(&said), "seed {seed} step {step}: {said:?}");
             // (`b`'s autowrap is on, and frames never turn it off: a row clipped to its width scrolls nothing,
             // the first frame to a terminal narrower than the screen too.)
@@ -2285,7 +2292,12 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             apart += usize::from(size != (a.screen.cols(), a.screen.rows()));
             let what = String::from_utf8_lossy(&chunk);
             assert!(b.screen.autowrap, "seed {seed} step {step}");
-            assert_eq!(state(&a, size), state(&b, size), "seed {seed} step {step}: {what:?}, frame {said:?}");
+            let (mut want, got) = (state(&a, size), state(&b, size));
+            let edge = size.0.min(a.screen.cols());
+            for (want, got) in want.0.iter_mut().zip(&got.0) {
+                want.iter_mut().zip(got).take(edge).enumerate().for_each(|(x, pair)| by_first(pair, edge - x));
+            }
+            assert_eq!(want, got, "seed {seed} step {step}: {what:?}, frame {said:?}");
         }
     }
     eprintln!(
@@ -2296,6 +2308,20 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         one.is_some() || (compared > 40_000 && apart > 12_000 && skipped > 20_000 && quiet > 400 && narrow > 400),
         "{compared} {apart} {skipped} {quiet} {narrow}"
     );
+}
+
+#[test]
+fn a_frame_tells_a_cluster_that_fits_whole_and_one_drawn_past_the_edge_by_its_first() {
+    let shown = |cols: usize, text: &str| {
+        let mut source = Term::new(cols, 1);
+        source.feed(text.as_bytes());
+        let mut term = Term::new(cols, 1);
+        term.feed(&source.frame(&mut Frame::default(), (cols, 1)));
+        (0..cols).filter_map(|x| term.screen.cell_at(0, x)).map(|c| c.text.to_string()).collect::<String>()
+    };
+    assert!(shown(4, "e\u{301}").starts_with("e\u{301}"));
+    let man = shown(3, "\u{1f468}\u{200d}\u{1f469}");
+    assert!(man.starts_with('\u{1f468}') && !man.contains('\u{1f469}'), "{man:?}");
 }
 
 /// Each non-blank cell of the screen shown, in reading order, with its link's target.
