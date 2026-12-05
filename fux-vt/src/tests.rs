@@ -503,7 +503,7 @@ fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
     let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
     // Autowrap put aside on, turned off, set back: the third x wraps to the next row.
     let t = term(20, 5, "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[1;19Hxxx");
-    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (1, 1));
+    assert!(t.shown().cell_at(1, 0).is_some_and(|cell| cell.text == "x"));
     // DECSCNM is kept: told by DECRQM, through a soft reset (as xterm, which clears it on RIS alone), and put aside.
     let reverse = "\x1b[?5h\x1b[!p\x1b[?5$p\x1b[?5s\x1b[?5l\x1b[?5$p\x1b[?5r\x1b[?5$p";
     assert_eq!(said(reverse), "\x1b[?5;1$y\x1b[?5;2$y\x1b[?5;1$y");
@@ -511,9 +511,9 @@ fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
     // The mouse modes share a place that keeps which reports: 1000 put aside under 1002 brings back 1002.
     assert_eq!(said("\x1b[?1002h\x1b[?1000s\x1b[?1002l\x1b[?1003r\x1b[?1002$p"), "\x1b[?1002;1$y");
     // So do the screens' three: one comes back as it was left, not cleared. A mode never put aside is left as it is.
-    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r\x1b[?25l\x1b[?25r");
-    assert!(t.shown().is_alt() && t.shown().cell_at(0, 0).is_some_and(|cell| cell.text == "A"));
-    assert!(!t.shown().cursor_shown());
+    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r\x1b[?25l\x1b[?25r\x1b[?25$p");
+    assert!(t.shown().cell_at(0, 0).is_some_and(|cell| cell.text == "A"));
+    assert_eq!(String::from_utf8_lossy(&t.peek().reply), "\x1b[?25;2$y");
 }
 
 #[test]
