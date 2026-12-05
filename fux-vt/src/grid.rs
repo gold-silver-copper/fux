@@ -469,19 +469,74 @@ impl Grid {
         }
     }
 
-    /// The cells of row `row` from `col` on go `n` columns on, `blank` coming in at `col` (`on`),
-    /// or back over the `n` at `col`, `blank` coming in at the row's end. What moved is no gap,
+    /// The cells of row `row` in `cols` go `n` columns on, `blank` coming in at `cols.start` (`on`),
+    /// or back over the `n` at `cols.start`, `blank` coming in at `cols.end`. What moved is no gap,
     /// and half a wide character left is a blank.
-    pub fn shift(&mut self, row: usize, col: usize, n: usize, on: bool, blank: Cell) {
+    pub fn shift(&mut self, row: usize, cols: Range<usize>, n: usize, on: bool, blank: Cell) {
         if let Some(row) = self.rows.get_mut(row)
-            && let Some(rest) = row.cells.get_mut(col..)
+            && let Some(rest) = row.cells.get_mut(cols.clone())
         {
             let n = n.min(rest.len());
             let keep = rest.len() - n;
             rest.rotate_left(if on { keep } else { n });
             rest.get_mut(if on { 0..n } else { keep..keep + n }).into_iter().for_each(|gone| gone.fill(blank));
-            row.gaps.retain(|gap| *gap < col);
+            row.gaps.retain(|gap| !cols.contains(gap));
             row.tidy();
+        }
+    }
+
+    /// Moves columns `cols` of rows `rows` up by `n` (`up`) or down, filling the vacated cells with `blank`.
+    pub fn scroll_cols(&mut self, rows: RangeInclusive<usize>, cols: Range<usize>, n: usize, up: bool, blank: Cell) {
+        let (top, bottom) = (*rows.start(), *rows.end());
+        if top > bottom || bottom >= self.rows.len() || cols.start >= cols.end || cols.end > self.cols {
+            return;
+        }
+        let n = n.min(bottom - top + 1);
+        let copy = |rows: &mut [Row], dst: usize, src: usize| {
+            let (to, from) = if dst < src {
+                let (head, tail) = rows.split_at_mut(src);
+                (head.get_mut(dst), tail.first())
+            } else {
+                let (head, tail) = rows.split_at_mut(dst);
+                (tail.first_mut(), head.get(src))
+            };
+            let (Some(dst), Some(src)) = (to, from) else { return };
+            let mut skip_tail = false;
+            for col in cols.clone() {
+                if std::mem::take(&mut skip_tail) {
+                    continue;
+                }
+                let Some(&cell) = src.cells.get(col) else { break };
+                if cell.is_cluster() {
+                    let (text, wide) = (src.str(&cell), cell.is_wide());
+                    let (kept, kept_wide) = dst.kept(text, wide, |x| x == col || (wide && x == col + 1));
+                    if !dst.put(col, kept, kept_wide, (cell.style, cell.link)) {
+                        dst.fill(col..col + 1 + usize::from(wide), cell.style);
+                    } else if wide && !kept_wide {
+                        dst.fill(col + 1..col + 2, cell.style);
+                    }
+                    skip_tail = wide;
+                } else if let Some(slot) = dst.cells.get_mut(col) {
+                    *slot = cell;
+                }
+            }
+            dst.gaps.retain(|gap| !cols.contains(gap));
+            dst.tidy();
+        };
+        if up {
+            for dst in top..=bottom.saturating_sub(n) {
+                copy(&mut self.rows, dst, dst + n);
+            }
+            for dst in bottom + 1 - n..=bottom {
+                self.fill(dst, cols.clone(), blank);
+            }
+        } else {
+            for dst in (top + n..=bottom).rev() {
+                copy(&mut self.rows, dst, dst - n);
+            }
+            for dst in top..top + n {
+                self.fill(dst, cols.clone(), blank);
+            }
         }
     }
 
@@ -501,9 +556,9 @@ impl Deref for Grid {
     }
 }
 
-/// The scroll region (DECSTBM): its first and last rows, from 0. A region set is two rows at least
-/// and on the screen (`top < bottom < rows`), else the whole screen.
-#[derive(Clone, Copy)]
+/// A margin pair (DECSTBM or DECSLRM): its first and last indices, from 0. A region set is two
+/// at least and on the screen (`first < last < len`), else the whole screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Margins(usize, usize);
 
 impl Margins {

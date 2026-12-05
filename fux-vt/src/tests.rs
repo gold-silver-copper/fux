@@ -542,8 +542,8 @@ fn what_fux_is_and_can_do_is_answered_under_its_own_name_and_no_more() {
     assert_eq!(said("\x1b[2;3;4;7m\x1bP$qm\x1b\\"), "\x1bP1$r0;4;7;2;3m\x1b\\");
     assert!(term(20, 5, "\x1b[2;3;4;7mx").styled().starts_with("\x1b[0;4;7;2;3mx"));
     assert_eq!(
-        said("\x1b[2;4r\x1b[5 q\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\"),
-        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP0$r\x1b\\"
+        said("\x1b[2;4r\x1b[5 q\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\\x1bP$q\"q\x1b\\"),
+        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1;20s\x1b\\\x1bP0$r\x1b\\"
     );
     // However many names are asked for, each is answered by itself (the last here is no name),
     // until 16 KiB of answers wait, as for every answer: the rest are dropped, and that is said.
@@ -1445,7 +1445,7 @@ fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
         1,
         "\x1b[?2026$p\x1b[?2027$p\x1b[?2031$p\x1b[?2048$p\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p\x1b[?1016$p\x1b[?12$p\x1b[?69$p",
     );
-    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;2$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
+    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;2$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;2$y";
     assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
 }
 
@@ -2147,8 +2147,8 @@ fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
 const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08ab7|\r\n|\x08|\t|\x1b[3b|日|e\u{301}|\
         \u{301}|\u{fe0f}|#|\u{200d}|\u{2764}|\u{1f1e6}|\u{600}|\u{1100}|\u{1161}|\u{915}\u{94d}|\
         \u{1f468}\u{200d}|\x1b[4h|\x1b[4l|\x1b[?7l|\x1b[?7h|\x1b(0|\x1b(B|\x1b)0|\x1b)B|\x0e|\x0f|qx|\
-        \x1b[?6h|\x1b[?6l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
-        \x1b[2X|\x1b[J|\x1b[2K|\x1b[S|\x1b[T|\x1bM|\x1b[L|\x1b]133;A\x07|\x1b[6n|\x1b7|\x1b8|\x1b[s|\x1b[u|\
+        \x1b[?6h|\x1b[?6l|\x1b[?69h|\x1b[?69l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;6s|\x1b[3;7s|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
+        \x1b[2'}|\x1b[2'~|\x1b6|\x1b9|\x1b[2X|\x1b[J|\x1b[2K|\x1b[S|\x1b[T|\x1bM|\x1b[L|\x1b]133;A\x07|\x1b[6n|\x1b7|\x1b8|\x1b[s|\x1b[u|\
         \x1b[?1049h|\x1b[?1049l|\x1b[?47h|\x1b[?47l|\x1b[?1047h|\x1b[?1047l|\x1b[?1048h|\x1b[?1048l|\
         \x1b[>1u|\x1b[>5u|\x1b[<u|\x1b[=3u|\x1b[=4;2u|\x1b[=1;3u|\x1bH|\x1b[g|\x1b[3g|\x1b[4 q|\x1b[1 q|\
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
@@ -2170,7 +2170,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
     // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
     // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
     let state = |term: &Term, of: &Term| {
-        let (screen, (top, bottom)) = (&term.screen, term.margins());
+        let (screen, (top, bottom), (left, right)) = (&term.screen, term.margins(), term.h_margins());
         let (rows, cols, alt) = (screen.rows(), screen.cols(), of.screen.is_alt());
         // (Told otherwise: a saved cursor past the screen is where DECRC brings it back.)
         let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
@@ -2182,9 +2182,12 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
         // on the saved cursor's row, which DECRC brings back.)
         let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        if live.origin && !(live.row > bottom && restored.origin && restored.row == live.row) {
+        if live.origin && !(!term.has_lr() && live.row > bottom && restored.origin && restored.row == live.row) {
             live.row = live.row.clamp(top, bottom);
+            live.col = live.col.clamp(left, right);
         }
+        let edge = if live.col <= right { right + 1 } else { cols };
+        live.wrap &= live.col + 1 == edge;
         let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
         let grids = alt_grid.map(|(buffer, which)| {
             let grid = &buffer.grid;
@@ -2222,7 +2225,8 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         });
         let keys = &keys[..1 + usize::from(alt)];
         let link = screen.links.get(screen.links.active).map(String::from);
-        let more = (screen.sync, term.insert, (top, bottom), titles, keys.to_vec(), link);
+        let more =
+            (screen.sync, term.insert, (top, bottom), (screen.declrmm, (left, right)), titles, keys.to_vec(), link);
         (grids, cursor(live), modes, more, tabs, colours)
     };
     let mut a = Term::new(9, 4);
@@ -2809,4 +2813,95 @@ fn a_frame_cut_to_a_smaller_terminal_leaves_it_with_the_cells_it_has_room_for() 
     printed.feed(b"\x1b]8;;https://example.com/\x1b\\\x1b[m\x1b[1;1H    ");
     assert!((0..4).all(|x| client.shown().cell_at(0, x) == printed.shown().cell_at(0, x)));
     assert_eq!(client.shown().cell_at(0, 0).unwrap().link, Some("https://example.com/"));
+}
+
+#[test]
+fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_resize() {
+    // With DECLRMM reset, CSI s saves the cursor; set, DECSLRM sets valid margins and homes obeying DECOM.
+    let mut t = term(10, 4, "\x1b[2;3H\x1b[s\x1b[1;1H\x1b[uX");
+    assert_eq!(t.shown().cell_at(1, 2).unwrap().text, "X");
+    t.feed(b"\x1b[?69h\x1b[4;4s\x1b[6;3s\x1b[99;100s");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((0, 9), 1, 3));
+    t.feed(b"\x1b[2;3r\x1b[?6h\x1b[3;8s");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((2, 7), 1, 2));
+    // Resetting DECLRMM resets margins without moving cursor; DECSTR resets both; DECALN keeps DECLRMM.
+    t.feed(b"\x1b[?69l");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((0, 9), 1, 2));
+    t.feed(b"\x1b[?69h\x1b[3;8s\x1b#8\x1b[3;7s");
+    assert_eq!(t.h_margins(), (2, 6));
+    t.feed(b"\x1b[!p\x1b[?69$p");
+    assert_eq!((t.h_margins(), String::from_utf8(t.take(0).reply).unwrap()), ((0, 9), "\x1b[?69;2$y".into()));
+    // Resize resets margins before/around reflow and keeps wide characters intact.
+    t.feed(b"\x1b[?69h\x1b[2;6s\x1b[1;2H\xe6\x97\xa5ab");
+    t.resize(8, 4, None);
+    assert_eq!(t.h_margins(), (0, 7));
+    assert!(t.lines().2, "every wide character has both halves after resize");
+}
+
+#[test]
+fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters() {
+    // Wide chars straddling left/right margins lose both halves on scroll and shift; clusters survive scroll.
+    let mut t = term(12, 4, "\x1b[1;2H\u{65e5}e\u{301}\x1b[1;7H\u{65e5}\x1b[2;2H\u{65e5}e\u{301}\x1b[2;7H\u{65e5}abc");
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;2r\x1b[S");
+    assert!(t.lines().2, "no orphan wide halves after SU in margins");
+    assert_eq!(t.shown().cell_at(0, 3).unwrap().text, "e\u{301}");
+    assert_eq!(t.shown().cell_at(1, 8).unwrap().text, "a");
+    // Full-height scrolling with narrowed left/right margins sends nothing to history.
+    let mut h = term(8, 3, "\x1b[?69h\x1b[2;5s\x1b[1;2Ha\r\nb\r\nc\r\nd\r\ne");
+    assert!(h.take(0).history.is_empty());
+    // ICH and DCH repair a wide character straddling the right margin without touching cells past it.
+    let w = term(
+        12,
+        2,
+        "\x1b[1;2H\u{65e5}\x1b[1;7H\u{65e5}\x1b[2;7H\u{65e5}abc\x1b[?69h\x1b[3;7s\x1b[1;4H\x1b[@\x1b[2;4H\x1b[P",
+    );
+    assert!(w.lines().2);
+    assert_eq!(w.shown().cell_at(0, 1).unwrap().text, "\u{65e5}");
+    assert_eq!(w.shown().cell_at(1, 8).unwrap().text, "a");
+}
+
+#[test]
+fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
+    let mut src = Term::new(10, 4);
+    src.feed(b"\x1b[?69h\x1b[3;7s\x1b[2;3r\x1b[?6h\x1b[1;1Habcde");
+    assert!(src.shown().cursor().waits_to_wrap());
+    let mut dst = Term::new(10, 4);
+    dst.feed(b"\x1b[?69h\x1b[1;4s\x1b[1;1HZZZZ");
+    dst.feed(&src.replay());
+    assert_eq!((dst.screen.declrmm, dst.h_margins(), dst.margins()), (true, (2, 6), (1, 2)));
+    assert_eq!(
+        (dst.shown().cursor().row(), dst.shown().cursor().col(), dst.shown().cursor().waits_to_wrap()),
+        (1, 6, true)
+    );
+    // Replay from a terminal without DECLRMM clears a dirty receiver's DECLRMM and margins.
+    let plain = Term::new(10, 4);
+    dst.feed(&plain.replay());
+    assert_eq!((dst.screen.declrmm, dst.h_margins()), (false, (0, 9)));
+}
+
+#[test]
+fn decbi_decfi_decic_decdc_respect_scroll_region_and_margins() {
+    let mut t = term(8, 4, "12345678\r\nabcdefgh\r\nijklmnop\r\nABCDEFGH\x1b[?69h\x1b[2;6s\x1b[2;3r");
+    // DECIC/DECDC outside vertical or horizontal margins do nothing.
+    t.feed(b"\x1b[1;3H\x1b[2'}\x1b[2;1H\x1b[2'~");
+    assert_eq!(t.plain(), "12345678\nabcdefgh\nijklmnop\nABCDEFGH\n");
+    // DECIC inside both margins shifts only rows 2..=3, cols 3..=6.
+    t.feed(b"\x1b[2;3H\x1b[2'}");
+    assert_eq!(t.plain(), "12345678\nab  cdgh\nij  klop\nABCDEFGH\n");
+    // DECBI at left margin inside scroll region shifts right; DECFI at right margin shifts left.
+    t.feed(b"\x1b[2;2H\x1b6");
+    assert_eq!(t.plain(), "12345678\na b  cgh\ni j  kop\nABCDEFGH\n");
+    t.feed(b"\x1b[2;6H\x1b9");
+    assert_eq!(t.plain(), "12345678\nab  c gh\nij  k op\nABCDEFGH\n");
+    // Outside top/bottom margins at screen edges, DECBI/DECFI do not scroll.
+    t.feed(b"\x1b[1;1H\x1b6\x1b[1;8H\x1b9");
+    assert_eq!(t.plain(), "12345678\nab  c gh\nij  k op\nABCDEFGH\n");
+}
+
+#[test]
+fn decxcpr_and_cpr_report_origin_relative_coordinates_with_margins() {
+    let mut t = term(10, 5, "\x1b[2;4r\x1b[?69h\x1b[3;8s\x1b[?6h\x1b[2;3H\x1b[6n\x1b[?6n\x1bP$qs\x1b\\");
+    assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[2;3R\x1b[?2;3;1R\x1bP1$r3;8s\x1b\\");
+    t.feed(b"\x1b[?6l\x1b[3;5H\x1b[6n\x1b[?6n");
+    assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[3;5R\x1b[?3;5;1R");
 }
