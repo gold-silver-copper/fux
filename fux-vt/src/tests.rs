@@ -2154,7 +2154,7 @@ const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08a
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
-        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
+        \x1b[?2026l|\x1b[!p|\x1b[63;1\"p|\x1b[64;1\"p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
 
 #[test]
 fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
@@ -2176,22 +2176,37 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
             row: c.row.min(rows - 1),
             col: c.col.min(cols - 1),
-            wrap: c.wrap && c.col < cols && (c.col > 0 || cols == 1),
+            wrap: c.wrap && c.col < cols && (c.col + 1 == cols || (term.level4 && c.col > 0)),
             ..c
         });
         // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
-        // on the saved cursor's row, which DECRC brings back.)
+        // or outside horizontal margins on the saved cursor's row, which DECRC brings back.)
         let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        let restore = live.origin && restored.origin && live.row > bottom && restored.row == live.row;
         let raw_col = live.col.min(cols - 1);
-        let reach = restore
-            && !(restored.col < raw_col && restored.col <= right && raw_col > right)
+        let can_reach = !(restored.col < raw_col && restored.col <= right && raw_col > right)
             && !(restored.col > raw_col && restored.col >= left && raw_col < left);
+        let outside_h = !(left..=right).contains(&raw_col);
+        let need_v = live.origin && restored.origin && live.row > bottom && restored.row == live.row;
+        let need_h =
+            live.origin && restored.origin && live.row >= top && outside_h && restored.row == live.row && can_reach;
+        let edge = if raw_col <= right { right + 1 } else { cols };
+        let off_edge = live.wrap && live.col < cols && raw_col > 0 && raw_col + 1 != edge;
+        let need_wrap = term.has_lr()
+            && term.level4
+            && off_edge
+            && (!live.origin || live.row >= top)
+            && live.origin == restored.origin
+            && (restored.row, restored.col, restored.wrap) == (live.row, raw_col, true);
+        let restore = need_v || need_h || need_wrap;
+        let reach = (need_v && can_reach) || need_h || need_wrap;
         if live.origin && !restore {
             live.row = live.row.clamp(top, bottom);
         }
         if live.origin && !reach {
             live.col = live.col.clamp(left, right);
+        }
+        if off_edge && (!term.level4 || (term.has_lr() && !need_wrap)) {
+            live.wrap = false;
         }
         let live_grid = if alt { &screen.alt.grid } else { &screen.main.grid };
         let live_wide = live_grid.get(live.row).and_then(|r| r.cells().get(live.col)).is_some_and(Cell::is_wide);
@@ -2236,8 +2251,16 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         });
         let keys = &keys[..1 + usize::from(alt)];
         let link = screen.links.get(screen.links.active).map(String::from);
-        let more =
-            (screen.sync, term.insert, (top, bottom), (screen.declrmm, (left, right)), titles, keys.to_vec(), link);
+        let more = (
+            screen.sync,
+            term.insert,
+            term.level4,
+            (top, bottom),
+            (screen.declrmm, (left, right)),
+            titles,
+            keys.to_vec(),
+            link,
+        );
         (grids, cursor(live), modes, more, tabs, colours)
     };
     let mut a = Term::new(9, 4);
@@ -2847,17 +2870,21 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     t.resize(8, 4, None);
     assert_eq!(t.h_margins(), (0, 7));
     assert!(t.lines().2, "every wide character has both halves after resize");
-    // Pending wrap at a former interior right margin is cleared on ?69l, DECSTR, and before resize/reflow,
-    // while a pending wrap at the physical right edge is preserved.
-    let mut w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b[?69lX");
-    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cursor().row()), ("X", 0));
-    w.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b[!pY");
-    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cursor().row()), ("Y", 0));
-    w.feed(b"\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
-    w.resize(10, 5, None);
-    assert_eq!((w.shown().cursor().col(), w.shown().cursor().waits_to_wrap()), (6, false));
-    w.feed(b"Z");
-    assert_eq!(w.shown().cell_at(0, 6).unwrap().text, "Z");
+    // Pending wrap at a former interior right margin is kept across ?69l, DECSTR, and resize (xterm do_wrap).
+    let w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69lX");
+    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    let d = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[!pY");
+    assert_eq!((d.shown().cell_at(0, 6).unwrap().text, d.shown().cell_at(1, 0).unwrap().text), ("A", "Y"));
+    let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
+    r.resize(10, 5, None);
+    assert_eq!((r.shown().cursor().col(), r.shown().cursor().waits_to_wrap()), (6, true));
+    r.feed(b"Z");
+    assert_eq!((r.shown().cell_at(0, 6).unwrap().text, r.shown().cell_at(1, 0).unwrap().text), ("e", "Z"));
+    let mut rw = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde");
+    rw.resize(12, 4, None);
+    assert_eq!((rw.shown().cursor().col(), rw.shown().cursor().waits_to_wrap()), (6, true));
+    rw.feed(b"Z");
+    assert_eq!((rw.shown().cell_at(0, 6).unwrap().text, rw.shown().cell_at(1, 0).unwrap().text), ("e", "Z"));
     let mut edge = term(6, 3, "\x1b[?69h\x1b[2;6s\x1b[1;2Habcde\x1b[?69l");
     assert!(edge.shown().cursor().waits_to_wrap());
     edge.feed(b"W");
@@ -2873,6 +2900,15 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
     assert_eq!(t.shown().cell_at(0, 3).unwrap().text, "e\u{301}");
     assert_eq!(t.shown().cell_at(1, 8).unwrap().text, "a");
     assert!(matches!(t.marks.as_slice(), [(crate::At::Screen(0, 3), MarkKind::Prompt, None)]));
+    // SU inside margins keeps the cluster join for a cell outside the margin rectangle.
+    let outside = term(10, 4, "\x1b[?69h\x1b[1;4s\x1b[1;8He\x1b[S\u{0301}");
+    assert_eq!(outside.shown().cell_at(0, 7).unwrap().text, "e\u{0301}");
+    // SU with left margin 0 leaves `continues` intact on the row below the vertical region.
+    let cont = term(10, 5, &format!("{}\x1b[1;4r\x1b[?69h\x1b[1;6s\x1b[S", "a".repeat(41)));
+    assert!(cont.shown().row_wraps(4), "row below vertical region keeps continues");
+    // A mark scrolled off the bottom inside margins is parked past the last column, as full width does.
+    let parked = term(10, 4, "\x1b[3;2H\x1b]133;A\x07\x1b[?69h\x1b[1;4s\x1b[1;3r\x1b[T");
+    assert!(matches!(parked.marks.as_slice(), [(crate::At::Screen(2, 10), MarkKind::Prompt, None)]));
     // Full-height scrolling with narrowed left/right margins sends nothing to history.
     let mut h = term(8, 3, "\x1b[?69h\x1b[2;5s\x1b[1;2Ha\r\nb\r\nc\r\nd\r\ne");
     assert!(h.take(0).history.is_empty());
@@ -2923,6 +2959,37 @@ fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
         (sw_replayed.shown().cell_at(0, 6).unwrap().text, sw_replayed.shown().cell_at(1, 2).unwrap().text),
         ("e", "X")
     );
+    // Off-edge interior pending wrap left by ?69l survives replay: next print wraps identically.
+    let mut off = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69l");
+    let mut off_replayed = Term::new(10, 4);
+    off_replayed.feed(&off.replay());
+    off.feed(b"X");
+    off_replayed.feed(b"X");
+    assert_eq!((off.shown().cell_at(0, 6).unwrap().text, off.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    assert_eq!(
+        (off_replayed.shown().cell_at(0, 6).unwrap().text, off_replayed.shown().cell_at(1, 0).unwrap().text),
+        ("A", "X")
+    );
+    // Conformance level survives replay in both directions: level 4 into level 3, and level 3 into level 4.
+    let mut l4 = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA");
+    let mut l3_dst = term(10, 4, "\x1b[63;1\"p");
+    l3_dst.feed(&l4.replay());
+    l4.feed(b"X");
+    l3_dst.feed(b"X");
+    assert_eq!((l4.shown().cell_at(1, 2).unwrap().text, l3_dst.shown().cell_at(1, 2).unwrap().text), ("X", "X"));
+    let mut l3 = term(10, 4, "\x1b[63\"p");
+    let mut l4_dst = Term::new(10, 4);
+    l4_dst.feed(&l3.replay());
+    l3.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
+    l4_dst.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
+    assert_eq!((l3.shown().cell_at(0, 0).unwrap().text, l4_dst.shown().cell_at(0, 0).unwrap().text), ("X", "X"));
+    // Cursor saved in origin mode before margins were set and restored outside them is not clamped by replay.
+    let mut pre = term(10, 4, "\x1b[?6h\x1b[1;2H\x1b7\x1b[?69h\x1b[4;8s\x1b8");
+    let mut pre_replayed = Term::new(10, 4);
+    pre_replayed.feed(&pre.replay());
+    pre.feed(b"X");
+    pre_replayed.feed(b"X");
+    assert_eq!((pre.shown().cell_at(0, 1).unwrap().text, pre_replayed.shown().cell_at(0, 1).unwrap().text), ("X", "X"));
 }
 
 #[test]

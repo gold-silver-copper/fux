@@ -883,13 +883,6 @@ impl Term {
         self.lr = margins != Margins::full(self.screen.cols());
     }
 
-    /// Resets left and right margins to the screen edges and clears any pending wrap at a former interior edge.
-    fn reset_h_margins(&mut self) {
-        let cols = self.screen.cols();
-        self.set_h_margins(Margins::full(cols));
-        self.screen.cursor.wrap &= self.screen.cursor.col + 1 == cols;
-    }
-
     #[inline]
     fn in_lr(&self, col: usize) -> bool {
         !self.lr || self.in_lr_slow(col)
@@ -1316,22 +1309,24 @@ impl Term {
             return;
         }
         let (end, n, blank) = (right + 1, n.min(bottom + 1 - from), self.blank());
-        self.forget((from, 0)..(bottom + 1, 0));
+        if self.cluster.is_some_and(|last| {
+            last.at.is_some_and(|(row, col, _)| (from..=bottom).contains(&row) && (left..end).contains(&col))
+        }) {
+            self.cluster = None;
+        }
         for row in from..=bottom {
             self.split(row, left);
             self.split(row, end);
         }
+        let cols = self.screen.cols();
         self.move_marks(|row, col| match row {
             row if row < from || row > bottom || !(left..end).contains(&col) => (row, col),
             row if up && row >= from + n => (row - n, col),
             _ if up => (from, left),
-            row if row + n > bottom => (bottom, end),
+            row if row + n > bottom => (bottom, cols),
             row => (row + n, col),
         });
         self.grid().scroll_cols(from..=bottom, left..end, n, up, blank);
-        if left == 0 {
-            (from..=bottom + 1).for_each(|r| self.parts(r));
-        }
     }
 
     /// IL/DL while left and right margins are narrowed: scrolls inside the margins if `col` is within them.
@@ -1652,9 +1647,10 @@ impl Term {
 
     fn restore_cursor(&mut self) {
         let saved = self.screen.buffer().saved;
-        let (row, col) = (saved.row.min(self.screen.rows() - 1), saved.col.min(self.screen.cols() - 1));
-        let edge = self.print_limit(col);
-        self.screen.cursor = Cursor { row, col, wrap: saved.wrap && saved.col + 1 == edge, ..saved };
+        let cols = self.screen.cols();
+        let (row, col) = (saved.row.min(self.screen.rows() - 1), saved.col.min(cols - 1));
+        self.screen.cursor =
+            Cursor { row, col, wrap: saved.wrap && saved.col < cols && (saved.col > 0 || cols == 1), ..saved };
     }
 
     fn set_alt(&mut self, alt: bool, clear: bool) {
@@ -1701,10 +1697,6 @@ impl Term {
             }
             _ => None,
         };
-        // Reset horizontal margins and discard any pending wrap at a former interior edge before reflow.
-        self.reset_h_margins();
-        self.screen.main.saved.wrap &= self.screen.main.saved.col + 1 == was;
-        self.screen.alt.saved.wrap &= self.screen.alt.saved.col + 1 == was;
         // (The marks on the screen are places in the text while it is wrapped anew.)
         let before: Vec<At> = self.marks.iter().map(|mark| mark.0).collect();
         self.mark_texts(0..usize::MAX);
@@ -1715,8 +1707,11 @@ impl Term {
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
         // stands (behind the alternate screen, the saved cursor is the one that will come back);
-        // then the saved cursor and the character printed last.
-        let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
+        // then the saved cursor and the character printed last. An interior pending wrap stays on
+        // its cell during reflow rather than advancing a column, and is kept afterward (xterm ScreenResize).
+        let interior = |c: Cursor| c.wrap && c.col + 1 < was;
+        let (cur_int, saved_int) = (interior(self.screen.cursor), interior(self.screen.main.saved));
+        let waits = |c: Cursor| if c.wrap && c.col + 1 == was { (c.row, was, true) } else { (c.row, c.col, false) };
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
         let mut places =
             [if alt { saved } else { cursor }, saved, last.map_or(cursor, |(row, col, ..)| (row, col, false))];
@@ -1768,19 +1763,21 @@ impl Term {
         let fit = |(row, col): (usize, usize)| (row.saturating_sub(up).min(rows - 1), col);
         let ((row, col), saved_at) = (fit(cursor_at), fit(saved_at));
         let main = &mut self.screen.main.saved;
-        (main.row, main.col, main.wrap) = (saved_at.0, saved_at.1.min(cols - 1), saved_at.1 >= cols);
+        let main_col = saved_at.1.min(cols - 1);
+        (main.row, main.col, main.wrap) =
+            (saved_at.0, main_col, saved_at.1 >= cols || (saved_int && (main_col > 0 || cols == 1)));
         self.interrupt();
         if alt {
             self.cluster = None;
             // (A wrap that waits is done still if the width is the one it waited at, as in xterm,
             // and its row was not cut.)
-            self.screen.cursor.wrap &=
-                cols == was && self.screen.cursor.col + 1 == cols && self.screen.cursor.row < rows;
+            self.screen.cursor.wrap &= cols == was && self.screen.cursor.row < rows;
             (self.screen.cursor.row, self.screen.cursor.col) =
                 (self.screen.cursor.row.min(rows - 1), self.screen.cursor.col.min(cols - 1));
         } else {
             // A cursor past its row's last column is the one that waits to wrap there.
-            let here = (row, col.min(cols - 1), col >= cols);
+            let cur_col = col.min(cols - 1);
+            let here = (row, cur_col, col >= cols || (cur_int && (cur_col > 0 || cols == 1)));
             (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap) = here;
             // The character printed last is where it was in the text: what comes next may join it.
             let (at_row, at_col) = fit(last_at);
@@ -1854,7 +1851,7 @@ impl Term {
             // The printable ASCII after a character printed so goes on from that one, and joins
             // nothing: it is written as a run.
             if printed {
-                let run = rest.iter().position(|byte| !matches!(byte, b' '..=b'~')).unwrap_or(rest.len());
+                let run = ascii_run(rest);
                 let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
                 self.screen.links.wait = self.screen.links.wait.saturating_sub(run.len());
                 self.print_run(run);
@@ -1885,11 +1882,11 @@ impl Term {
         while !run.is_empty() {
             let (cursor, cols) = (self.screen.cursor, self.screen.cols());
             let limit = if LR && cursor.col <= self.h_margins().1 { self.h_margins().1 + 1 } else { cols };
-            if cursor.wrap && !self.screen.autowrap && !self.insert && (!LR || cursor.col + 1 == limit) {
-                // Each but the last two would be written over in the row's last cell.
-                run = run.get(run.len().saturating_sub(2)..).unwrap_or(run);
-            }
             if cursor.wrap || self.insert || cursor.graphics.get(usize::from(cursor.shift)) == Some(&true) {
+                if cursor.wrap && !self.screen.autowrap && !self.insert && cursor.col + 1 == limit {
+                    // Each but the last two would be written over in the row's last cell.
+                    run = run.get(run.len().saturating_sub(2)..).unwrap_or(run);
+                }
                 let Some((&first, rest)) = run.split_first() else { return };
                 self.print(char::from(first));
                 run = rest;
@@ -2035,6 +2032,7 @@ impl Term {
             false => (col + 1..=high).filter(stop).nth(n - 1).unwrap_or(high.max(col)),
         };
         self.screen.cursor.col = to;
+        // A forward tab that does not move keeps a pending wrap on purpose, matching xterm.
         self.screen.cursor.wrap &= !back && to == col;
     }
 
@@ -2477,12 +2475,11 @@ impl Term {
             (0, 0, b'L' | b'M') if (self.margins().0..=self.margins().1).contains(&row) => {
                 if self.lr {
                     self.edit_lines_lr(row, col, n, last == b'L');
+                } else if last == b'L' {
+                    self.scroll_down_full(row, n);
+                    self.move_to_col(0);
                 } else {
-                    if last == b'L' {
-                        self.scroll_down_full(row, n);
-                    } else {
-                        self.scroll_up_full(row, n, false);
-                    }
+                    self.scroll_up_full(row, n, false);
                     self.move_to_col(0);
                 }
             }
@@ -2673,7 +2670,7 @@ impl Term {
         let Modes { paste, focus, .. } = self.screen.modes;
         self.screen.modes = Modes { paste, focus, ..Modes::default() };
         self.margins = Margins::full(self.screen.rows());
-        self.reset_h_margins();
+        self.set_h_margins(Margins::full(self.screen.cols()));
         // (The cursor stays where it is, and is otherwise as it starts.)
         let Cursor { row, col, wrap, .. } = self.screen.cursor;
         self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
@@ -2741,7 +2738,7 @@ impl Term {
         self.screen.switches().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
         match mode {
             6 => self.move_to(0, 0),
-            69 if !on => self.reset_h_margins(),
+            69 if !on => self.set_h_margins(Margins::full(self.screen.cols())),
             47 => self.set_alt(on, false),
             1047 => {
                 if !on && self.screen.is_alt() {
@@ -2944,6 +2941,20 @@ fn reflow<'a>(
         *place = (row.unwrap_or(0), column, beside);
     }
     (rows, grew, cut)
+}
+
+/// Length of the leading printable-ASCII prefix (`0x20..=0x7e`), scanning 8 bytes at a time.
+fn ascii_run(bytes: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut n = 0;
+    for &arr in bytes.as_chunks::<8>().0 {
+        let w = u64::from_ne_bytes(arr);
+        if (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & HI != 0 {
+            break;
+        }
+        n += 8;
+    }
+    n + bytes.get(n..).map_or(0, |tail| tail.iter().position(|b| !matches!(b, b' '..=b'~')).unwrap_or(tail.len()))
 }
 
 /// The DEC line-drawing set, for programs that draw boxes with `ESC ( 0`.
