@@ -2205,7 +2205,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         if live.origin && !reach {
             live.col = live.col.clamp(left, right);
         }
-        if off_edge && (!term.level4 || (term.has_lr() && !need_wrap)) {
+        if off_edge && term.has_lr() && !need_wrap {
             live.wrap = false;
         }
         let live_grid = if alt { &screen.alt.grid } else { &screen.main.grid };
@@ -2889,6 +2889,11 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     assert!(edge.shown().cursor().waits_to_wrap());
     edge.feed(b"W");
     assert_eq!(edge.shown().cell_at(1, 0).unwrap().text, "W");
+    // With DECAWM off at a former interior edge, dotext does not wrap and writes across cols 7..=10.
+    let mut no_wrap = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69l\x1b[?7l");
+    no_wrap.print_run_as::<false>(b"BCDE");
+    let row0: String = (6..10).map(|c| no_wrap.shown().cell_at(0, c).unwrap().text).collect();
+    assert_eq!(row0, "BCDE");
 }
 
 #[test]
@@ -2983,6 +2988,23 @@ fn replay_preserves_declrmm_and_horizontal_margins_into_any_terminal_state() {
     l3.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
     l4_dst.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6hX");
     assert_eq!((l3.shown().cell_at(0, 0).unwrap().text, l4_dst.shown().cell_at(0, 0).unwrap().text), ("X", "X"));
+    // Interior pending wrap survives DECSCL lowering to level 3, and replay preserves wrap, pen, modes, and level 3.
+    for seq in [
+        "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"p",
+        "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63;1\"p\x1b[31m\x1b[?25l\x1b7\x1b[2;3r\x1b8",
+    ] {
+        let mut l3w = term(10, 4, seq);
+        let mut dst = Term::new(10, 4);
+        dst.feed(&l3w.replay());
+        assert_eq!(
+            (dst.level4, dst.margins(), dst.screen.cursor_shown, dst.screen.cursor.style),
+            (false, l3w.margins(), l3w.screen.cursor_shown, l3w.screen.cursor.style)
+        );
+        l3w.feed(b"X");
+        dst.feed(b"X");
+        assert_eq!((l3w.shown().cell_at(0, 6).unwrap().text, l3w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+        assert_eq!((dst.shown().cell_at(0, 6).unwrap().text, dst.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    }
     // Cursor saved in origin mode before margins were set and restored outside them is not clamped by replay.
     let mut pre = term(10, 4, "\x1b[?6h\x1b[1;2H\x1b7\x1b[?69h\x1b[4;8s\x1b8");
     let mut pre_replayed = Term::new(10, 4);
