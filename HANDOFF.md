@@ -198,6 +198,9 @@ about two minutes.
 - No `Term::replay`: koh and fux draw through `Term::frame` (the visible screen, cursor and input modes),
   and nothing used replay. Hidden state (protection, DECSACE, the level, saved pens, the drawn mark) stays
   exact inside fux-vt and never reaches a terminal: re-enacting it as escape sequences is a search, not a copy.
+- No code-generation hints: no `#[cold]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[optimize]` or
+  any attribute like them, anywhere. Speed comes from what the code does, not from steering the compiler; a
+  benchmark that moves with code layout alone is noise to understand, not a reason to add one.
 - No pictures: neither Kitty graphics (D119) nor sixel. A sixel string and a Kitty graphics command
   are read to their end and ignored. The kitty keyboard protocol stays.
 
