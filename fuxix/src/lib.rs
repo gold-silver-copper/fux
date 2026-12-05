@@ -204,8 +204,9 @@ pub fn wait<const N: usize>(wanted: [(Option<BorrowedFd<'_>>, i16); N], timeout:
     // (Linux refuses a count over the limit of open files, also for entries that are no file:
     // those at the end are not passed.)
     let count = fds.iter().rposition(|fd| fd.fd >= 0).map_or(0, |last| last + 1);
+    let count = os::Nfds::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: the pointer and count describe the start of `fds`, whose descriptors are borrowed for the call.
-    match check(unsafe { poll(fds.as_mut_ptr(), count as os::Nfds, timeout) }) {
+    match check(unsafe { poll(fds.as_mut_ptr(), count, timeout) }) {
         Err(error) if error.kind() != io::ErrorKind::Interrupted => Err(error),
         Err(_) => Ok([0; N]),
         Ok(_) => Ok(fds.map(|fd| fd.revents)),
