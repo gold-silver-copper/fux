@@ -483,6 +483,35 @@ fn a_round_of_writing_comes_40_times_a_second_under_output_and_up_to_125_times_w
 }
 
 #[test]
+fn the_holders_loop_looks_every_2_s_refills_25_ms_after_the_last_fill_and_writes_rounds_when_due() {
+    use crate::holder::{Pace, Tick};
+    use std::time::{Duration, Instant};
+    let (t, ms) = (Instant::now(), Duration::from_millis);
+    let (mut pace, at) = (Pace::new([t; 4]), |n: u64| t + ms(n));
+    let whole = pace.budget;
+    // Nothing to do: a wait for the look, 2 s on; then the look, and the next 2 s on.
+    assert_eq!(pace.next(at(0), false), Tick::Wait(2000));
+    assert_eq!((pace.next(at(2000), false), pace.next(at(2000), false)), (Tick::Look, Tick::Wait(2000)));
+    // A budget read out is whole again 25 ms after the last time it was (at once, past that).
+    pace.budget = 0;
+    assert_eq!((pace.next(at(2000), false), pace.budget), (Tick::Wait(0), whole));
+    pace.budget = 0;
+    assert_eq!((pace.next(at(2010), false), pace.budget), (Tick::Wait(15), 0));
+    assert_eq!((pace.next(at(2025), false), pace.budget), (Tick::Wait(0), whole));
+    // A change is written 25 ms after the last round (at once, past that), or 8 ms once the program went quiet.
+    pace.dirty = Some(at(2030));
+    assert_eq!(pace.next(at(2030), false), Tick::Round);
+    pace.published(at(2030));
+    (pace.dirty, pace.heard, pace.budget) = (Some(at(2031)), at(2031), 1);
+    assert_eq!((pace.next(at(2031), false), pace.next(at(2038), false)), (Tick::Wait(7), Tick::Round));
+    // Written, nothing is due but the look; a program that draws is shown half a second after a change.
+    pace.published(at(2038));
+    assert_eq!((pace.next(at(2038), false), pace.budget), (Tick::Wait(1962), whole));
+    pace.dirty = Some(at(2040));
+    assert_eq!((pace.next(at(2040), true), pace.next(at(2540), true)), (Tick::Wait(500), Tick::Round));
+}
+
+#[test]
 fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_once() {
     // 17 MiB of one line, given to the holder whole: it is ended after 8 MiB of it, and after 8 MiB
     // of what follows, before a character rather than in it (`é` would straddle 16 MiB).
@@ -533,21 +562,21 @@ mod input_prop {
     use std::io::{self, Read};
     use std::{path::PathBuf, sync::atomic, sync::mpsc, time::Duration, time::Instant};
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(super) fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-        fn pick(&mut self, n: usize) -> usize {
+        pub(super) fn pick(&mut self, n: usize) -> usize {
             (self.next() as usize) % n
         }
-        fn bool(&mut self) -> bool {
+        pub(super) fn bool(&mut self) -> bool {
             self.next() & 1 == 1
         }
-        fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        pub(super) fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
             &items[self.pick(items.len())]
         }
     }

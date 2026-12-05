@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 
 /// While the program keeps writing (never a millisecond without output), the screen files are
 /// replaced at most once in this long (40 times a second).
-const PUBLISH_EVERY: Duration = Duration::from_millis(25);
+pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(25);
 /// What a program wrote before it went quiet is shown at once, but not sooner than this after
 /// the last time (125 times a second, for a program that writes a little every few milliseconds).
-const PUBLISH_QUIET: Duration = Duration::from_millis(8);
+pub(crate) const PUBLISH_QUIET: Duration = Duration::from_millis(8);
 /// A program has gone quiet when it wrote nothing for this long.
 const QUIET: Duration = Duration::from_millis(1);
 /// The most output read from the program between two publishes; past it the
@@ -39,10 +39,10 @@ const LINE_MAX: usize = 8 << 20;
 const CTL_LINE_MAX: usize = 1280;
 const LOG_MAX: usize = 64 << 10;
 /// The longest a program may hold its screen back while it draws (mode 2026).
-const DRAWING_MAX: Duration = Duration::from_millis(500);
+pub(crate) const DRAWING_MAX: Duration = Duration::from_millis(500);
 
 /// A holder looks this often whether its directory is still there.
-const LOOK_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
 const MAIN: [&str; 5] = ["main", "main/lines", "main/screen", "main/screen.styled", "main/cursor"];
 const ALT: [&str; 5] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor"];
@@ -151,6 +151,60 @@ pub(crate) fn round_due(
     })
 }
 
+/// The holder loop's timers and read budget: `next` says what is due at a moment.
+pub(crate) struct Pace {
+    /// Since when there has been something a round of writing has not written.
+    pub(crate) dirty: Option<Instant>,
+    /// The last round and look, when the program last wrote anything, and when it was last given its read budget.
+    published: Instant,
+    looked: Instant,
+    pub(crate) heard: Instant,
+    filled: Instant,
+    /// What may still be read from the program before the next round or refill.
+    pub(crate) budget: usize,
+}
+
+/// What the holder's loop does next: a round of writing, a look whether its directory is there, or a wait (ms).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Tick {
+    Round,
+    Look,
+    Wait(i32),
+}
+
+impl Pace {
+    /// The last round and look, the program heard and the budget filled: at the start.
+    pub(crate) fn new([published, looked, heard, filled]: [Instant; 4]) -> Self {
+        Pace { dirty: None, published, looked, heard, filled, budget: READ_BUDGET }
+    }
+
+    /// What is due at `now`, one thing at a time; the wait is for the first of them, and none after one was
+    /// done (what is next is worked out anew). To the millisecond above.
+    pub(crate) fn next(&mut self, now: Instant, drawing: bool) -> Tick {
+        // How long it still is until `long` after a moment: no time, once that has come.
+        let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
+        let round = round_due(now, self.dirty, self.published, self.heard, self.budget, drawing);
+        // The budget is for what is read between two screens; while a program in the middle
+        // of drawing is not shown, for what is read in the time of one.
+        let refill = (self.budget == 0).then(|| left(self.filled, PUBLISH_EVERY));
+        let look = left(self.looked, LOOK_EVERY);
+        if round == Some(Duration::ZERO) {
+            return Tick::Round;
+        } else if refill == Some(Duration::ZERO) {
+            (self.budget, self.filled) = (READ_BUDGET, now);
+        } else if look.is_zero() {
+            self.looked = now;
+            return Tick::Look;
+        }
+        Tick::Wait(round.into_iter().chain(refill).fold(look, Duration::min).as_nanos().div_ceil(1_000_000) as i32)
+    }
+
+    /// A round was written (well or not) at `now`.
+    pub(crate) fn published(&mut self, now: Instant) {
+        (self.dirty, self.published, self.filled, self.budget) = (None, now, now, READ_BUDGET);
+    }
+}
+
 impl Holder {
     /// The birth of a pane: the FIFOs, `generation` 1, `holder` and `run`, which commits it; then the program
     /// is started, its number written to `pid`, and the pane kept until the program ends.
@@ -211,45 +265,33 @@ impl Holder {
         let _ = crate::say(b"");
 
         let mut buffer = vec![0u8; 64 << 10];
-        // Since when there has been something a round of writing has not written.
-        let (mut dirty, mut published, mut looked, mut budget) = (None, Instant::now(), Instant::now(), READ_BUDGET);
-        // When the program last wrote anything, and when it was last given its read budget.
-        let (mut heard, mut filled) = (Instant::now(), Instant::now());
+        // (The clock read once for each, in that order.)
+        let mut pace = Pace::new(std::array::from_fn(|_| Instant::now()));
         loop {
-            // How long it still is until `long` after a moment: no time, once that has come.
             let now = Instant::now();
-            let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
-            let round = round_due(now, dirty, published, heard, budget, self.term.shown().sync() && self.pty.is_some());
-            // The budget is for what is read between two screens; while a program in the middle
-            // of drawing is not shown, for what is read in the time of one.
-            let refill = (budget == 0).then(|| left(filled, PUBLISH_EVERY));
-            let look = left(looked, LOOK_EVERY);
-            // What is due is done, one thing at a time; the wait is for the first of them, and none
-            // after one was done (what is next is worked out anew). To the millisecond above.
-            let wait = round.into_iter().chain(refill).fold(look, Duration::min).as_nanos().div_ceil(1_000_000) as i32;
-            if round == Some(Duration::ZERO) {
-                // What could not be written waits, or is still changed: the next round writes it,
-                // which the program's next output, a command, its end or an odd generation on the
-                // look tick brings.
-                if let Err(e) = self.publish(None) {
-                    self.log(&format!("cannot write the pane's files: {e}"));
+            let wait = match pace.next(now, self.term.shown().sync() && self.pty.is_some()) {
+                Tick::Round => {
+                    // What could not be written waits, or is still changed: the next round writes it,
+                    // which the program's next output, a command, its end or an odd generation on the
+                    // look tick brings.
+                    if let Err(e) = self.publish(None) {
+                        self.log(&format!("cannot write the pane's files: {e}"));
+                    }
+                    pace.published(Instant::now());
+                    0
                 }
-                (dirty, published) = (None, Instant::now());
-                (budget, filled) = (READ_BUDGET, published);
-            } else if refill == Some(Duration::ZERO) {
-                (budget, filled) = (READ_BUDGET, now);
-            } else if look.is_zero() {
                 // The directory is the pane: when it is gone, so is this.
-                looked = now;
-                if fs::symlink_metadata("ctl").is_err() {
-                    return Ok(());
+                Tick::Look if fs::symlink_metadata("ctl").is_err() => return Ok(()),
+                Tick::Look => {
+                    if !self.generation.is_multiple_of(2) {
+                        pace.dirty.get_or_insert(now);
+                    }
+                    0
                 }
-                if !self.generation.is_multiple_of(2) {
-                    dirty.get_or_insert(now);
-                }
-            }
+                Tick::Wait(wait) => wait,
+            };
             let waiting = self.pty.as_ref().map_or(0, |(_, waiting)| waiting.len());
-            let read = if budget > 0 { sys::POLLIN } else { 0 };
+            let read = if pace.budget > 0 { sys::POLLIN } else { 0 };
             let write = if waiting == 0 { 0 } else { sys::POLLOUT };
             let wanted = [
                 (Some(ended.as_fd()), sys::POLLIN),
@@ -290,20 +332,20 @@ impl Holder {
                 for line in lines {
                     match line {
                         None => {
-                            dirty.get_or_insert_with(Instant::now);
+                            pace.dirty.get_or_insert_with(Instant::now);
                             self.log(&format!("ctl: a line over {CTL_LINE_MAX} bytes was dropped"));
                         }
                         Some(line) if line.trim().is_empty() => {}
                         Some(line) => {
-                            dirty.get_or_insert_with(Instant::now);
+                            pace.dirty.get_or_insert_with(Instant::now);
                             self.command(&line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
                         }
                     }
                 }
             }
-            if program & !sys::POLLOUT != 0 && budget > 0 && self.read_program(&mut buffer, &mut budget) {
-                heard = Instant::now();
-                dirty.get_or_insert(heard);
+            if program & !sys::POLLOUT != 0 && pace.budget > 0 && self.read_program(&mut buffer, &mut pace.budget) {
+                pace.heard = Instant::now();
+                pace.dirty.get_or_insert(pace.heard);
             }
             if typed != 0 {
                 let room = INPUT_MAX.saturating_sub(self.pty.as_ref().map_or(0, |pty| pty.1.len())).min(buffer.len());
