@@ -7,10 +7,12 @@ use crate::grid::{Cell, Grid, Row};
 use crate::width::Joiner;
 use crate::{
     CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
-    Slot, Style, Term, URI_MAX, colour, with_next,
+    Slot, Style, Term, URI_MAX, Which, colour, with_next,
 };
-use std::fmt::{self, Write as _};
-use std::str::FromStr;
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::{self, Write as _};
+use core::num::NonZeroU16;
+use core::str::FromStr;
 
 /// The most bytes of links (OSC 8) a row of `screen.styled` has: past them, its links are none.
 const LINKS_ROW_MAX: usize = 8 << 10;
@@ -25,9 +27,10 @@ pub struct Files {
     pub cursor: String,
 }
 
-/// What a screen's files say: the main one's, or (`alt`) the alternate one's while a program has it.
-pub fn render(term: &Term, alt: bool) -> Option<Files> {
-    let (grid, screen) = (grid(term, alt)?, text(term, alt)?);
+/// What a screen's files say: the main one's, or the alternate one's while a program has it.
+pub fn render(term: &Term, which: Which) -> Option<Files> {
+    let (grid, screen) = (grid(term, which)?, text(term, which)?);
+    let alt = which == Which::Alt;
     let top = if alt { 0 } else { term.tail.lines };
     let (palette, links) = (&term.palette, &term.screen.links);
     let styled = lines(grid, |row, goes_on, out| row_styled(row, goes_on, palette, links, out));
@@ -38,15 +41,18 @@ pub fn render(term: &Term, alt: bool) -> Option<Files> {
     Some(Files { screen, styled, lines: goes_on(format!("{top}\n"), term, grid, !alt), cursor })
 }
 
-/// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or (`alt`) the
-/// alternate one's while a program has it.
-pub fn text(term: &Term, alt: bool) -> Option<String> {
-    Some(lines(grid(term, alt)?, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out)))
+/// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or the alternate
+/// one's while a program has it.
+pub fn text(term: &Term, which: Which) -> Option<String> {
+    Some(lines(grid(term, which)?, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out)))
 }
 
-/// The rows of the main screen, or (`alt`) of the alternate one while a program has it.
-fn grid(term: &Term, alt: bool) -> Option<&Grid> {
-    (!alt || term.screen.is_alt()).then_some(if alt { &term.screen.alt.grid } else { &term.screen.main.grid })
+/// The rows of the main screen, or of the alternate one while a program has it.
+fn grid(term: &Term, which: Which) -> Option<&Grid> {
+    match which {
+        Which::Main => Some(&term.screen.main.grid),
+        Which::Alt => term.screen.is_alt().then_some(&term.screen.alt.grid),
+    }
 }
 
 /// What a pane's files say of the screen it shows: its rows (`screen.styled`, `cols` wide), its
@@ -182,7 +188,7 @@ pub enum Ctl {
     Kill(Option<i32>),
     /// `resize COLS ROWS [CELLW CELLH]`: the size, each 1 to `SIZE_MAX`, and the cell of the viewer's terminal,
     /// each 1 to 65535, if it knows it; decimal digits, with no sign and no 0 before them.
-    Resize { cols: u16, rows: u16, cell: Option<CellPx> },
+    Resize { cols: NonZeroU16, rows: NonZeroU16, cell: Option<CellPx> },
     /// `colours FG BG C0 … C15`: each `#rrggbb`, or `-` when not known.
     Colours(Colours),
     /// `notify TEXT`: one line (a line break in it is written as a space).
@@ -235,8 +241,9 @@ impl FromStr for Ctl {
                 // (The text says `SIZE_MAX`: it is 500.)
                 const _: () = assert!(SIZE_MAX == 500);
                 let wrong = "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none";
-                let side =
-                    |word: Option<&str>| word.and_then(number).filter(|n| usize::from(*n) <= SIZE_MAX).ok_or(wrong);
+                let side = |word: Option<&str>| {
+                    word.and_then(number).filter(|n| usize::from(*n) <= SIZE_MAX).and_then(NonZeroU16::new).ok_or(wrong)
+                };
                 let (cols, rows) = (side(words.next())?, side(words.next())?);
                 let cell = match [(); 3].map(|()| words.next().map(number)) {
                     [None, ..] => None,
@@ -320,11 +327,11 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell::blank(plain).with_style(Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain });
-    // (An underline with no colour of its own has the text's.)
+    // (An underline with no colour of its own has the text's; a cell's protection is not told.)
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, .. } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
-        cell.with_style(Style { fg, bg, ul, ..cell.style })
+        cell.with_style(Style { fg, bg, ul, ..cell.style.visual() })
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = cells.last().filter(|_| goes_on && row.gap());
@@ -338,7 +345,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     for (cell, gap) in cells.filter(|(cell, _)| !cell.is_tail()) {
         let (now, id) = (look(cell).style, cell.link);
         if id != link {
-            if std::mem::take(&mut link) != 0 {
+            if core::mem::take(&mut link) != 0 {
                 links.tell(0, out);
             }
             if let Some(uri) = links.get(id).filter(|uri| markup + uri.len() + 14 <= LINKS_ROW_MAX) {

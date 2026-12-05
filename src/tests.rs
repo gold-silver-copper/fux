@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::keys::{Answer, Event, Input, Phase, Read, Report, read};
-use crate::term::{CellPx, Slot, Term, files};
+use crate::term::{CellPx, Slot, Term, Which, files};
 
 /// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's none).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
@@ -653,7 +653,7 @@ fn a_round_whose_writes_fail_still_tries_state_keeps_the_fifos_and_leaves_genera
             let written = fake.files.get("history").cloned().unwrap_or_default();
             assert!(history.starts_with(&written) && (!done || written == history), "history: {written:?}");
             let screen = |alt| files::render(&holder.term, alt).map(|files| files.screen.into_bytes());
-            let (main, alt, file) = (screen(false), screen(true), |name: &str| fake.files.get(name));
+            let (main, alt, file) = (screen(Which::Main), screen(Which::Alt), |name: &str| fake.files.get(name));
             let shown = Some(if alt.is_some() { &b"alt"[..] } else { b"main" });
             let agree = file("main/screen") == main.as_ref() && file("alt/screen") == alt.as_ref();
             assert!(!done || (agree && file("shown").map(Vec::as_slice) == shown), "the screens: {ops:?}");
@@ -684,7 +684,7 @@ fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_onc
     assert_eq!(lines.iter().map(|line| line.len()).collect::<Vec<_>>()[..2], [8 << 20, (8 << 20) - 1]);
     assert!(lines[2].starts_with("é".as_bytes()) && String::from_utf8(owed.clone()).is_ok());
     // The mark is where what it marked is in the third line: history's and then the screen's.
-    let third = [lines[2], files::render(&term, false).unwrap().screen.replace('\n', "").as_bytes()].concat();
+    let third = [lines[2], files::render(&term, Which::Main).unwrap().screen.replace('\n', "").as_bytes()].concat();
     let mark = term.marks().into_iter().find(|mark| matches!(mark.kind, crate::term::MarkKind::Output)).unwrap();
     assert_eq!((mark.line, &third[mark.byte..mark.byte + 4]), (2, &b"MARK"[..]));
 }
@@ -728,7 +728,8 @@ mod input_prop {
             z ^ (z >> 31)
         }
         pub(super) fn pick(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
+            // (Below n, so it fits; on 64 bits, the remainder of the whole number is as before.)
+            usize::try_from(self.next() % n as u64).unwrap_or(0)
         }
         pub(super) fn bool(&mut self) -> bool {
             self.next() & 1 == 1
@@ -903,11 +904,11 @@ mod input_prop {
             0 => ("10;".into(), Slot::Foreground),
             1 => ("11;".into(), Slot::Background),
             k => {
-                let n = (if k == 2 { rng.pick(16) } else { 16 + rng.pick(240) }) as u8;
+                let n = (if k == 2 { rng.pick(16) } else { 16 + rng.pick(240) }).to_le_bytes()[0];
                 (format!("4;{n};"), Slot::Indexed(n))
             }
         };
-        let [r, g, b] = [(); 3].map(|()| rng.pick(256) as u8);
+        let [r, g, b] = [(); 3].map(|()| rng.pick(256).to_le_bytes()[0]);
         if let Some(c) = out {
             match slot {
                 Slot::Foreground => c.foreground = Some([r, g, b]),
@@ -927,7 +928,7 @@ mod input_prop {
     }
 
     fn gen_cell(rng: &mut Rng) -> (Vec<u8>, CellPx, usize) {
-        let (w, h) = ((1 + rng.pick(200)) as u16, (1 + rng.pick(200)) as u16);
+        let (w, h) = (u16::from((1 + rng.pick(200)).to_le_bytes()[0]), u16::from((1 + rng.pick(200)).to_le_bytes()[0]));
         let raw = match rng.pick(5) {
             0 => format!("\x1b[006;{h:03};{w:02}t"),
             1 => format!("\x1b[6;{}{h};{w}t", "0".repeat(1021)),
@@ -1049,7 +1050,7 @@ mod input_prop {
                                 (r.to_vec(), if r[2] == b'4' { 5 } else { 4 })
                             }
                             3 => {
-                                let b = (0x20u8 + rng.pick(16) as u8) as char;
+                                let b = char::from(0x20 + rng.pick(16).to_le_bytes()[0]);
                                 let dyn_c =
                                     [format!("\x1b[6{b}t"), format!("\x1b[006{b}t"), format!("\x1b[6{b};20;9t")];
                                 let v = if rng.bool() { rng.choose(&dyn_c).as_bytes() } else { *rng.choose(&bad_csi) };

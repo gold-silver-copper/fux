@@ -18,7 +18,7 @@ opt-level = 2
 lto = "thin"
 
 [dependencies]
-fux-vt = { path = "fux-vt", version = "0.22.0" }
+fux-vt = { path = "fux-vt", version = "0.23.0" }
 fuxix = { path = "fuxix", version = "0.13.1" }
 
 # A program that is not fux and carries it, as koh does: the `main` is the test's own.
@@ -43,3 +43,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
+option_option = "deny"
+iter_over_hash_type = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+unused_self = "deny"
+needless_pass_by_ref_mut = "deny"

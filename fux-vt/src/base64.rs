@@ -1,5 +1,7 @@
 //! Base64 (RFC 4648), as a clipboard is said in it (OSC 52): read strictly and to a bound, and written with its padding.
 
+use alloc::{string::String, vec::Vec};
+
 const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Decodes RFC 4648 base64 bytes, failing if invalid or if decoded size exceeds `max_out`: the

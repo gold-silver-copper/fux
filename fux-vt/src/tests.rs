@@ -3,32 +3,29 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
-    MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
+    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
     /// For tests: of the screen shown, its text plain and with its looks, the rows that go on,
     /// and the lines before it.
     pub fn plain(&self) -> String {
-        files::render(self, self.screen.is_alt()).map(|files| files.screen).unwrap_or_default()
+        files::render(self, self.screen.which).map(|files| files.screen).unwrap_or_default()
     }
     pub fn styled(&self) -> String {
-        files::render(self, self.screen.is_alt()).map(|files| files.styled).unwrap_or_default()
+        files::render(self, self.screen.which).map(|files| files.styled).unwrap_or_default()
     }
     pub fn wraps(&self) -> String {
-        files::render(self, self.screen.is_alt())
+        files::render(self, self.screen.which)
             .and_then(|files| files.lines.lines().nth(1).map(String::from))
             .unwrap_or_default()
     }
     pub fn top(&self) -> usize {
-        files::render(self, self.screen.is_alt())
-            .and_then(|files| files.lines.lines().next()?.parse().ok())
-            .unwrap_or(0)
+        files::render(self, self.screen.which).and_then(|files| files.lines.lines().next()?.parse().ok()).unwrap_or(0)
     }
-    fn words(&mut self) -> String {
+    fn words(&self) -> String {
         files::modes(self)
     }
     fn marks_text(&self) -> String {
@@ -121,7 +118,7 @@ fn what_a_program_writes_never_puts_a_control_code_of_its_own_in_a_file() {
     let mut bytes = Vec::new();
     for _ in 0..200_000 {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        let pick = (seed >> 16) as u8;
+        let pick = (seed >> 16).to_le_bytes()[0];
         bytes.push(
             *b"\x1b\x1b[]P\\;:?0123456789mHJKhlqrABCD\x07\x08\r\n\x9b\x90\xe2\x82\xf0\xff"
                 .get(usize::from(pick) % 60)
@@ -190,6 +187,8 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
         pane.feed(format!("\x1b]4;3;{bad}\x07\x1b]11;{bad}\x07").as_bytes());
         assert_eq!(pane.take(0).refused, [no_colour], "{bad}");
     }
+    // A part too long is refused before its bits are counted: `rgb:`, 2^30 zeroes, `/0/0` overflowed them.
+    assert_eq!([0, 5, 1 << 30, usize::MAX].map(crate::bits), [None; 4]);
     for bad in ["256", "x", "-1", ""] {
         pane.feed(format!("\x1b]4;{bad};#000000;{bad};?\x07").as_bytes());
         assert_eq!(pane.take(0).refused, [no_number], "{bad}");
@@ -486,6 +485,42 @@ fn queries_are_answered_with_nobody_watching() {
 }
 
 #[test]
+fn dec_status_reports_and_decid_answer_as_xterm_does_at_each_level() {
+    let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
+    let asked = "\x1b[?15n\x1b[?25n\x1b[?26n\x1b[?55n\x1b[?56n\x1b[?62n\x1b[?63;7n\x1b[?75n\x1b[?85n\x1b[15n\x1bZ";
+    // At level 4: no printer, keys unlocked, the keyboard, no locator, no macros, no errors, no sessions; DECID is
+    // a DA; and DEC's own requests asked as ANSI ones are no requests.
+    let level4 = "\x1b[?13n\x1b[?20n\x1b[?27;1;0;0n\x1b[?53n\x1b[?57;0n\x1b[0000*{\x1bP7!~0000\x1b\\\x1b[?70n\x1b[?83n";
+    assert_eq!(said(asked), format!("{level4}\x1b[?62;22c"));
+    // Each from its level: at 3 the keyboard's type goes; at 2 its state and the locator's; at 1 all of them.
+    assert_eq!(said(&format!("\x1b[63\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1;0n\x1b[?53n\x1b[?57;0n\x1b[?62;22c");
+    assert_eq!(said(&format!("\x1b[62\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1n\x1b[?62;22c");
+    assert_eq!(said(&format!("\x1b[61\"p{asked}")), "\x1b[?62;22c");
+}
+
+#[test]
+fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
+    let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
+    // Autowrap put aside on, turned off, set back: the third x wraps to the next row.
+    let t = term(20, 5, "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[1;19Hxxx");
+    assert!(t.shown().cell_at(1, 0).is_some_and(|cell| cell.text == "x"));
+    // DECSCNM is kept: told by DECRQM, through a soft reset (as xterm, which clears it on RIS alone), and put aside.
+    let reverse = "\x1b[?5h\x1b[!p\x1b[?5$p\x1b[?5s\x1b[?5l\x1b[?5$p\x1b[?5r\x1b[?5$p";
+    assert_eq!(said(reverse), "\x1b[?5;1$y\x1b[?5;2$y\x1b[?5;1$y");
+    assert_eq!(said("\x1b[?5h\x1bc\x1b[?5$p"), "\x1b[?5;2$y");
+    // The mouse modes share a place that keeps which reports: 1000 put aside under 1002 brings back 1002.
+    assert_eq!(said("\x1b[?1002h\x1b[?1000s\x1b[?1002l\x1b[?1003r\x1b[?1002$p"), "\x1b[?1002;1$y");
+    // So do the screens' three: one comes back as it was left, not cleared.
+    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r");
+    assert!(t.shown().cell_at(0, 0).is_some_and(|cell| cell.text == "A"));
+    // A kept mode never put aside comes back reset, as from xterm's zeroed save_modes: autowrap, origin mode (the
+    // cursor goes home), the other screen, the mouse and DECLRMM all off.
+    let never = "\x1b[?7r\x1b[?7$p\x1b[5;5H\x1b[?6r\x1b[6n\x1b[?1049h\x1b[?47r\x1b[?1049$p";
+    let never = format!("{never}\x1b[?1002h\x1b[?1000r\x1b[?1002$p\x1b[?69h\x1b[?69r\x1b[?69$p");
+    assert_eq!(said(&never), "\x1b[?7;2$y\x1b[1;1R\x1b[?1049;2$y\x1b[?1002;2$y\x1b[?69;2$y");
+}
+
+#[test]
 fn a_rectangle_checksum_is_the_negated_sum_of_its_characters() {
     // DECRQCRA, CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y, on a 10x4 screen; each answer is DCS Pid ! ~ XXXX ST.
     let said = |text: &str| String::from_utf8_lossy(&term(10, 4, text).peek().reply).into_owned();
@@ -542,8 +577,8 @@ fn what_fux_is_and_can_do_is_answered_under_its_own_name_and_no_more() {
     assert_eq!(said("\x1b[2;3;4;7m\x1bP$qm\x1b\\"), "\x1bP1$r0;4;7;2;3m\x1b\\");
     assert!(term(20, 5, "\x1b[2;3;4;7mx").styled().starts_with("\x1b[0;4;7;2;3mx"));
     assert_eq!(
-        said("\x1b[2;4r\x1b[5 q\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\"),
-        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP0$r\x1b\\"
+        said("\x1b[2;4r\x1b[5 q\x1b[2*x\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\\x1bP$q*x\x1b\\\x1bP$q\"p\x1b\\"),
+        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1;20s\x1b\\\x1bP1$r2*x\x1b\\\x1bP0$r\x1b\\"
     );
     // However many names are asked for, each is answered by itself (the last here is no name),
     // until 16 KiB of answers wait, as for every answer: the rest are dropped, and that is said.
@@ -783,23 +818,26 @@ fn each_screen_is_told_by_its_own_name_whichever_is_shown_and_in_its_own_numberi
     // covered, the main screen is told as before; the alternate screen is there only while a
     // program has it.
     let mut term = term(8, 4, "0\r\n1\r\n\x1b]10;#102030\x07\x1b[31mred\x1b[m\r\na line that wraps");
-    let told = |term: &Term, alt: bool| files::render(term, alt).map(|files| (files.screen, files.styled, files.lines));
-    let before = told(&term, false).expect("the main screen is always told");
-    assert_eq!((told(&term, true), before.2.as_str()), (None, "2\n2 3\n"));
+    let told = |term: &Term, which| files::render(term, which).map(|files| (files.screen, files.styled, files.lines));
+    let before = told(&term, Which::Main).expect("the main screen is always told");
+    assert_eq!((told(&term, Which::Alt), before.2.as_str()), (None, "2\n2 3\n"));
     assert_eq!((term.plain(), term.styled()), (before.0.clone(), before.1.clone()));
     term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen that wraps");
-    assert_eq!(told(&term, false), Some(before));
+    assert_eq!(told(&term, Which::Main), Some(before));
     // The alternate screen is in no text: its lines are counted from its own first row.
-    let alt = told(&term, true).expect("a program has it");
+    let alt = told(&term, Which::Alt).expect("a program has it");
     assert!(alt.0.starts_with("full\nscreen t\n") && alt.0 == term.plain() && alt.1 == term.styled());
     assert_eq!(alt.2, "0\n2 3\n");
     // A resize wraps the main screen anew under the program, and it is told anew: as it is
     // shown when the program leaves.
     term.resize(12, 4, None);
-    let wrapped = told(&term, false).expect("the main screen is always told");
+    let wrapped = told(&term, Which::Main).expect("the main screen is always told");
     assert!(wrapped.2 == "2\n2\n" && wrapped.0.starts_with("red\na line that \nwraps\n"), "{wrapped:?}");
     term.feed(b"\x1b[?1049l");
-    assert_eq!((told(&term, true), told(&term, false), term.plain()), (None, Some(wrapped.clone()), wrapped.0));
+    assert_eq!(
+        (told(&term, Which::Alt), told(&term, Which::Main), term.plain()),
+        (None, Some(wrapped.clone()), wrapped.0)
+    );
 }
 
 #[test]
@@ -808,20 +846,20 @@ fn a_screens_text_alone_is_its_screen_file() {
     // main one back. Wide glyphs come once, and hard-ended rows lose their trailing blanks, wrapped ones do not.
     let mut term = term(8, 4, "a line that wraps\r\n\u{4e16}\u{754c}x   \r\n\x1b[41m  \x1b[m  ");
     let main = Some("hat wrap\ns\n\u{4e16}\u{754c}x\n\n".to_owned());
-    assert_eq!(files::text(&term, false), main);
+    assert_eq!(files::text(&term, Which::Main), main);
     let same = |term: &Term| {
-        for alt in [false, true] {
-            assert_eq!(files::text(term, alt), files::render(term, alt).map(|files| files.screen), "{alt}");
+        for which in [Which::Main, Which::Alt] {
+            assert_eq!(files::text(term, which), files::render(term, which).map(|files| files.screen), "{which:?}");
         }
     };
     same(&term);
     term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen, it wraps \xe4\xb8\x96   ");
     same(&term);
     let alt = Some("full\nscreen, \nit wraps\n \u{4e16}\n".to_owned());
-    assert_eq!((files::text(&term, true), files::text(&term, false)), (alt, main));
+    assert_eq!((files::text(&term, Which::Alt), files::text(&term, Which::Main)), (alt, main));
     term.feed(b"\x1b[?1049l");
     same(&term);
-    assert_eq!(files::text(&term, true), None);
+    assert_eq!(files::text(&term, Which::Alt), None);
 }
 
 #[test]
@@ -1231,7 +1269,7 @@ fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
             .grid
             .iter()
             .flat_map(|row| row.cells())
-            .all(|cell| cell.style == Style { bg: cell.style.bg, ..Style::default() })
+            .all(|cell| cell.style.visual() == Style { bg: cell.style.bg, ..Style::default() })
     );
     // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
     term.feed(b"\x1b[1;5HX\x1b[2;1HY");
@@ -1445,7 +1483,7 @@ fn the_private_modes_programs_ask_about_are_answered_as_fux_vt_keeps_them() {
         1,
         "\x1b[?2026$p\x1b[?2027$p\x1b[?2031$p\x1b[?2048$p\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p\x1b[?1016$p\x1b[?12$p\x1b[?69$p",
     );
-    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;2$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;0$y";
+    let told = "\x1b[?2026;2$y\x1b[?2027;3$y\x1b[?2031;2$y\x1b[?2048;2$y\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1016;0$y\x1b[?12;0$y\x1b[?69;2$y";
     assert_eq!(String::from_utf8_lossy(&asked.peek().reply), told);
 }
 
@@ -1496,7 +1534,7 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
     let told = Colours {
         foreground: Some([0, 0, 0]),
         background: Some([0xff, 0xff, 0xf0]),
-        palette: std::array::from_fn(|n| (n != 3).then_some([n as u8; 3])),
+        palette: std::array::from_fn(|n| (n != 3).then_some([n.to_le_bytes()[0]; 3])),
     };
     let mut term = Term::new(8, 2);
     // Nothing told: the first sixteen and the defaults are not answered; past them, xterm's cube and greys.
@@ -1554,9 +1592,6 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
     term.feed(b"\x1b[?2031l");
     term.tell_colours(dark);
     assert_eq!(term.take(0).reply, b"");
-    // A replay tells none of the outer terminal's colours: they are its own.
-    let replay = String::from_utf8_lossy(&term.replay()).into_owned();
-    assert!(!replay.contains("\x1b]1") && !replay.contains("\x1b]4"));
 }
 
 #[test]
@@ -1679,7 +1714,7 @@ fn what_decides_how_the_next_bytes_act_can_be_read() {
     // The main screen's saved cursor (behind the alternate screen), the alternate one's, the
     // scroll region, the pen, a wrap that waits, and autowrap.
     let mut term = term(10, 6, "\x1b[3;4H\x1b[1m\x1b[?1049h\x1b[2;2H\x1b7\x1b[2;5r\x1b[31m\x1b[1;7Habcd");
-    let (main, alt) = (term.saved(false), term.saved(true));
+    let (main, alt) = (term.saved(Which::Main), term.saved(Which::Alt));
     assert_eq!((main.row, main.col, main.style().is_bold()), (2, 3, true));
     assert_eq!((alt.row, alt.col, alt.style().is_bold()), (1, 1, true));
     assert_eq!(term.margins(), (1, 4));
@@ -1695,7 +1730,10 @@ fn what_decides_how_the_next_bytes_act_can_be_read() {
 fn each_screen_keeps_its_own_saved_cursor_and_keyboard_flags_across_switches() {
     let mut term = term(10, 6, "\x1b[2;3H\x1b7\x1b[>1u\x1b[>3u\x1b[?1047h\x1b[4;5H\x1b7\x1b[>5u\x1b[?1047l");
     let at = |cursor: crate::Cursor| (cursor.row(), cursor.col());
-    assert_eq!((at(term.saved(false)), at(term.saved(true)), term.shown().modes().keys), ((1, 2), (3, 4), 3));
+    assert_eq!(
+        (at(term.saved(Which::Main)), at(term.saved(Which::Alt)), term.shown().modes().keys),
+        ((1, 2), (3, 4), 3)
+    );
     term.feed(b"\x1b[<u\x1b[?1047h");
     assert_eq!(term.shown().modes().keys, 5);
     term.feed(b"\x1b[H\x1b8\x1b[<u");
@@ -1729,7 +1767,8 @@ fn every_cell_is_as_wide_as_its_text_and_a_wide_one_has_its_second_column() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let mut term = Term::new(7, 3);
     for step in 0..3000 {
@@ -1769,7 +1808,8 @@ fn a_rows_room_cuts_a_characters_text_only_where_the_log_says_so() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let step = |term: &mut Term, room: usize, &(bit, size): &(usize, Option<(usize, usize)>)| {
         crate::grid::ROW_ROOM.set(room);
@@ -1824,7 +1864,7 @@ fn what_a_row_keeps_of_a_character_is_decided_before_anything_moves() {
         [(40, astra, false), (35, format!("\x1b[2G{sol}"), false), (35, format!("\x1b[4G{sol}"), true)]
     {
         let mut term = term(cols, 2, &start);
-        term.take(0);
+        let _ = term.take(0); // (Cleared: `full` sees only what is refused after.)
         let before = row(&term, 0);
         term.feed("\u{fe0f}".as_bytes());
         assert_eq!(full(&mut term), !fits, "{cols} {}", &start[..6]);
@@ -1852,7 +1892,7 @@ fn what_a_row_keeps_of_a_character_is_decided_before_anything_moves() {
     // A mark after a character cut by a resize stays on its own: the cut lost bytes, the tail
     // that became a blank gained one (sol).
     let mut joined = term(16, 4, &format!("{}{heart}\u{fe0f}x\x1b]133;A\x07y", c.repeat(32)));
-    joined.take(0);
+    let _ = joined.take(0); // (Cleared: `full` sees only what is refused after.)
     joined.resize(34, 4, None);
     assert!(full(&mut joined));
     assert_eq!((at(&joined, 0, 32), at(&joined, 0, 33)), (one(heart), one(" ")));
@@ -1937,7 +1977,7 @@ fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
     let c = format!("\u{e9}{}", "\u{301}".repeat(63));
     let mut joined = Term::new(16, 4);
     joined.feed(format!("{}x\x1b]133;A\x07y", c.repeat(33)).as_bytes());
-    joined.take(0);
+    let _ = joined.take(0); // (Cleared: the check below sees only what the resize refused.)
     joined.resize(33, 4, None);
     let row = &joined.screen.main.grid[0];
     let texts: Vec<&str> = row.cells().iter().map(|cell| row.str(cell)).collect();
@@ -1962,14 +2002,14 @@ fn an_underlines_kind_and_a_blink_go_out_as_they_came_in() {
     }
     let style = term(4, 1, "\x1b[4:3;6m").screen.cursor.style;
     assert_eq!((style.underline, style.blink), (Some(Underline::Curly), Some(Blink::Rapid)));
-    // 5 and 6 replace each other; a cell keeps which through `screen.styled` and a replay.
+    // 5 and 6 replace each other; a cell keeps which through `screen.styled` and a frame.
     for (codes, blink) in [("6;5", Some(Blink::Slow)), ("5;6", Some(Blink::Rapid)), ("6;25", None)] {
         assert_eq!(term(4, 1, &format!("\x1b[{codes}m")).screen.cursor.style.blink, blink, "{codes}");
     }
     let first = term(4, 1, "\x1b[5ma\x1b[6mb\x1b[25mc");
     let read = Term { screen: files::read_screen(&first.styled(), 4), ..Term::new(4, 1) };
-    let replayed = term(4, 1, &String::from_utf8(first.replay()).unwrap());
-    for t in [&first, &read, &replayed] {
+    let framed = term(4, 1, &String::from_utf8(first.frame(&mut Frame::default(), (4, 1))).unwrap());
+    for t in [&first, &read, &framed] {
         let blinks: Vec<_> = (0..3).map(|x| t.screen.cell_at(0, x).unwrap().style.blink).collect();
         assert_eq!(blinks, [Some(Blink::Slow), Some(Blink::Rapid), None]);
     }
@@ -2009,7 +2049,8 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let state = |term: &mut Term| {
         let grids = [&term.screen.main.grid, &term.screen.alt.grid];
@@ -2147,143 +2188,15 @@ fn rows_kept_for_the_holder_are_bounded_and_one_refusal_says_so() {
 const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08ab7|\r\n|\x08|\t|\x1b[3b|日|e\u{301}|\
         \u{301}|\u{fe0f}|#|\u{200d}|\u{2764}|\u{1f1e6}|\u{600}|\u{1100}|\u{1161}|\u{915}\u{94d}|\
         \u{1f468}\u{200d}|\x1b[4h|\x1b[4l|\x1b[?7l|\x1b[?7h|\x1b(0|\x1b(B|\x1b)0|\x1b)B|\x0e|\x0f|qx|\
-        \x1b[?6h|\x1b[?6l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
-        \x1b[2X|\x1b[J|\x1b[2K|\x1b[S|\x1b[T|\x1bM|\x1b[L|\x1b]133;A\x07|\x1b[6n|\x1b7|\x1b8|\x1b[s|\x1b[u|\
+        \x1b[?6h|\x1b[?6l|\x1b[?69h|\x1b[?69l|\x1b[2;3r|\x1b[2;4r|\x1b[r|\x1b[2;6s|\x1b[3;7s|\x1b[2;5H|\x1b[99G|\x1b[9;99H|\x1b[3e|\x1b[2@|\x1b[3P|\
+        \x1b[2'}|\x1b[2'~|\x1b6|\x1b9|\x1b[2X|\x1b[J|\x1b[2K|\x1b[S|\x1b[T|\x1bM|\x1b[L|\x1b]133;A\x07|\x1b[6n|\x1b7|\x1b8|\x1b[s|\x1b[u|\
         \x1b[?1049h|\x1b[?1049l|\x1b[?47h|\x1b[?47l|\x1b[?1047h|\x1b[?1047l|\x1b[?1048h|\x1b[?1048l|\
         \x1b[>1u|\x1b[>5u|\x1b[<u|\x1b[=3u|\x1b[=4;2u|\x1b[=1;3u|\x1bH|\x1b[g|\x1b[3g|\x1b[4 q|\x1b[1 q|\
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
-        \x1b[?2026l|\x1b[!p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
-
-#[test]
-fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
-    let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut next = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed % n as u64) as usize
-    };
-    let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
-    // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
-    // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
-    let state = |term: &Term, of: &Term| {
-        let (screen, (top, bottom)) = (&term.screen, term.margins());
-        let (rows, cols, alt) = (screen.rows(), screen.cols(), of.screen.is_alt());
-        // (Told otherwise: a saved cursor past the screen is where DECRC brings it back.)
-        let saved = [screen.main.saved, screen.alt.saved].map(|c| Cursor {
-            row: c.row.min(rows - 1),
-            col: c.col.min(cols - 1),
-            wrap: c.wrap && c.col + 1 == cols,
-            ..c
-        });
-        // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
-        // on the saved cursor's row, which DECRC brings back.)
-        let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        if live.origin && !(live.row > bottom && restored.origin && restored.row == live.row) {
-            live.row = live.row.clamp(top, bottom);
-        }
-        let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
-        let grids = alt_grid.map(|(buffer, which)| {
-            let grid = &buffer.grid;
-            let shown = (which == screen.which).then_some(live);
-            let saved = saved[usize::from(which == Which::Alt)];
-            let waits = |y: usize| [Some(saved), shown].into_iter().flatten().any(|c| c.wrap && c.row == y);
-            let rows = with_next(grid).enumerate().map(|(y, (row, goes_on))| {
-                let wide = grid.get(y + 1).is_some_and(|next| next.cells().first().is_some_and(Cell::is_wide));
-                // (Not told: the first row going on from the one before; a gap but before a wide character
-                // wrapped, and under a cursor that waits to wrap there, whose character is printed again.)
-                // (Told otherwise: a cluster a terminal not joining it draws past the row's end, by its first.)
-                let cols = row.cells().len();
-                let cells = (0..cols).filter_map(|x| row.linked(x, Some(&screen.links))).enumerate();
-                let cell = |(x, c): (usize, CellRef)| {
-                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from))
-                };
-                let cells: Vec<(String, _, _, _)> = cells.map(cell).collect();
-                (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
-            });
-            // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
-            (which == Which::Main || alt).then(|| (rows.collect::<Vec<_>>(), cursor(saved)))
-        });
-        // (Not told: a colour the program did not set, nor the tab stops past the right edge.)
-        let colours: Vec<_> = of.palette.0.keys().map(|slot| term.palette.0.get(slot).copied()).collect();
-        let tabs = term.tabs[..cols].to_vec();
-        let modes = (screen.is_alt(), screen.modes(), screen.autowrap, screen.cursor_shown, screen.cursor_shape);
-        // (Not told: a title or icon name the program never set.)
-        let named = |name: &Option<String>, of: &Option<String>| of.as_ref().and(name.clone());
-        let titles = (named(&term.title, &of.title), named(&term.icon, &of.icon));
-        // (Not told: the keyboard flags pushed beneath the program's, nor the alternate screen's with the main
-        // one shown.)
-        let keys = [(&screen.main, &of.screen.main), (&screen.alt, &of.screen.alt)].map(|(buffer, of)| {
-            let (flags, kept) = &buffer.keys;
-            (*flags, kept[kept.len().saturating_sub(of.keys.1.len())..].to_vec())
-        });
-        let keys = &keys[..1 + usize::from(alt)];
-        let link = screen.links.get(screen.links.active).map(String::from);
-        let more = (screen.sync, term.insert, (top, bottom), titles, keys.to_vec(), link);
-        (grids, cursor(live), modes, more, tabs, colours)
-    };
-    let mut a = Term::new(9, 4);
-    let (mut seen, mut skipped) = ([0usize; 7], 0);
-    for step in 0..20_000 {
-        let chunk: Vec<u8> = (0..1 + next(6)).flat_map(|_| bits[next(bits.len())]).copied().collect();
-        a.feed(&chunk);
-        if next(25) == 0 {
-            a.resize(1 + next(12), 1 + next(5), None);
-        }
-        // (Not told: a character whose parts are not one printed anew, as one between them was dropped
-        // (it had no room); what follows it moves. Such a screen is not compared.)
-        let anew = |text: &str| {
-            let mut joiner = crate::width::Joiner::default();
-            text.chars().enumerate().all(|(i, c)| joiner.joins(c) == (i > 0))
-        };
-        let grids = [&a.screen.main.grid, &a.screen.alt.grid];
-        if !grids.iter().flat_map(|grid| grid.iter()).all(|row| row.iter().all(|cell| anew(cell.text))) {
-            skipped += 1;
-            continue;
-        }
-        // Into a terminal left in a state of its own by the same bits, and into a new one.
-        let junk: Vec<u8> = (0..next(9)).flat_map(|_| bits[next(bits.len())]).copied().collect();
-        let (replay, size) = (a.replay(), (a.screen.cols(), a.screen.rows()));
-        let [mut b, mut c] = [Term::new(size.0, size.1), Term::new(size.0, size.1)];
-        b.feed(&junk);
-        // (At times a terminal whose table of links is full and that swept it just now.)
-        if step % 16 == 0 {
-            b.screen.links.uris = (0..4096).map(|n| (0, format!("http://{n}").into())).collect();
-            b.screen.links.wait = usize::MAX;
-        }
-        let past = b.tabs[size.0..].to_vec();
-        b.feed(&replay);
-        assert!(b.tabs[size.0..] == past, "step {step}: the tab stops past the edge are the terminal's");
-        c.feed(&replay);
-        let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
-        let replayed = String::from_utf8_lossy(&replay);
-        assert_eq!(state(&a, &a), state(&b, &a), "step {step}: {what:?}, into {junk:?}, replay {replayed:?}");
-        assert!(c.replay() == replay, "step {step}: {what:?}");
-        let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
-        for (n, seen) in [
-            screen.is_alt(),
-            screen.cursor.wrap,
-            screen.cursor.origin && a.margins() != (0, screen.rows() - 1),
-            grid.iter().skip(1).any(Row::continues),
-            grid.iter().any(Row::gap),
-            !screen.buffer().keys.1.is_empty(),
-            a.tabs.iter().take(screen.cols()).enumerate().any(|(col, stop)| *stop != col.is_multiple_of(8)),
-        ]
-        .into_iter()
-        .zip(&mut seen)
-        {
-            *seen += usize::from(n);
-        }
-    }
-    eprintln!(
-        "alt, waits, origin in a region, wrapped rows, gaps, keys pushed aside, tab stops moved: {seen:?} of 20000, \
-        {skipped} not compared"
-    );
-    assert!(seen.iter().all(|n| *n > 100) && skipped < 20, "{seen:?} {skipped}");
-}
+        \x1b[?2026l|\x1b[!p|\x1b[63;1\"p|\x1b[64;1\"p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\|\
+        \x1b[1\"q|\x1b[\"q|\x1bV|\x1bW|\x1b[?J|\x1b[?1K|\x1b[2*x|\x1b[1;2;2;4${|\x1b[88;2;2;3;5$x|\x1b[2;1;3;4;;1;3$v|\x1b[1;1;2;3;1;7$r|\x1b[1;2;2;5;0$t";
 
 /// Whether `frame` says only what `Term::frame` may: text, CUP, CHA, SGR, EL, ECH, a link (OSC 8), the input
 /// modes and their keypad's, synchronized output, the cursor's look, the kitty flags assigned: never autowrap.
@@ -2327,10 +2240,9 @@ fn only_frames_say(frame: &str) -> bool {
 #[test]
 fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
     let bits: Vec<&[u8]> = BITS.split('|').map(str::as_bytes).chain([&b"\xe6\x97"[..]]).collect();
-    let mut next = numbers(9);
-    // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a cluster
-    // a terminal not joining it draws past the edge, by its first; a wide character the edge cuts, as a blank),
-    // blanks outside the screen, the cursor's place on it and its looks, the input modes with the keyboard flags.
+    // What a frame tells a terminal of `size`: the part of the shown screen's cells it has room for (a wide
+    // character the edge cuts, as a blank), blanks outside the screen, the cursor's place on it and its looks,
+    // the input modes with the keyboard flags. Of the terminal told, all of it is what it shows.
     let blank = Term::new(1, 1).screen.cell_at(0, 0).map(|c| (c.text.to_string(), c.width, c.style, None)).unwrap();
     let state = |term: &Term, (cols, rows): (usize, usize)| {
         let screen = &term.screen;
@@ -2339,7 +2251,7 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             .map(|y| {
                 let cell = |x: usize| match screen.cell_at(y, x) {
                     Some(c) if x < edge && (c.width != Width::Two || x + 1 < edge) => {
-                        (told(c.text, edge - x).to_string(), c.width, c.style, c.link.map(String::from))
+                        (c.text.to_string(), c.width, c.style, c.link.map(String::from))
                     }
                     _ => blank.clone(),
                 };
@@ -2350,8 +2262,16 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         let cursor = (screen.cursor.row.min(last(rows.min(screen.rows()))), screen.cursor.col.min(last(edge)));
         (cells, cursor, screen.modes(), screen.cursor_shown, screen.cursor_shape)
     };
+    // (A cluster a terminal not joining it draws past the edge is told by its first character: which one, the
+    // test after this one says.)
+    let by_first = |(want, got): (&mut (String, _, _, _), &(String, _, _, _)), room: usize| {
+        let first = want.0.char_indices().nth(1).is_some_and(|(end, _)| want.0[..end] == got.0);
+        if first && crate::width::spread(&want.0) > room {
+            want.0.clone_from(&got.0);
+        }
+    };
     // (Not compared: a screen with a character whose parts are not one printed anew, as one between them was
-    // dropped; a frame prints it anew, as a replay does, whose test has such screens.)
+    // dropped; a frame prints it anew.)
     let anew = |term: &Term| {
         let grid = &term.screen.buffer().grid;
         grid.iter().flat_map(|row| row.iter()).all(|cell| {
@@ -2360,11 +2280,15 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
         })
     };
     let (mut compared, mut skipped, mut quiet, mut apart, mut narrow) = (0, 0, 0, 0, 0);
-    for round in 0..100 {
+    // A seed a round, a failure naming its seed; SEED=n runs seed n alone.
+    let one = std::env::var("SEED").ok().map(|s| s.parse::<u64>().unwrap_or_else(|e| panic!("SEED={s:?}: {e}")));
+    let seeds = one.map_or(0..=399, |n| n..=n);
+    for seed in seeds.clone() {
+        let mut next = numbers(seed);
         let (cols, rows) = (1 + next(12), 1 + next(5));
         // `a` twice, for the same frames in the same run; `b` is the terminal they are sent to: of `a`'s size,
         // or, one round in two, of its own, which changes apart from `a`'s.
-        let own = round % 2 == 1;
+        let own = seed % 2 == 1;
         let mut size = if own { (1 + next(12), 1 + next(5)) } else { (cols, rows) };
         let [mut a, mut again] = [0; 2].map(|_| Term::new(cols, rows));
         let mut b = Term::new(size.0, size.1);
@@ -2395,9 +2319,9 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
                 continue;
             }
             let frame = a.frame(&mut sent, size);
-            assert!(frame == again.frame(&mut sent_again, size), "round {round} step {step}");
-            let said = String::from_utf8(frame).unwrap();
-            assert!(only_frames_say(&said), "round {round} step {step}: {said:?}");
+            assert!(frame == again.frame(&mut sent_again, size), "seed {seed} step {step}");
+            let said = String::from_utf8(frame).unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
+            assert!(only_frames_say(&said), "seed {seed} step {step}: {said:?}");
             // (`b`'s autowrap is on, and frames never turn it off: a row clipped to its width scrolls nothing,
             // the first frame to a terminal narrower than the screen too.)
             narrow += usize::from(std::mem::take(&mut unknown) && size.0 < a.screen.cols() && said.contains('H'));
@@ -2412,159 +2336,37 @@ fn a_terminal_fed_frames_shows_the_screen_however_many_were_skipped() {
             compared += 1;
             apart += usize::from(size != (a.screen.cols(), a.screen.rows()));
             let what = String::from_utf8_lossy(&chunk);
-            assert!(b.screen.autowrap, "round {round} step {step}");
-            assert_eq!(state(&a, size), state(&b, size), "round {round} step {step}: {what:?}, frame {said:?}");
+            assert!(b.screen.autowrap, "seed {seed} step {step}");
+            let (mut want, got) = (state(&a, size), state(&b, size));
+            let edge = size.0.min(a.screen.cols());
+            for (want, got) in want.0.iter_mut().zip(&got.0) {
+                want.iter_mut().zip(got).take(edge).enumerate().for_each(|(x, pair)| by_first(pair, edge - x));
+            }
+            assert_eq!(want, got, "seed {seed} step {step}: {what:?}, frame {said:?}");
         }
     }
     eprintln!(
-        "compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}, \
+        "seeds {seeds:?}: compared {compared} ({apart} of another size), skipped {skipped}, nothing to say {quiet}, \
         {narrow} first frames narrower"
     );
     assert!(
-        compared > 10_000 && apart > 3_000 && skipped > 5_000 && quiet > 100 && narrow > 100,
+        one.is_some() || (compared > 40_000 && apart > 12_000 && skipped > 20_000 && quiet > 400 && narrow > 400),
         "{compared} {apart} {skipped} {quiet} {narrow}"
     );
 }
 
 #[test]
-fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases() {
-    let dirty = "\x1b]0;mine\x07\x1b[22t\x1b[?1049h\x1b[>31u\x1b[?1049l\x1b[=5u\x1b[>7u\x1b[4h\x1b[3g\x1b[5G\x1bH\
-        \x1b(0\x0e\x1b[2;3r\x1b[?6h\x1b]4;2;#010203\x07\x1b[?1000h\x1b[?2026h\x1b[44m";
-    // A terminal fed `dirty`, then the replay of one fed `fed`, and the replay.
-    let replayed = |cols, rows, fed: &str| {
-        let (mut a, mut b) = (Term::new(cols, rows), Term::new(cols, rows));
-        a.feed(fed.as_bytes());
-        let replay = a.replay();
-        b.feed(dirty.as_bytes());
-        b.feed(&replay);
-        (a, b, String::from_utf8(replay).unwrap())
+fn a_frame_tells_a_cluster_that_fits_whole_and_one_drawn_past_the_edge_by_its_first() {
+    let shown = |cols: usize, text: &str| {
+        let mut source = Term::new(cols, 1);
+        source.feed(text.as_bytes());
+        let mut term = Term::new(cols, 1);
+        term.feed(&source.frame(&mut Frame::default(), (cols, 1)));
+        (0..cols).filter_map(|x| term.screen.cell_at(0, x)).map(|c| c.text.to_string()).collect::<String>()
     };
-    let texts = |term: &Term| -> Vec<Vec<String>> {
-        let rows = term.screen.buffer().grid.iter();
-        rows.map(|row| row.iter().map(|cell| cell.text.to_string()).collect()).collect()
-    };
-    let at = |term: &Term| (term.screen.cursor.row, term.screen.cursor.col, term.screen.cursor.wrap);
-    // A cursor waiting to wrap: its character printed again with no U+200B, which a copy would hold (opus).
-    let (a, b, replay) = replayed(4, 2, "abcd");
-    assert!(!replay.contains('\u{200b}') && texts(&a) == texts(&b) && at(&b) == (0, 3, true), "{replay:?}");
-    // Two halves of a flag printed apart: kept apart by U+200B, the second put by its column (sol, opus).
-    let (a, b, replay) = replayed(6, 2, "\u{1f1e6}x\x1b[2G\u{1f1e6}");
-    assert!(replay.contains("\x1b[2G\u{200b}\u{1f1e6}") && texts(&a) == texts(&b), "{replay:?}");
-    // What follows a ZWJ sequence, which xterm measures otherwise, is put by its column (sol).
-    let (a, b, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}X");
-    assert!(replay.contains("\x1b[3GX") && texts(&a) == texts(&b), "{replay:?}");
-    // A cursor in origin mode below the region: brought back by DECRC, as VPR stops at the margin (sol, opus);
-    // moved off the saved cursor's row, it is at the region's bottom. From the saved column it is moved by CUF
-    // or CUB, never CHA, which Alacritty takes to put it into the region (e2e).
-    let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8");
-    let after = replay.rsplit("\x1b8").next().unwrap_or_default();
-    assert!(!after.contains('G') && !replay.contains('e') && at(&a) == at(&b) && b.screen.cursor.origin, "{replay:?}");
-    for (moved, by, col) in [("\x1b[3C", "\x1b8\x1b[3C", 4), ("\x1b[D", "\x1b8\x1b[1D", 0)] {
-        let (a, b, replay) = replayed(9, 5, &format!("\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8{moved}"));
-        assert!(replay.contains(by) && at(&a) == at(&b) && at(&b) == (4, col, false), "{replay:?}");
-    }
-    // A saved cursor that waits to wrap: the wait ended by a step back, for the character printed again.
-    let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert!(replay.contains("\x1b8\x1b[D\x1b[C") && at(&a) == at(&b) && texts(&a) == texts(&b), "{replay:?}");
-    let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8\x1b[A");
-    assert_eq!(at(&b), (2, 8, false));
-    let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert_eq!(at(&b), (4, 8, true));
-    // With the alternate screen shown, the tab stops are set on the main one too, as kitty keeps each screen's
-    // own (e2e); the main screen's cursor is as it saved it.
-    let (_, mut b, replay) = replayed(9, 3, "\x1b[3g\x1b[1;5H\x1bH\x1b[2;3H\x1b7\x1b[?1049h");
-    let main = &replay[..replay.rfind("\x1b[?1049h").unwrap_or_default()];
-    assert!(main.contains("\x1b[4G\x1b[g\x1b[5G\x1bH") && main.ends_with("\x1b[9G\x1b[g\x1b8"), "{replay:?}");
-    b.feed(b"\x1b[?1049l\x1b8");
-    assert!(b.screen.main.saved.row == 1 && at(&b) == (1, 2, false), "{replay:?}");
-    // The hidden alternate screen's flags on top are none: the next program there finds none of the flags one
-    // before it left, and none is popped (kitty, foot; e2e).
-    let (_, mut b, _) = replayed(9, 2, "x");
-    b.feed(b"\x1b[?1049h");
-    assert_eq!(b.screen.alt.keys, (0, vec![0]));
-    // Kitty's flags on a terminal with one stack, from its own: those of the screen shown (grok).
-    let kitty = |replay: &str| {
-        let (mut word, mut stack) = (31u8, vec![1u8, 3]);
-        for part in replay.split("\x1b[").skip(1) {
-            let Some(how) = part.chars().next().filter(|c| "=<>".contains(*c)) else { continue };
-            let body: String = part[1..].chars().take_while(|c| c.is_ascii_digit() || *c == ';').collect();
-            if !part[1 + body.len()..].starts_with('u') {
-                continue;
-            }
-            let mut numbers = body.split(';').map(|n| n.parse::<u8>().ok());
-            let (n, mode) = (numbers.next().flatten(), numbers.next().flatten().unwrap_or(1));
-            match how {
-                '=' => word = [n.unwrap_or(0), word | n.unwrap_or(0), word & !n.unwrap_or(0)][usize::from(mode) - 1],
-                '>' => stack.push(std::mem::replace(&mut word, n.unwrap_or(0))),
-                _ => (0..n.unwrap_or(1)).for_each(|_| word = stack.pop().unwrap_or(0)),
-            }
-        }
-        word
-    };
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[?1049h\x1b[=31u\x1b[?1049l\x1b[=1u").2), 1);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[?1049h\x1b[=31u\x1b[?1049l").2), 0);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[=2u\x1b[>5u\x1b[?1049h").2), 0);
-    assert_eq!(kitty(&replayed(9, 4, "\x1b[=2u\x1b[>5u").2), 5);
-    // Tab stops a program cleared on a wide screen stay cleared as it grows again (astra).
-    let mut a = Term::new(40, 2);
-    a.feed(b"\x1b[3g");
-    a.resize(12, 2, None);
-    let mut b = Term::new(12, 2);
-    b.feed(dirty.as_bytes());
-    b.feed(&a.replay());
-    for term in [&mut a, &mut b] {
-        term.resize(40, 2, None);
-        term.feed(b"\x1b[1;12H\t");
-    }
-    assert_eq!(at(&a), at(&b));
-    // The title and the icon's name apart (astra); none sent if none was set (opus).
-    let (_, b, _) = replayed(9, 2, "\x1b]0;both\x07\x1b[22t\x1b]2;window\x07");
-    assert_eq!((b.icon.as_deref(), b.title()), (Some("both"), "window"));
-    let (_, b, replay) = replayed(9, 2, "x");
-    assert!(!replay.contains("\x1b]0;") && !replay.contains("\x1b]2;") && b.title() == "mine");
-    // A title and an icon's name set empty are sent empty, which clears the terminal's (astra, sol).
-    let (_, b, replay) = replayed(9, 2, "\x1b]2;temp\x07\x1b]2;\x07\x1b]1;\x1b\\");
-    assert!(replay.contains("\x1b]0;\x1b\\") && b.title.as_deref() == Some("") && b.icon == b.title);
-    // Tab stops past the edge are the terminal's: a client widened later has its own there (opus).
-    let (mut a, mut b) = (Term::new(20, 2), Term::new(20, 2));
-    b.feed(&a.replay());
-    for term in [&mut a, &mut b] {
-        term.resize(40, 2, None);
-        term.feed(b"\x1b[1;30H\t");
-    }
-    assert!(at(&a) == at(&b) && at(&b).1 == 32);
-    // Under an entry of a holder's own (as koh pushes), the flags beneath are kept: the holder pops what was
-    // pushed above it (sol, astra); none is popped of the terminal's (the client's own `>2u`) nor its palette.
-    for (fed, pushed) in [("", 0), ("\x1b[=1u", 0), ("\x1b[=1u\x1b[>5u", 1), ("\x1b[?1049h\x1b[>3u", 0)] {
-        let (mut a, mut b) = (Term::new(9, 2), Term::new(9, 2));
-        a.feed(fed.as_bytes());
-        b.feed(b"\x1b]4;3;#010203\x07\x1b[>2u\x1b[>0u");
-        b.feed(&a.replay());
-        assert_eq!(b.screen.buffer().keys.0, a.screen.buffer().keys.0, "{fed:?}");
-        b.feed(format!("\x1b[?1049l\x1b[<{}u", pushed + 1).as_bytes());
-        assert!(b.screen.main.keys.0 == 2 && b.palette(3) == Some([1, 2, 3]), "{fed:?}");
-    }
-    // A cut string ends on a terminal that keeps CAN in it (grok, opus); a cluster a terminal draws wider at
-    // a row's end leaves nothing past where it ends here: one that does not join U+200D draws two (sol).
-    let (_, _, replay) = replayed(8, 1, "\u{1f468}\u{200d}\u{1f469}");
-    assert!(replay.starts_with("\x18\x1b\\"));
-    // Such a cluster that the terminal would draw past the row's end is told by its first character, as the
-    // rest would wrap there, at the bottom scrolling the screen (sol, e2e on xterm and Alacritty).
-    for (cols, rows, fed, want) in [
-        (3, 1, "\u{1f468}\u{200d}\u{1f469}", ["\u{1f468}", "", " "]),
-        (4, 2, "\x1b[2;2H\u{1f468}\u{200d}\u{1f469}\x1b[1;1Htop", ["t", "o", "p"]),
-        (4, 2, "abcdef\u{1f468}\u{200d}\u{1f469}", ["a", "b", "c"]),
-        (4, 2, "ab\u{1f468}\u{200d}\u{1f469}c", ["a", "b", "\u{1f468}"]),
-    ] {
-        let (a, _, replay) = replayed(cols, rows, fed);
-        let mut b = Term::new(cols, rows);
-        b.feed(replay.replace('\u{200d}', "").as_bytes());
-        let texts = texts(&b);
-        assert!(texts[0][..3] == want && at(&a) == at(&b), "{fed:?}: {texts:?} {replay:?}");
-    }
-    let mut b = Term::new(8, 1);
-    b.feed(replay.replace('\u{200d}', "").as_bytes());
-    assert_eq!(texts(&b)[0][2..], [" "; 6], "{replay:?}");
+    assert!(shown(4, "e\u{301}").starts_with("e\u{301}"));
+    let man = shown(3, "\u{1f468}\u{200d}\u{1f469}");
+    assert!(man.starts_with('\u{1f468}') && !man.contains('\u{1f469}'), "{man:?}");
 }
 
 /// Each non-blank cell of the screen shown, in reading order, with its link's target.
@@ -2637,7 +2439,7 @@ fn a_link_refused_or_with_no_room_is_printed_as_none_and_every_bound_holds() {
     assert!(t.take(0).refused == [crate::LINKS_FULL] && t.screen.links.uris.len() == 4096);
     t.feed(b"\x1b[41;1H\x1b[2K\x1b]8;;http://new\x1b\\y");
     assert_eq!(cell(&t, 40, 0), None);
-    // Both screens erased whole have their links back at once (as a replay into a terminal wants).
+    // Both screens erased whole have their links back at once.
     t.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l\x1b[2J\x1b[H\x1b]8;;http://new\x1b\\y");
     assert_eq!((cell(&t, 0, 0), t.screen.links.uris.len()), (Some("http://new".into()), 4096));
     // A row's links in `screen.styled` are 8 KiB at most, ended within it; past that a link is told as none,
@@ -2751,12 +2553,13 @@ fn every_cells_link_reads_back_from_the_styled_screen_and_each_row_ends_its_link
 #[test]
 fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
     use files::Ctl;
+    let side = |n| core::num::NonZeroU16::new(n).unwrap();
     let colours = Colours { background: Some([1, 2, 3]), ..Colours::default() };
     for ctl in [
         Ctl::Kill(None),
         Ctl::Kill(Some(9)),
-        Ctl::Resize { cols: 80, rows: 24, cell: None },
-        Ctl::Resize { cols: 500, rows: 1, cell: Some(CellPx { w: 9, h: u16::MAX }) },
+        Ctl::Resize { cols: side(80), rows: side(24), cell: None },
+        Ctl::Resize { cols: side(500), rows: side(1), cell: Some(CellPx { w: 9, h: u16::MAX }) },
         Ctl::Colours(colours),
         Ctl::Notify("a b".into()),
     ] {
@@ -2809,4 +2612,222 @@ fn a_frame_cut_to_a_smaller_terminal_leaves_it_with_the_cells_it_has_room_for() 
     printed.feed(b"\x1b]8;;https://example.com/\x1b\\\x1b[m\x1b[1;1H    ");
     assert!((0..4).all(|x| client.shown().cell_at(0, x) == printed.shown().cell_at(0, x)));
     assert_eq!(client.shown().cell_at(0, 0).unwrap().link, Some("https://example.com/"));
+}
+
+#[test]
+fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_resize() {
+    // With DECLRMM reset, CSI s saves the cursor; set, DECSLRM sets valid margins and homes obeying DECOM.
+    let mut t = term(10, 4, "\x1b[2;3H\x1b[s\x1b[1;1H\x1b[uX");
+    assert_eq!(t.shown().cell_at(1, 2).unwrap().text, "X");
+    t.feed(b"\x1b[?69h\x1b[4;4s\x1b[6;3s\x1b[99;100s");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((0, 9), 1, 3));
+    t.feed(b"\x1b[2;3r\x1b[?6h\x1b[3;8s");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((2, 7), 1, 2));
+    // Resetting DECLRMM resets margins without moving cursor; DECSTR resets both; DECALN keeps DECLRMM.
+    t.feed(b"\x1b[?69l");
+    assert_eq!((t.h_margins(), t.shown().cursor().row(), t.shown().cursor().col()), ((0, 9), 1, 2));
+    t.feed(b"\x1b[?69h\x1b[3;8s\x1b#8\x1b[3;7s");
+    assert_eq!(t.h_margins(), (2, 6));
+    t.feed(b"\x1b[!p\x1b[?69$p");
+    assert_eq!((t.h_margins(), String::from_utf8(t.take(0).reply).unwrap()), ((0, 9), "\x1b[?69;2$y".into()));
+    // Resize resets margins before/around reflow and keeps wide characters intact.
+    t.feed(b"\x1b[?69h\x1b[2;6s\x1b[1;2H\xe6\x97\xa5ab");
+    t.resize(8, 4, None);
+    assert_eq!(t.h_margins(), (0, 7));
+    assert!(t.lines().2, "every wide character has both halves after resize");
+    // Pending wrap at a former interior right margin is kept across ?69l and DECSTR (level 4),
+    // but dropped on DECSCL below level 4 (departure from xterm ReallyReset) and on resize.
+    let w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69lX");
+    assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    let d = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[!pY");
+    assert_eq!((d.shown().cell_at(0, 6).unwrap().text, d.shown().cell_at(1, 0).unwrap().text), ("A", "Y"));
+    let l3 = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"pX");
+    assert_eq!((l3.shown().cell_at(0, 6).unwrap().text, l3.shown().cell_at(1, 0).unwrap().text), ("X", " "));
+    let l3e = term(10, 4, "\x1b[1;10HA\x1b[63\"pX");
+    assert_eq!((l3e.shown().cell_at(0, 9).unwrap().text, l3e.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
+    for (cols, rows) in [(10, 5), (12, 4)] {
+        let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7");
+        r.resize(cols, rows, None);
+        assert!(!r.shown().cursor().waits_to_wrap() && !r.saved(Which::Main).waits_to_wrap());
+        r.feed(b"Z");
+        assert_eq!((r.shown().cell_at(0, 6).unwrap().text, r.shown().cell_at(1, 0).unwrap().text), ("Z", " "));
+    }
+    let mut edge = term(6, 3, "\x1b[?69h\x1b[2;6s\x1b[1;2Habcde\x1b[?69l");
+    assert!(edge.shown().cursor().waits_to_wrap());
+    edge.feed(b"W");
+    assert_eq!(edge.shown().cell_at(1, 0).unwrap().text, "W");
+    // With DECAWM off at a former interior edge, dotext does not wrap and writes across cols 7..=10.
+    let mut no_wrap = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69l\x1b[?7l");
+    no_wrap.print_run_as::<false>(b"BCDE");
+    let row0: String = (6..10).map(|c| no_wrap.shown().cell_at(0, c).unwrap().text).collect();
+    assert_eq!(row0, "BCDE");
+}
+
+#[test]
+fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters() {
+    // Wide chars straddling left/right margins lose both halves on scroll and shift; clusters survive scroll.
+    let mut t = term(12, 4, "\x1b[1;2H\u{65e5}e\u{301}\x1b[1;7H\u{65e5}\x1b[2;2H\u{65e5}e\u{301}\x1b[2;7H\u{65e5}abc");
+    t.feed(b"\x1b[2;4H\x1b]133;A\x07\x1b[?69h\x1b[3;7s\x1b[1;2r\x1b[S");
+    assert!(t.lines().2, "no orphan wide halves after SU in margins");
+    assert_eq!(t.shown().cell_at(0, 3).unwrap().text, "e\u{301}");
+    assert_eq!(t.shown().cell_at(1, 8).unwrap().text, "a");
+    assert!(matches!(t.marks.as_slice(), [(crate::At::Screen(0, 3), MarkKind::Prompt, None)]));
+    // SU inside margins keeps the cluster join for a cell outside the margin rectangle.
+    let outside = term(10, 4, "\x1b[?69h\x1b[1;4s\x1b[1;8He\x1b[S\u{0301}");
+    assert_eq!(outside.shown().cell_at(0, 7).unwrap().text, "e\u{0301}");
+    // SU with left margin 0 leaves `continues` intact on the row below the vertical region.
+    let cont = term(10, 5, &format!("{}\x1b[1;4r\x1b[?69h\x1b[1;6s\x1b[S", "a".repeat(41)));
+    assert!(cont.shown().row_wraps(4), "row below vertical region keeps continues");
+    // A mark scrolled off the bottom inside margins is parked past the last column, as full width does.
+    let parked = term(10, 4, "\x1b[3;2H\x1b]133;A\x07\x1b[?69h\x1b[1;4s\x1b[1;3r\x1b[T");
+    assert!(matches!(parked.marks.as_slice(), [(crate::At::Screen(2, 10), MarkKind::Prompt, None)]));
+    // Full-height scrolling with narrowed left/right margins sends nothing to history.
+    let mut h = term(8, 3, "\x1b[?69h\x1b[2;5s\x1b[1;2Ha\r\nb\r\nc\r\nd\r\ne");
+    assert!(h.take(0).history.is_empty());
+    // ICH and DCH repair a wide character straddling the right margin without touching cells past it.
+    let w = term(
+        12,
+        2,
+        "\x1b[1;2H\u{65e5}\x1b[1;7H\u{65e5}\x1b[2;7H\u{65e5}abc\x1b[?69h\x1b[3;7s\x1b[1;4H\x1b[@\x1b[2;4H\x1b[P",
+    );
+    assert!(w.lines().2);
+    assert_eq!(w.shown().cell_at(0, 1).unwrap().text, "\u{65e5}");
+    assert_eq!(w.shown().cell_at(1, 8).unwrap().text, "a");
+}
+
+#[test]
+fn forward_tab_right_margin_bound_applies_only_inside_vertical_scroll_region() {
+    let mut t = term(12, 5, "\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[1;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (0, 8));
+    t.feed(b"\x1b[2;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (1, 5));
+    t.feed(b"\x1b[5;3H\t");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (4, 8));
+}
+
+#[test]
+fn decbi_decfi_decic_decdc_respect_scroll_region_and_margins() {
+    let mut t = term(8, 4, "12345678\r\nabcdefgh\r\nijklmnop\r\nABCDEFGH\x1b[?69h\x1b[2;6s\x1b[2;3r");
+    // DECIC/DECDC outside vertical or horizontal margins do nothing.
+    t.feed(b"\x1b[1;3H\x1b[2'}\x1b[2;1H\x1b[2'~");
+    assert_eq!(t.plain(), "12345678\nabcdefgh\nijklmnop\nABCDEFGH\n");
+    // DECIC inside both margins shifts only rows 2..=3, cols 3..=6.
+    t.feed(b"\x1b[2;3H\x1b[2'}");
+    assert_eq!(t.plain(), "12345678\nab  cdgh\nij  klop\nABCDEFGH\n");
+    // DECBI at left margin inside scroll region shifts right; DECFI at right margin shifts left.
+    t.feed(b"\x1b[2;2H\x1b6");
+    assert_eq!(t.plain(), "12345678\na b  cgh\ni j  kop\nABCDEFGH\n");
+    t.feed(b"\x1b[2;6H\x1b9");
+    assert_eq!(t.plain(), "12345678\nab  c gh\nij  k op\nABCDEFGH\n");
+    // Outside top/bottom margins at screen edges, DECBI/DECFI do not scroll.
+    t.feed(b"\x1b[1;1H\x1b6\x1b[1;8H\x1b9");
+    assert_eq!(t.plain(), "12345678\nab  c gh\nij  k op\nABCDEFGH\n");
+}
+
+#[test]
+fn decxcpr_and_cpr_report_origin_relative_coordinates_with_margins() {
+    let mut t = term(10, 5, "\x1b[2;4r\x1b[?69h\x1b[3;8s\x1b[?6h\x1b[2;3H\x1b[6n\x1b[?6n\x1bP$qs\x1b\\");
+    assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[2;3R\x1b[?2;3;1R\x1bP1$r3;8s\x1b\\");
+    t.feed(b"\x1b[?6l\x1b[3;5H\x1b[6n\x1b[?6n");
+    assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[3;5R\x1b[?3;5;1R");
+}
+
+#[test]
+fn protection_is_kept_by_the_erases_its_kind_names_and_is_never_shown() {
+    // DEC's (DECSCA 1) outlives SGR 0 and DECSC/DECRC and is kept by DECSED, DECSEL and DECSERA; ED, EL and ECH
+    // erase it (xterm's do_erase_display lifts DEC's for them). After DECSTR none is asked for: DECSEL takes all.
+    let mut t = term(
+        6,
+        2,
+        "\x1b[1\"qa\x1b[mb\x1b[0\"qc\x1b[?2J\x1b[1;1;1;6${\x1b[1\"q\x1b7\x1b[0\"q\x1b8\x1b[2;1He\x1b[2;2H\x1b[?J",
+    );
+    assert_eq!(t.plain(), "ab\ne\n");
+    t.feed(b"\x1b[2J\x1b[1;1H\x1b[1\"qab\x1b[!p\x1b[?2K");
+    assert_eq!(t.plain(), "\n\n");
+    // So after an erase of the whole screen that kept nothing (util.c:2478), till DECSCA or SPA asks again.
+    t.feed(b"\x1b[1\"q\x1b[?2Jx\x1b[?2K\x1b[1\"qy\x1b[?2K");
+    assert_eq!(t.plain(), "   y\n\n");
+    t.feed(b"\x1b[0\"q\x1b[2J");
+    // ISO's (SPA, EPA) is kept by ED, EL and ECH (ECMA-48, ERM reset) and DECSED (xterm's known bug), not DECSERA.
+    t.feed(b"\x1b[1;1H\x1bVx\x1bWy\x1b[1;1H\x1b[K\x1b[2X\x1b[J\x1b[?J\x1bV\x1bP$q\"q\x1b\\\x1bW");
+    assert_eq!((t.plain(), &t.take(0).reply[..]), ("x\n\n".into(), &b"\x1bP1$r0\"q\x1b\\"[..]));
+    t.feed(b"\x1b[1;1;1;1${");
+    assert_eq!(t.plain(), "\n\n");
+    // An erase of the whole screen that kept a linked cell leaves its link kept (`Links::clean`).
+    t.feed(b"\x1b]8;;http://a\x1b\\\x1b[1\"qx\x1b]8;;\x1b\\\x1b[?2J");
+    assert_eq!((t.shown().cell_at(0, 0).unwrap().link, t.screen.links.clean), (Some("http://a"), 0));
+    // It is no look: neither a cell's looks nor the pane's files tell it.
+    let shown = term(4, 1, "\x1b[1\"q\x1b[1mx");
+    assert_eq!(shown.shown().cell_at(0, 0).unwrap().style, Style { flags: BOLD, ..Style::default() });
+    assert_eq!(shown.styled(), term(4, 1, "\x1b[1mx").styled());
+}
+
+#[test]
+fn a_rectangle_cutting_a_wide_character_leaves_no_half_and_a_copy_carries_text_looks_and_protection() {
+    // DECERA over the second half of 日 erases it whole (xterm's ScrnFillRectangle); DECCRA copies a cluster and a
+    // protected x, onto itself too (read before written), and a half cut at the source's edge lands as a blank.
+    let mut t = term(8, 3, "日本e\u{301}\x1b[1\"qx\x1b[0\"q\x1b[1;2;1;2$z");
+    t.feed(b"\x1b[1;3;1;6;1;2;1$v\x1b[1;4;1;6;;3;1$v\x1b[1;3;1;6;;1;4$v");
+    assert_eq!((t.plain(), t.lines().2), ("   本e\u{301}x\n本e\u{301}x\n e\u{301}x\n".into(), true));
+    t.feed(b"\x1b[?2J");
+    assert_eq!(t.plain(), "      x\n   x\n  x\n");
+    // DECERA and DECFRA write in the pen's looks, the cell's colours kept unless the pen has one (ScrnFillRectangle).
+    let erased =
+        |pen: &str| term(2, 1, &format!("\x1b[41mab\x1b[m{pen}\x1b[1;1;1;1$z")).shown().cell_at(0, 0).unwrap().style;
+    assert_eq!(erased("\x1b[1m"), Style { bg: crate::Color::Indexed(1), flags: BOLD, ..Style::default() });
+    assert_eq!(erased("\x1b[32m"), Style { fg: crate::Color::Indexed(2), ..Style::default() });
+    // A copied half joins no other glyph's; DECFRA draws lines through GL; below level 4 none is known.
+    assert_eq!(term(4, 1, "界日\x1b[1;2;1;2;1;1;4;1$v").plain(), "界\n");
+    assert_eq!(term(4, 1, "abcd\x1b(0\x1b[113;1;1;1;2$x").plain(), "──cd\n");
+    assert_eq!(term(4, 1, "abcd\x1b[63\"p\x1b[88;1;1;1;4$x\x1b[1;1;1;4$z").plain(), "abcd\n");
+}
+
+#[test]
+fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
+    let bold = |t: &Term| {
+        let row = |y| (0..4).map(move |x| if t.shown().cell_at(y, x).unwrap().style.is_bold() { 'B' } else { '.' });
+        (0..3).map(|y| row(y).collect::<String>()).collect::<Vec<_>>().join("/")
+    };
+    // A stream (DECSACE 0) runs from the first corner to the second across rows' ends, past a cell with nothing in it;
+    // a rectangle (DECSACE 2) is its corners' columns, every cell in it.
+    let mut t = term(4, 3, "abcd\r\nefgh\r\nij\x1b[1;2;3;3;1$r");
+    assert_eq!(bold(&t), ".BBB/BBBB/BB..");
+    // A cell nothing was drawn in is passed over, a space printed is not, nor the blank of an erase short of the row's
+    // end (xterm 411: screen.c:2995-3001, util.c:2253): so too after a resize, and of DECCRA's copy (drawn).
+    assert_eq!(bold(&term(4, 3, "a b\x1b[1;1;1;4;1$r")), "BBB./..../....");
+    for (fed, then, bolds) in [
+        ("a ", "", "BB../..../...."),
+        ("abc\x1b[2G\x1b[X", "", "BBB./..../...."),
+        ("abcd\x1b[2G\x1b[K", "", "B.../..../...."),
+        ("A\x1b[3GB", "", "B.B./..../...."),
+        ("a\x1b[1;1;1;4;1;2;1;1$v", "", "B.../BBBB/...."),
+        ("a\r\nb", "\x1b[S", "B.../..../...."),
+        // The other half of a wide character written over is a drawn blank, but where that reaches the row's end
+        // (xterm's ClearInLine, util.c:1571).
+        ("界\x1b[2GX", "", "BB../..../...."),
+        ("a界\x1b[2Gé", "", "BBB./..../...."),
+        ("ab界\x1b[3GX", "", "BBB./..../...."),
+    ] {
+        let mut t = term(4, 3, fed);
+        let mut wide = term(4, 3, fed);
+        wide.resize(5, 3, None);
+        for t in [&mut t, &mut wide] {
+            t.feed(format!("{then}\x1b[1;1;2;4;1$r").as_bytes());
+            assert_eq!(bold(t), bolds, "{fed:?}");
+        }
+    }
+    // In a rectangle such a cell is drawn first. DECSACE keeps any Ps and tells it (charproc.c:5697, misc.c:4979).
+    assert_eq!(bold(&term(4, 3, "a\x1b[2*x\x1b[1;1;1;4;1$r")), "BBBB/..../....");
+    let mut three = term(4, 3, "abcd\r\nefgh\r\nij\x1b[2*x\x1b[3*x\x1b[1;2;3;3;1$r\x1bP$q*x\x1b\\");
+    assert_eq!((bold(&three), &three.take(0).reply[..]), (".BBB/BBBB/BB..".into(), &b"\x1bP1$r3*x\x1b\\"[..]));
+    // The text is as it was: a wrap's gap stays.
+    let mut gap = term(3, 2, "ab界");
+    let text = gap.plain();
+    gap.feed(b"\x1b[2*x\x1b[1;3;1;3;99$r");
+    assert_eq!(gap.plain(), text);
+    t.feed(b"\x1b[2*x\x1b[1;2;3;3;1$t");
+    assert_eq!(bold(&t), "...B/B..B/B.B.");
+    // Either half of a wide character restyles both.
+    let wide = term(4, 1, "日x\x1b[1;2;1;2;7$r");
+    assert!((0..2).all(|x| wide.shown().cell_at(0, x).unwrap().style.is_reverse()));
 }
