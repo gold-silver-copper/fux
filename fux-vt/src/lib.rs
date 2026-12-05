@@ -1617,7 +1617,8 @@ impl Term {
         }
         if row < self.screen.rows() {
             let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
-            // A wide character's other half, written over or parted: blank, drawn short of the row's end (util.c:1571).
+            // A wide character's other half written over or parted, either side, is a blank: drawn if the span cleared
+            // ends short of the row's end, else not, the lead's too (util.c:1571, 2255).
             let right = half(&self.screen, col + cells);
             let damage = || if col + cells + usize::from(right) < cols { blank.drawn() } else { blank };
             if col > 0 && half(&self.screen, col) {

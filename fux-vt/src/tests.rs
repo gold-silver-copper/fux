@@ -3200,6 +3200,14 @@ fn a_replay_is_followed_by_the_cells_printed_and_erased_after_its_source() {
         // The erase that kept nothing was of the main screen, the alternate one shown: no saved pen protected.
         ("\x1b[?47hA\x1b[?47l\x1b[1\"q\x1b[?2J\x1b[?47h\x1b[1;2H", "B\x1b[0\"q\x1b[?2K"),
         ("\x1b[?1049habcde\x1b[1\"qF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
+        // A saved wait whose pen is not the pen's; text DECALN and DECCARA made under a protected pen; a wait carried
+        // from the main screen (mode 47); one SD leaves over a blank, one over a blank with others like it.
+        ("\x1b[?47habcdef\x1b7\x1b[?47l\x1b[1\"q\x1b[?2J\x1b[?47h\x1b[1;6HF", "X\x1b[0\"q\x1b[?2K"),
+        ("\x1b[?47h\x1b#8\x1b[?47l\x1b[1\"q\x1b[?2J\x1b#8\x1b[?47h", "\x1b[1;1HX\x1b[0\"q\x1b[?2K"),
+        ("A\x1b[?47h\x1b[2*x\x1b[1\"q\x1b[?2J\x1b[1;1;1;3;7$r\x1b[2;1H", "X\x1b[0\"q\x1b[?2K"),
+        ("\x1b[?47h\x1b[1;6Hx\x1b[?47l\x1b[1;1H\x1b[1\"q\x1b[?2JABCDEF\x1b[?47h", "Y\x1b[0\"q\x1b[1;1H\x1b[?2K"),
+        ("\x1b[63\"p\x1b[?1049h\x1bV\x1b[?Jabcdef\x1b[T", "X\x1b[64\"p\x1b[2*x\x1b[;;;;7$r\x1b[0\"q\x1b[?2J"),
+        ("\x1b[?1049h\x1b[1\"q\x1b[?2J\x1b[2;1H\x1b[X\x1b[Habcdef\x1b[S", "X\x1b[2*x\x1b[;;;;7$r\x1b[0\"q\x1b[?2J"),
     ] {
         for into in ["", junk] {
             let (mut a, mut b) = (term(6, 2, source), term(6, 2, into));
