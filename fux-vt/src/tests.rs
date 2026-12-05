@@ -5,7 +5,7 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, Guard, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
     MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
@@ -2168,14 +2168,6 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         (seed % n as u64) as usize
     };
     let cursor = |c: Cursor| (c.row, c.col, c.wrap, c.style, c.origin, c.graphics, c.shift);
-    // (Told otherwise: with no protection asked for and the alternate screen shown, the protection of the pen and of
-    // the cell it waits on, if neither saved cursor's pen has one to bring back after EPA: `Term::replay`.)
-    let lossy = |t: &Term| {
-        let (screen, c) = (&t.screen, t.screen.cursor);
-        let under = screen.alt.grid.get(c.row).and_then(|row| row.cells().get(c.col)).is_some_and(Cell::is_protected);
-        let saved = [&screen.main, &screen.alt].iter().any(|buffer| buffer.saved.style.protects());
-        t.guard == Guard::Off && screen.is_alt() && !saved && (c.style.protects() || (c.wrap && under))
-    };
     // What a replay of `of` tells of `term`'s state. Not told, so not here: history and marks; the character
     // printed last (what joins it, what REP repeats); a sequence or character half read; the titles put aside.
     let state = |term: &Term, of: &Term| {
@@ -2191,7 +2183,6 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         // (Told otherwise: a cursor in origin mode outside the scroll region is at its edge, but one below it
         // or outside horizontal margins on the saved cursor's row, which DECRC brings back.)
         let (mut live, restored) = (screen.cursor, saved[usize::from(alt)]);
-        live.style = if lossy(term) { live.style.visual() } else { live.style };
         let raw_col = live.col.min(cols - 1);
         let can_reach = !(restored.col < raw_col && restored.col <= right && raw_col > right)
             && !(restored.col > raw_col && restored.col >= left && raw_col < left);
@@ -2243,8 +2234,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
                 let cell = |(x, c): (usize, CellRef)| {
                     let (raw, waits) = (row.cells().get(x), shown.is_some_and(|c| on(x, c)));
                     let ends = (x == 0 && y > 0 && row.continues()) || (goes_on && x + 1 == cols) || waits;
-                    let protected = raw.is_some_and(Cell::is_protected) && !(waits && lossy(term));
-                    let marks = (protected, ends || raw.is_some_and(Cell::is_drawn));
+                    let marks = (raw.is_some_and(Cell::is_protected), ends || raw.is_some_and(Cell::is_drawn));
                     (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from), marks)
                 };
                 let cells: Vec<(String, _, _, _, _)> = cells.map(cell).collect();
@@ -2317,7 +2307,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         let (what, junk) = (String::from_utf8_lossy(&chunk), String::from_utf8_lossy(&junk));
         let replayed = String::from_utf8_lossy(&replay);
         assert_eq!(state(&a, &a), state(&b, &a), "step {step}: {what:?}, into {junk:?}, replay {replayed:?}");
-        assert!(c.replay() == replay || lossy(&a), "step {step}: {what:?}");
+        assert!(c.replay() == replay, "step {step}: {what:?}");
         let (screen, grid) = (&a.screen, &a.screen.buffer().grid);
         for (n, seen) in [
             screen.is_alt(),
@@ -2519,9 +2509,9 @@ fn a_replay_into_a_terminal_in_a_state_of_its_own_holds_for_the_reviewers_cases(
         let (a, b, replay) = replayed(9, 5, &format!("\x1b[?6h\x1b[5;2H\x1b7\x1b[2;3r\x1b8{moved}"));
         assert!(replay.contains(by) && at(&a) == at(&b) && at(&b) == (4, col, false), "{replay:?}");
     }
-    // A saved cursor that waits to wrap: the wait ended by a step back, for the character printed again.
+    // A saved cursor that waits to wrap where the cursor does: the wait is DECRC's, nothing printed again.
     let (a, b, replay) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
-    assert!(replay.contains("\x1b8\x1b[D\x1b[C") && at(&a) == at(&b) && texts(&a) == texts(&b), "{replay:?}");
+    assert!(!replay.contains("\x1b8\x1b[D") && at(&a) == at(&b) && texts(&a) == texts(&b), "{replay:?}");
     let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8\x1b[A");
     assert_eq!(at(&b), (2, 8, false));
     let (_, b, _) = replayed(9, 5, "\x1b[?6h\x1b[5;9Hz\x1b7\x1b[2;3r\x1b8");
@@ -3147,6 +3137,11 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
         ("A\x1b[3GB", "", "B.B./..../...."),
         ("a\x1b[1;1;1;4;1;2;1;1$v", "", "B.../BBBB/...."),
         ("a\r\nb", "\x1b[S", "B.../..../...."),
+        // The other half of a wide character written over is a drawn blank, but where that reaches the row's end
+        // (xterm's ClearInLine, util.c:1571).
+        ("界\x1b[2GX", "", "BB../..../...."),
+        ("a界\x1b[2Gé", "", "BBB./..../...."),
+        ("ab界\x1b[3GX", "", "BBB./..../...."),
     ] {
         let mut t = term(4, 3, fed);
         let mut r = Term::new(4, 3);
@@ -3191,6 +3186,13 @@ fn a_replay_is_followed_by_the_cells_printed_and_erased_after_its_source() {
         ("\x1b[?1049h\x1b[1\"q\x1b[?2J", "A\x1b[0\"q\x1b[?2K"),
         ("\x1b[1\"q\x1b7\x1b[0\"q\x1b[?2J", "\x1b8A\x1b[0\"q\x1b[?2K"),
         ("\x1b[1\"qABCDEF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
+        // A wait the saved cursor has is brought back, its cell not printed again.
+        ("abcdef\x1b7\x1b[2J\x1b8", "\x1b[1;6;1;6;7$rX"),
+        ("\x1b[?1049h\x1b[1\"q\x1b[?2JABCDEF\x1b7\x1bW\x1b[1;6Hx\x1b8", "Y\x1b[0\"q\x1b[1;1H\x1b[?2K"),
+        ("\x1b[?1049hABCDEF\x1b[1\"q\x1b7\x1b[?47l\x1b[?2J\x1b[?47h\x1b8", "\x1b[0\"q\x1b[?2K"),
+        // The erase that kept nothing was of the main screen, the alternate one shown: no saved pen protected.
+        ("\x1b[?47hA\x1b[?47l\x1b[1\"q\x1b[?2J\x1b[?47h\x1b[1;2H", "B\x1b[0\"q\x1b[?2K"),
+        ("\x1b[?1049habcde\x1b[1\"qF\x1b[!p", "G\x1b[0\"q\x1b[1;1H\x1b[?2K"),
     ] {
         for into in ["", junk] {
             let (mut a, mut b) = (term(6, 2, source), term(6, 2, into));

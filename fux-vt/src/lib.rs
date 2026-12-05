@@ -431,7 +431,7 @@ struct Last {
 }
 
 /// The cursor: where it is, and what a program saves and brings back with it (DECSC, DECRC).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Cursor {
     row: usize,
     col: usize,
@@ -1300,9 +1300,9 @@ impl Term {
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
             let goes_on = if y < bottom { grid.get(y + 1).is_some_and(Row::continues) } else { wrapping };
             let Some(row) = grid.get(y) else { break };
-            // (Most of a row is the blanks at its end, as they will be again: one look finds
-            // where they start, and they are neither read for history, which would cut them,
-            // nor written again.)
+            // (Most of a row is the blanks at its end, as they will be again: one look finds where they start, and they
+            // are neither read for history, which would cut them, nor written again. A drawn one is not `blank`, which
+            // is never drawn: written over, the row comes in undrawn, as xterm's do.)
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
@@ -1616,17 +1616,19 @@ impl Term {
         }
         if row < self.screen.rows() {
             let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
-            // What this overwrites or parts may be half of a wide character: blank the other half.
+            // A wide character's other half, written over or parted: blank, drawn short of the row's end (util.c:1571).
+            let right = half(&self.screen, col + cells);
+            let damage = || if col + cells + usize::from(right) < cols { blank.drawn() } else { blank };
             if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, blank);
+                self.grid().fill(row, col - 1..col, damage());
             }
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
-            if half(&self.screen, col + cells) {
-                self.grid().fill(row, col + cells..col + cells + 1, blank);
+            if right {
+                self.grid().fill(row, col + cells..col + cells + 1, damage());
             }
             self.grid().put(row, col, text, wide, pen);
             if col == 0 {
@@ -1945,13 +1947,15 @@ impl Term {
             let (end, blank) = (col + now.len(), self.blank());
             // As `place` leaves the cells around them and the last character's.
             let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
+            let right = half(&self.screen, end);
+            let damage = || if end + usize::from(right) < cols { blank.drawn() } else { blank };
             if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, blank);
+                self.grid().fill(row, col - 1..col, damage());
             }
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
             let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
-            if half(&self.screen, end) {
-                self.grid().fill(row, end..end + 1, blank);
+            if right {
+                self.grid().fill(row, end..end + 1, damage());
             }
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
