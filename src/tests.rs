@@ -728,7 +728,8 @@ mod input_prop {
             z ^ (z >> 31)
         }
         pub(super) fn pick(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
+            // (Below n, so it fits; on 64 bits, the remainder of the whole number is as before.)
+            usize::try_from(self.next() % n as u64).unwrap_or(0)
         }
         pub(super) fn bool(&mut self) -> bool {
             self.next() & 1 == 1
@@ -903,11 +904,11 @@ mod input_prop {
             0 => ("10;".into(), Slot::Foreground),
             1 => ("11;".into(), Slot::Background),
             k => {
-                let n = (if k == 2 { rng.pick(16) } else { 16 + rng.pick(240) }) as u8;
+                let n = (if k == 2 { rng.pick(16) } else { 16 + rng.pick(240) }).to_le_bytes()[0];
                 (format!("4;{n};"), Slot::Indexed(n))
             }
         };
-        let [r, g, b] = [(); 3].map(|()| rng.pick(256) as u8);
+        let [r, g, b] = [(); 3].map(|()| rng.pick(256).to_le_bytes()[0]);
         if let Some(c) = out {
             match slot {
                 Slot::Foreground => c.foreground = Some([r, g, b]),
@@ -927,7 +928,7 @@ mod input_prop {
     }
 
     fn gen_cell(rng: &mut Rng) -> (Vec<u8>, CellPx, usize) {
-        let (w, h) = ((1 + rng.pick(200)) as u16, (1 + rng.pick(200)) as u16);
+        let (w, h) = (u16::from((1 + rng.pick(200)).to_le_bytes()[0]), u16::from((1 + rng.pick(200)).to_le_bytes()[0]));
         let raw = match rng.pick(5) {
             0 => format!("\x1b[006;{h:03};{w:02}t"),
             1 => format!("\x1b[6;{}{h};{w}t", "0".repeat(1021)),
@@ -1049,7 +1050,7 @@ mod input_prop {
                                 (r.to_vec(), if r[2] == b'4' { 5 } else { 4 })
                             }
                             3 => {
-                                let b = (0x20u8 + rng.pick(16) as u8) as char;
+                                let b = char::from(0x20 + rng.pick(16).to_le_bytes()[0]);
                                 let dyn_c =
                                     [format!("\x1b[6{b}t"), format!("\x1b[006{b}t"), format!("\x1b[6{b};20;9t")];
                                 let v = if rng.bool() { rng.choose(&dyn_c).as_bytes() } else { *rng.choose(&bad_csi) };

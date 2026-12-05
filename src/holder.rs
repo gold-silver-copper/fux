@@ -196,7 +196,9 @@ impl Pace {
             self.looked = now;
             return Tick::Look;
         }
-        Tick::Wait(round.into_iter().chain(refill).fold(look, Duration::min).as_nanos().div_ceil(1_000_000) as i32)
+        // (In milliseconds, a wait too long to say is the longest that can be.)
+        let wait = round.into_iter().chain(refill).fold(look, Duration::min).as_nanos().div_ceil(1_000_000);
+        Tick::Wait(i32::try_from(wait).unwrap_or(i32::MAX))
     }
 
     /// A round was written (well or not) at `now`.
@@ -253,7 +255,7 @@ impl Holder {
                 return Err(Failed(code, format!("cannot start {}: {e}", program.get_program().to_string_lossy())));
             }
         };
-        self.program = child.id() as i32;
+        self.program = child.id().cast_signed();
         // From here the program runs, and is held whatever cannot be written of it: a holder that
         // left now would leave it running with nothing that keeps it.
         if let Err(e) = replace("pid", format!("{}\n", self.program).as_bytes()) {
@@ -536,6 +538,7 @@ impl Holder {
 
     /// Writes the file `name` (`main` and `alt` are folders, `shown` a link to one, and `history` is only
     /// made), or removes it (`None`; a folder with all that is in it). An error says which file it was.
+    #[cfg_attr(not(test), expect(clippy::unused_self, clippy::needless_pass_by_ref_mut, reason = "tests' fake"))]
     fn put(&mut self, name: &str, bytes: Option<&[u8]>) -> io::Result<()> {
         let absent = |made: io::Result<()>, kind| made.or_else(|e| if e.kind() == kind { Ok(()) } else { Err(e) });
         let put = || match (name, bytes) {

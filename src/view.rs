@@ -28,6 +28,9 @@ const LINE_MAX: usize = 4096;
 /// More than the largest screen a holder writes: 500 by 500 cells, each with its own colours.
 const STYLED_MAX: u64 = 32 << 20;
 const TYPED_MAX: usize = 64 << 10;
+/// The largest pane (`SIZE_MAX`) as a terminal's size counts.
+const LARGEST: u16 = 500;
+const _: () = assert!(LARGEST as usize == SIZE_MAX);
 const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long the start of an escape sequence waits for the rest of it: after that an ESC by
 /// itself is the Escape key.
@@ -64,8 +67,8 @@ struct From {
 struct Pane {
     path: PathBuf,
     folder: Option<Folder>,
-    /// The pane's `generation` file when its files were last read (none: they never were).
-    seen: Option<Stamp>,
+    /// The pane's `generation` file when its files were last read.
+    seen: Seen,
     /// That file as the last look found it, and whether its number was odd: read again when it is another.
     looked: (Stamp, bool),
     screen: Shown,
@@ -263,7 +266,7 @@ impl View {
             tty,
             out,
             unwritten: 0,
-            size: Winsize { cols: size.cols.min(SIZE_MAX as u16), rows: size.rows.min(SIZE_MAX as u16), ..size },
+            size: Winsize { cols: size.cols.min(LARGEST), rows: size.rows.min(LARGEST), ..size },
             front: Vec::new(),
             back: Vec::new(),
             links: HashSet::new(),
@@ -341,7 +344,11 @@ impl View {
             };
             // (The start of an escape sequence is looked at again when its wait is over.)
             let rest = ESCAPE_WAIT.saturating_sub(heard.elapsed());
-            let timeout = if self.carry.is_empty() || rest.is_zero() { timeout } else { rest.as_millis() as i32 + 1 };
+            let timeout = if self.carry.is_empty() || rest.is_zero() {
+                timeout
+            } else {
+                i32::try_from(rest.as_millis() + 1).unwrap_or(i32::MAX)
+            };
             // Typed bytes are not read while 64 KiB of them wait for a script.
             let typing = if self.carry.len() < TYPED_MAX { sys::POLLIN } else { 0 };
             let wanted = [(Some(self.tty.as_fd()), typing), (Some(ctl.as_fd()), sys::POLLIN)];
@@ -772,7 +779,7 @@ impl View {
         // A pane a script starts begins at the size of the whole view, which is a tab's.
         // (A terminal that says it has no columns or no rows has told no size, and a script is told none.)
         let now = sys::winsize(&self.tty).unwrap_or(self.size);
-        for (name, size) in [("COLUMNS", now.cols.min(SIZE_MAX as u16)), ("LINES", now.rows.min(SIZE_MAX as u16))] {
+        for (name, size) in [("COLUMNS", now.cols.min(LARGEST)), ("LINES", now.rows.min(LARGEST))] {
             let _ = if size > 0 { script.env(name, size.to_string()) } else { script.env_remove(name) };
         }
         // What a script is told is in a folder of its own, which is where it runs: a link to each
@@ -848,7 +855,7 @@ impl View {
         }
         let cell = self.asking.cell();
         // A terminal larger than the largest pane is drawn in its top left corner.
-        (size.cols, size.rows) = (size.cols.min(SIZE_MAX as u16), size.rows.min(SIZE_MAX as u16));
+        (size.cols, size.rows) = (size.cols.min(LARGEST), size.rows.min(LARGEST));
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
         let cleared = size != self.size || self.front.len() != w * h;
@@ -885,7 +892,10 @@ impl View {
         }
         let pane = &mut self.pane;
         pane.looked = generation(&directory, pane.looked);
-        let seen = pane.seen.filter(|_| pane.looked.1 && held).unwrap_or(pane.looked.0);
+        let seen = match pane.seen {
+            Seen::Read(seen) if pane.looked.1 && held => seen,
+            _ => pane.looked.0,
+        };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
         let (pane, tabless, message, joins) =
             (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins.is_some());
@@ -1289,12 +1299,20 @@ fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
     (stamp, if stamp == known.0 { known.1 } else { odd() })
 }
 
+/// Whether a pane's files were read, and if so, its `generation` file (a stamp, or none) as it was then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Seen {
+    #[default]
+    Never,
+    Read(Stamp),
+}
+
 impl Pane {
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)
     fn read(&mut self, seen: Stamp, held: bool) {
-        if self.seen == Some(seen) {
+        if self.seen == Seen::Read(seen) {
             return;
         }
         let fact = |name: &str, most: u64| text(&self.path.join(name), most);
@@ -1312,7 +1330,7 @@ impl Pane {
         // (Nor is a first read kept that was taken while a living holder was writing.)
         let now = generation(&self.path, self.looked);
         if now.0 == seen && !(now.1 && held) {
-            (self.seen, self.screen, self.state, self.title) = (Some(seen), screen, state, title);
+            (self.seen, self.screen, self.state, self.title) = (Seen::Read(seen), screen, state, title);
         }
     }
 }
@@ -1329,41 +1347,44 @@ mod tests {
         fs::create_dir(dir.0.join("shown")).unwrap();
         let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| fs::write(dir.0.join(f), t).unwrap());
         let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
-        fn snap(p: &Pane, col: usize) -> (Option<Stamp>, &str, &str, Option<&str>) {
+        fn snap(p: &Pane, col: usize) -> (Seen, &str, &str, Option<&str>) {
             (p.seen, &p.state, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
         }
         let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
         let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
-        // Absent generation commits seen = Some(None); bad `size` rows fall back to SIZE_MAX.
+        // Absent generation commits seen = Read(None); bad `size` rows fall back to SIZE_MAX.
         put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
         pane.looked = generation(&dir.0, pane.looked);
         pane.read(pane.looked.0, false);
-        assert_eq!(snap(&pane, 5), (Some(None), "done", "hi!", Some("f")));
+        assert_eq!(snap(&pane, 5), (Seen::Read(None), "done", "hi!", Some("f")));
         // Torn read keeps prior snapshot (including screen cells) and sent controls untouched.
         mark("2\n");
         pane.looked = generation(&dir.0, pane.looked);
         put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
         mark("40\n");
         pane.read(pane.looked.0, true);
-        assert_eq!((snap(&pane, 5), &pane.asked), ((Some(None), "done", "hi!", Some("f")), &asked));
+        assert_eq!((snap(&pane, 5), &pane.asked), ((Seen::Read(None), "done", "hi!", Some("f")), &asked));
         // Matching even generation commits and clips to `size.0`; extra or non-numeric token falls back to SIZE_MAX.
         pane.looked = generation(&dir.0, pane.looked);
         pane.read(pane.looked.0, true);
-        assert_eq!((snap(&pane, 1), pane.screen.cell_at(0, 2)), ((Some(pane.looked.0), "new", "new", Some("E")), None));
+        assert_eq!(
+            (snap(&pane, 1), pane.screen.cell_at(0, 2)),
+            ((Seen::Read(pane.looked.0), "new", "new", Some("E")), None)
+        );
         for (size, gen_text) in [("2 2 1\n", "600\n"), ("2 bad\n", "6002\n")] {
             put(&[("size", size)]);
             mark(gen_text);
             pane.looked = generation(&dir.0, pane.looked);
             pane.read(pane.looked.0, true);
-            assert_eq!((pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)), (Some(pane.looked.0), Some("W")));
+            assert_eq!((pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)), (Seen::Read(pane.looked.0), Some("W")));
         }
         // Odd generation with no snapshot yet: rejected while held, accepted once dead.
         let mut fresh = Pane { path: dir.0.clone(), ..Pane::default() };
         mark("70001\n");
         fresh.looked = generation(&dir.0, fresh.looked);
         fresh.read(fresh.looked.0, true);
-        assert_eq!((fresh.seen, fresh.title.as_str()), (None, ""));
+        assert_eq!((fresh.seen, fresh.title.as_str()), (Seen::Never, ""));
         fresh.read(fresh.looked.0, false);
-        assert_eq!((fresh.seen, fresh.title.as_str()), (Some(fresh.looked.0), "new"));
+        assert_eq!((fresh.seen, fresh.title.as_str()), (Seen::Read(fresh.looked.0), "new"));
     }
 }

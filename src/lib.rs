@@ -331,10 +331,10 @@ fn launch(cwd: &Path, lock: File, program: &[OsString]) -> Result<(), Failed> {
         return Ok(());
     }
     let code =
-        holder.wait().ok().and_then(|status| status.code()).filter(|code| matches!(code, 126 | 127)).unwrap_or(1);
+        holder.wait().ok().and_then(|status| u8::try_from(status.code()?).ok()).filter(|c| matches!(c, 126 | 127));
     let log = text(Path::new("log"), 64 << 10);
     let why = log.lines().last().unwrap_or("the holder ended without a word");
-    Err(Failed(code as u8, why.trim_start_matches("fux: ").to_string()))
+    Err(Failed(code.unwrap_or(1), why.trim_start_matches("fux: ").to_string()))
 }
 
 fn wait(args: &[OsString]) -> Result<(), String> {

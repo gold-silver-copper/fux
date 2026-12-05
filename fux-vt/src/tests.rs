@@ -27,7 +27,7 @@ impl Term {
             .and_then(|files| files.lines.lines().next()?.parse().ok())
             .unwrap_or(0)
     }
-    fn words(&mut self) -> String {
+    fn words(&self) -> String {
         files::modes(self)
     }
     fn marks_text(&self) -> String {
@@ -120,7 +120,7 @@ fn what_a_program_writes_never_puts_a_control_code_of_its_own_in_a_file() {
     let mut bytes = Vec::new();
     for _ in 0..200_000 {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        let pick = (seed >> 16) as u8;
+        let pick = (seed >> 16).to_le_bytes()[0];
         bytes.push(
             *b"\x1b\x1b[]P\\;:?0123456789mHJKhlqrABCD\x07\x08\r\n\x9b\x90\xe2\x82\xf0\xff"
                 .get(usize::from(pick) % 60)
@@ -189,6 +189,8 @@ fn a_colour_a_program_sets_is_its_panes_until_it_gives_it_back() {
         pane.feed(format!("\x1b]4;3;{bad}\x07\x1b]11;{bad}\x07").as_bytes());
         assert_eq!(pane.take(0).refused, [no_colour], "{bad}");
     }
+    // A part too long is refused before its bits are counted: `rgb:`, 2^30 zeroes, `/0/0` overflowed them.
+    assert_eq!([0, 5, 1 << 30, usize::MAX].map(crate::bits), [None; 4]);
     for bad in ["256", "x", "-1", ""] {
         pane.feed(format!("\x1b]4;{bad};#000000;{bad};?\x07").as_bytes());
         assert_eq!(pane.take(0).refused, [no_number], "{bad}");
@@ -1531,7 +1533,7 @@ fn a_colour_question_is_answered_with_the_programs_else_the_outer_terminals_else
     let told = Colours {
         foreground: Some([0, 0, 0]),
         background: Some([0xff, 0xff, 0xf0]),
-        palette: std::array::from_fn(|n| (n != 3).then_some([n as u8; 3])),
+        palette: std::array::from_fn(|n| (n != 3).then_some([n.to_le_bytes()[0]; 3])),
     };
     let mut term = Term::new(8, 2);
     // Nothing told: the first sixteen and the defaults are not answered; past them, xterm's cube and greys.
@@ -1761,7 +1763,8 @@ fn every_cell_is_as_wide_as_its_text_and_a_wide_one_has_its_second_column() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let mut term = Term::new(7, 3);
     for step in 0..3000 {
@@ -1801,7 +1804,8 @@ fn a_rows_room_cuts_a_characters_text_only_where_the_log_says_so() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let step = |term: &mut Term, room: usize, &(bit, size): &(usize, Option<(usize, usize)>)| {
         crate::grid::ROW_ROOM.set(room);
@@ -2041,7 +2045,8 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        (seed % n as u64) as usize
+        // (Below n, so it fits.)
+        usize::try_from(seed % n as u64).unwrap_or(0)
     };
     let state = |term: &mut Term| {
         let grids = [&term.screen.main.grid, &term.screen.alt.grid];

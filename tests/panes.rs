@@ -3241,12 +3241,13 @@ fn a_mark_in_a_line_that_never_ends_is_found_in_the_text_after_history_was_put_a
     let place = |kind: &str| {
         let mark = marks.lines().find(|mark| mark.split(' ').nth(2) == Some(kind)).unwrap_or_default();
         let mut numbers = mark.split(' ').map(|n| n.parse::<i64>().unwrap_or(-1));
-        (numbers.next().unwrap_or(-1), numbers.next().unwrap_or(-1) as usize)
+        (numbers.next().unwrap_or(-1), numbers.next().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX))
     };
     let ((line, from), (last, to)) = (place("output"), place("end"));
     assert_eq!(line, last, "{marks}");
     let text = fs::read(&text).unwrap();
-    let marked = text.split(|byte| *byte == b'\n').nth((line + add - 1) as usize).unwrap_or_default();
+    let marked = text.split(|byte| *byte == b'\n').nth(usize::try_from(line + add - 1).unwrap_or(usize::MAX));
+    let marked = marked.unwrap_or_default();
     let marked = String::from_utf8_lossy(marked.get(from..to).unwrap_or_default());
     assert_eq!(marked, "MARKED-TAIL", "the marks ({marks:?}) are not where the text has what was marked");
 }
@@ -3417,7 +3418,7 @@ fn fuxix_signals_a_process_or_its_group_refuses_what_is_neither_and_knows_the_us
         assert_eq!(fuxix::signal_to(target, 0).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
     let sleeps = Command::new("sleep").arg("600").process_group(0).stdin(Stdio::null()).begin();
-    let pid = locked(&sleeps.child).id() as i32;
+    let pid = locked(&sleeps.child).id().cast_signed();
     assert!(fuxix::signal_to(pid, 0).is_ok() && fuxix::signal_to(-pid, 0).is_ok());
     fuxix::signal_to(-pid, 15).unwrap();
     assert_eq!(sleeps.end().signal(), Some(15));

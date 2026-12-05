@@ -373,7 +373,7 @@ impl Row {
                 Cell { glyph: if wide { Glyph::Wide(kept) } else { Glyph::Narrow(kept) }, ..*cell }
             }
         };
-        let grew = self.str(&new).len() as isize - text.len() as isize;
+        let grew = self.str(&new).len().cast_signed() - text.len().cast_signed();
         self.cells.push(new);
         grew
     }

@@ -224,12 +224,17 @@ pub fn colour(text: &str) -> Option<[u8; 3]> {
         _ => return None,
     };
     let value = |part: &str| {
-        let bits = 4 * part.len() as u32;
         let hex = (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit());
         let n = u32::from_str_radix(part, 16).ok().filter(|_| hex)?;
+        let bits = bits(part.len())?;
         u8::try_from(if scaled { n * 0xffff / ((1 << bits) - 1) } else { n << (16 - bits) } >> 8).ok()
     };
     Some([value(r)?, value(g)?, value(b)?])
+}
+
+/// The bits a colour's part of `len` hex digits holds: one to four of them, or it is none.
+fn bits(len: usize) -> Option<u32> {
+    u32::try_from(len).ok().filter(|n| (1..=4).contains(n)).map(|n| 4 * n)
 }
 
 /// A colour a program can set for its pane, or a terminal answers about: a palette number's (OSC 4), or one of the
@@ -2361,7 +2366,7 @@ impl Term {
                 let mut rest = path.bytes();
                 while let Some(byte) = rest.next() {
                     let hex = |rest: &mut core::str::Bytes| char::from(rest.next()?).to_digit(16);
-                    let pair = |rest: &mut core::str::Bytes| Some((hex(rest)? * 16 + hex(rest)?) as u8);
+                    let pair = |rest: &mut core::str::Bytes| u8::try_from(hex(rest)? * 16 + hex(rest)?).ok();
                     bytes.push(if byte == b'%' { pair(&mut rest).unwrap_or(0) } else { byte });
                 }
                 // (A path that is no text, has a control character in it or is longer than a path
@@ -2656,7 +2661,7 @@ impl Term {
             }
             (0, b'!', b'p') => self.soft_reset(),
             (0, b'"', b'p') if (61..=65).contains(&n) => {
-                self.level = n as u8 - 60;
+                self.level = byte(n - 60);
                 self.soft_reset();
             }
             (0, b' ', b'q') => {
@@ -2680,7 +2685,7 @@ impl Term {
             (b'=' | b'>' | b'<' | b'?', 0, b'u') => {
                 // (A number too large to be flags is no flags, not the largest number kept.)
                 let given = if self.csi.huge { 0 } else { self.arg(0, 0) };
-                let (asked, how) = ((given & usize::from(KEYS)) as u8, self.arg(1, 1));
+                let (asked, how) = (byte(given & usize::from(KEYS)), self.arg(1, 1));
                 // (Going back takes a count: one if none is given, none if it is 0.)
                 let (back, which) = (if self.csi.bare { 1 } else { self.arg(0, 0) }, self.csi.private);
                 let (flags, kept) = &mut self.screen.buffer_mut().keys;
@@ -3042,12 +3047,12 @@ impl Term {
                     }
                 }
                 59 => style.ul = Color::Default,
-                30..=37 => style.fg = Color::Indexed((code - 30) as u8),
+                30..=37 => style.fg = Color::Indexed(byte(code - 30)),
                 39 => style.fg = Color::Default,
-                40..=47 => style.bg = Color::Indexed((code - 40) as u8),
+                40..=47 => style.bg = Color::Indexed(byte(code - 40)),
                 49 => style.bg = Color::Default,
-                90..=97 => style.fg = Color::Indexed((code - 82) as u8),
-                100..=107 => style.bg = Color::Indexed((code - 92) as u8),
+                90..=97 => style.fg = Color::Indexed(byte(code - 82)),
+                100..=107 => style.bg = Color::Indexed(byte(code - 92)),
                 38 | 48 | 58 => {
                     let (color, used) = self.long_color(i);
                     i += used;
@@ -3169,7 +3174,7 @@ fn reflow<'a>(
                 }),
                 None => {
                     row.push(&Cell::blank(cell.style), from);
-                    grew.push((y, x, 1 - from.str(&cell).len() as isize));
+                    grew.push((y, x, 1 - from.str(&cell).len().cast_signed()));
                 }
             }
             i += unit;
@@ -3194,6 +3199,11 @@ fn reflow<'a>(
         *place = (row.unwrap_or(0), column, beside);
     }
     (rows, grew, cut)
+}
+
+/// A number its caller has bounded to a byte, as one (one larger would be the largest byte: none is).
+fn byte<N: TryInto<u8>>(n: N) -> u8 {
+    n.try_into().unwrap_or(u8::MAX)
 }
 
 /// Length of the leading printable-ASCII prefix (`0x20..=0x7e`), scanning 8 bytes at a time.
