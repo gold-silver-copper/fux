@@ -26,7 +26,6 @@ DECRQMTests.test_DECRQM_DEC_DECNRCM	fail	not implemented: the mode DECNRCM (DECR
 DECRQMTests.test_DECRQM_DEC_DECPEX	fail	not implemented: the mode DECPEX (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECPFF	fail	not implemented: the mode DECPFF (DECRQM answers 0, not recognized)
 DECRQMTests.test_DECRQM_DEC_DECSCLM	fail	not implemented: the mode DECSCLM (DECRQM answers 0, not recognized)
-DECRQMTests.test_DECRQM_DEC_DECSCNM	fail	not implemented: the mode DECSCNM (DECRQM answers 0, not recognized)
 
 # DECRQSS of a setting fux-vt does not keep: it answers 0 (not valid).
 DECRQSSTests.test_DECRQSS_DECSASD	fail	not implemented: DECSASD, so DECRQSS does not know it
@@ -35,17 +34,6 @@ DECRQSSTests.test_DECRQSS_DECSLPP	fail	departure: lines per page (DECSLPP, DEC S
 DECRQSSTests.test_DECRQSS_DECSNLS	fail	not implemented: DECSNLS, so DECRQSS does not know it
 DECRQSSTests.test_DECRQSS_DECSSDT	fail	not implemented: DECSSDT, so DECRQSS does not know it
 
-# DEC's device status reports, CSI ? Ps n.
-DECDSRTests.test_DECDSR_DECCKSR	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DECMSR	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRDECLocatorStatus	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRDataIntegrity	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRKeyboard	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRMultipleSessionStatus	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRPrinterPort	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_DSRUDKLocked	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-DECDSRTests.test_DECDSR_LocatorType	fail	not implemented: DEC's device status reports (CSI ? Ps n: DECXCPR, DECCKSR, DECMSR, printer, UDK, keyboard, locator, data integrity, sessions)
-
 # Identity: fux-vt tells its own (DA ?62;22c, DA2 >70;0;0c); esctest, at --max-vt-level=4, wants a VT420 (?64, DA2 id 41).
 DA2Tests.test_DA2_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
 DA2Tests.test_DA2_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
@@ -53,7 +41,6 @@ DATests.test_DA_0	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c
 DATests.test_DA_NoParameter	fail	departure: fux-vt reports conformance level 2 (DA ?62;22c) and its own DA2 id (DEC STD 070 ch. 3)
 
 # Other functions fux-vt does not have.
-DECIDTests.test_DECID_Basic	fail	not implemented: DECID (ESC Z; DEC STD 070 chapter 3: a primary DA at levels 1 and 2)
 DECSCLTests.test_DECSCL_Level2DoesntSupportDECRQM	fail	not implemented: conformance levels (DECSCL, DEC STD 070 chapter 3)
 SMTests.test_SM_LNM	fail	departure: LNM (mode 20): ECMA-48 5th ed. F.5.2 removed it; DEC STD 070 5-57 keeps it, fux-vt does not
 
@@ -101,8 +88,6 @@ DECSETTests.test_DECSET_DECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 07
 DECSETTests.test_DECSET_MoreFix	fail	xterm-only: mode 41, the fix for more(1)'s tab
 RISTests.test_RIS_ResetDECCOLM	fail	departure: 132 columns (DECCOLM, DEC STD 070 5-71): a pane is as wide as its viewer makes it
 RISTests.test_RIS_ResetTitleMode	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
-XtermSaveTests.test_XtermSave_SaveResetState	fail	xterm-only: XTSAVE and XTRESTORE (CSI ? s, CSI ? r)
-XtermSaveTests.test_XtermSave_SaveSetState	fail	xterm-only: XTSAVE and XTRESTORE (CSI ? s, CSI ? r)
 XtermWinopsTests.test_XtermWinops_DECSLPP	fail	departure: lines per page (DECSLPP, DEC STD 070 5-75): a pane is as tall as its viewer makes it
 XtermWinopsTests.test_XtermWinops_Fullscreen	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
 XtermWinopsTests.test_XtermWinops_IconifyDeiconfiy	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)

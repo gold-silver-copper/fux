@@ -485,6 +485,38 @@ fn queries_are_answered_with_nobody_watching() {
 }
 
 #[test]
+fn dec_status_reports_and_decid_answer_as_xterm_does_at_each_level() {
+    let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
+    let asked = "\x1b[?15n\x1b[?25n\x1b[?26n\x1b[?55n\x1b[?56n\x1b[?62n\x1b[?63;7n\x1b[?75n\x1b[?85n\x1b[15n\x1bZ";
+    // At level 4: no printer, keys unlocked, the keyboard, no locator, no macros, no errors, no sessions; DECID is
+    // a DA; and DEC's own requests asked as ANSI ones are no requests.
+    let level4 = "\x1b[?13n\x1b[?20n\x1b[?27;1;0;0n\x1b[?53n\x1b[?57;0n\x1b[0000*{\x1bP7!~0000\x1b\\\x1b[?70n\x1b[?83n";
+    assert_eq!(said(asked), format!("{level4}\x1b[?62;22c"));
+    // Each from its level: at 3 the keyboard's type goes; at 2 its state and the locator's; at 1 all of them.
+    assert_eq!(said(&format!("\x1b[63\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1;0n\x1b[?53n\x1b[?57;0n\x1b[?62;22c");
+    assert_eq!(said(&format!("\x1b[62\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1n\x1b[?62;22c");
+    assert_eq!(said(&format!("\x1b[61\"p{asked}")), "\x1b[?62;22c");
+}
+
+#[test]
+fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
+    let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
+    // Autowrap put aside on, turned off, set back: the third x wraps to the next row.
+    let t = term(20, 5, "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[1;19Hxxx");
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (1, 1));
+    // DECSCNM is kept: told by DECRQM, through a soft reset (as xterm, which clears it on RIS alone), and put aside.
+    let reverse = "\x1b[?5h\x1b[!p\x1b[?5$p\x1b[?5s\x1b[?5l\x1b[?5$p\x1b[?5r\x1b[?5$p";
+    assert_eq!(said(reverse), "\x1b[?5;1$y\x1b[?5;2$y\x1b[?5;1$y");
+    assert_eq!(said("\x1b[?5h\x1bc\x1b[?5$p"), "\x1b[?5;2$y");
+    // The mouse modes share a place that keeps which reports: 1000 put aside under 1002 brings back 1002.
+    assert_eq!(said("\x1b[?1002h\x1b[?1000s\x1b[?1002l\x1b[?1003r\x1b[?1002$p"), "\x1b[?1002;1$y");
+    // So do the screens' three: one comes back as it was left, not cleared. A mode never put aside is left as it is.
+    let t = term(20, 5, "\x1b[?1049hA\x1b[?47s\x1b[?1049l\x1b[?1047r\x1b[?25l\x1b[?25r");
+    assert!(t.shown().is_alt() && t.shown().cell_at(0, 0).is_some_and(|cell| cell.text == "A"));
+    assert!(!t.shown().cursor_shown());
+}
+
+#[test]
 fn a_rectangle_checksum_is_the_negated_sum_of_its_characters() {
     // DECRQCRA, CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y, on a 10x4 screen; each answer is DCS Pid ! ~ XXXX ST.
     let said = |text: &str| String::from_utf8_lossy(&term(10, 4, text).peek().reply).into_owned();

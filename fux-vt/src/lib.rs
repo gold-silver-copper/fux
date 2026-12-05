@@ -46,6 +46,8 @@ const LINKS_FULL: &str = "a link (OSC 8) was printed as none: 4096 links were on
 pub const KEYS: u8 = 31;
 const KEYS_KEPT: usize = 16;
 pub const TERM: &str = "xterm-256color"; // The terminal a pane claims to be (the README says why).
+/// The primary device attributes (DA), the answer to `CSI c` and to DECID (`ESC Z`).
+const DA: &str = "\x1b[?62;22c";
 /// What a program is told when it asks for a capability by its terminfo name (XTGETTCAP): what
 /// this emulator does, and no more. A name that is not here is answered "not valid", each by
 /// itself. (The README has the same table; a test holds the two together.)
@@ -602,6 +604,9 @@ pub struct Screen {
     autowrap: bool,
     /// Left and right margin mode (DECLRMM, mode 69): DECSLRM is recognized while set.
     declrmm: bool,
+    /// The whole screen in reverse video (DECSCNM, mode 5): kept and told by DECRQM, not shown (neither
+    /// `Term::frame` nor the pane's files say it).
+    reverse: bool,
     links: Links,
 }
 
@@ -691,8 +696,10 @@ pub struct Term {
     margins: Margins,
     insert: bool,
     lr: bool,
-    /// Conformance level (DECSCL) is 4 or higher: DECLRMM/DECSLRM and the rectangular area operations are recognized.
-    level4: bool,
+    /// Conformance level (DECSCL, 1 to 5): from 4, DECLRMM/DECSLRM and the rectangular area operations are recognized.
+    level: u8,
+    /// The DEC modes put aside by XTSAVE, each by its place (`saved_mode`) with its state.
+    saved_modes: Vec<(usize, usize)>,
     /// Whose protection was asked for last: what the erases keep (`Guard`).
     guard: Guard,
     /// DECSACE's Ps: 2, DECCARA and DECRARA change a rectangle; any other, a stream of cells.
@@ -788,6 +795,7 @@ impl Screen {
     /// The modes that are one switch (`Modes::switches`, and these), by the DEC mode that sets it.
     fn switches(&mut self) -> impl Iterator<Item = (usize, &mut bool)> {
         let more = [
+            (5, &mut self.reverse),
             (6, &mut self.cursor.origin),
             (7, &mut self.autowrap),
             (25, &mut self.cursor_shown),
@@ -843,13 +851,15 @@ impl Term {
                 modes: Modes::default(),
                 autowrap: wrap,
                 declrmm: false,
+                reverse: false,
                 links: Links::default(),
             },
             told: Told::default(),
             margins: Margins::full(rows),
             insert: false,
             lr: false,
-            level4: true,
+            level: 4,
+            saved_modes: Vec::new(),
             guard: Guard::Off,
             extent: 0,
             tabs: if wrap { (0..SIZE_MAX).map(|c| c % 8 == 0).collect() } else { Vec::new() },
@@ -2157,6 +2167,8 @@ impl Term {
                     *stop = true;
                 }
             }
+            // DECID, a primary DA's older form: answered as one, as xterm does (charproc.c:4068-4098).
+            b'Z' => self.respond(DA),
             b'=' => self.screen.modes.app_keypad = true,
             b'>' => self.screen.modes.app_keypad = false,
             b'c' => {
@@ -2531,7 +2543,7 @@ impl Term {
                     _ => {}
                 }
             }
-            (0, b'$', b'v' | b'x' | b'z' | b'{' | b'r' | b't') if self.level4 => self.area(last),
+            (0, b'$', b'v' | b'x' | b'z' | b'{' | b'r' | b't') if self.level >= 4 => self.area(last),
             // DECSACE: any Ps kept and told (xterm, charproc.c:5697, misc.c:4979); 2 alone is a rectangle.
             (0, b'*', b'x') => self.extent = self.csi.params.first().map_or(0, |p| p.0),
             (0, 0, b'@' | b'P') if self.in_lr(col) => {
@@ -2595,7 +2607,7 @@ impl Term {
                 let pid = self.arg(0, 0);
                 self.respond(&format!("\x1bP{pid}!~{:04X}\x1b\\", sum.wrapping_neg() & 0xffff));
             }
-            (0, 0, b'c') => self.respond("\x1b[?62;22c"),
+            (0, 0, b'c') => self.respond(DA),
             (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
                 self.respond(&format!("\x1bP>|{}\x1b\\", self.told.name));
             }
@@ -2610,9 +2622,11 @@ impl Term {
                 _ => {}
             },
             (0, 0, b'h' | b'l') if self.csi.params.iter().any(|p| p.0 == 4) => self.insert = last == b'h',
-            (b'?', 0, b'h' | b'l') => {
+            (b'?', 0, b'h' | b'l' | b's' | b'r') => {
                 for i in 0..self.csi.params.len() {
-                    self.private_mode(self.arg(i, 0), last == b'h');
+                    let (mode, set) = (self.arg(i, 0), matches!(last, b'h' | b'l'));
+                    let on = if set { Some(last == b'h') } else { self.saved_mode(mode, last == b'r') };
+                    on.into_iter().for_each(|on| self.private_mode(mode, on));
                 }
             }
             (0, 0, b'm') => self.sgr(),
@@ -2621,11 +2635,7 @@ impl Term {
                 6 => self.report_cursor(false),
                 _ => {}
             },
-            (b'?', 0, b'n') => match self.arg(0, 0) {
-                6 => self.report_cursor(true),
-                996 => self.report_theme(),
-                _ => {}
-            },
+            (b'?', 0, b'n') => self.report_status(),
             (b'?', b'$', b'p') => {
                 let mode = self.arg(0, 0);
                 let answer = self.dec_mode(mode) as u8;
@@ -2638,7 +2648,7 @@ impl Term {
             }
             (0, b'!', b'p') => self.soft_reset(),
             (0, b'"', b'p') if (61..=65).contains(&n) => {
-                self.level4 = n >= 64;
+                self.level = n as u8 - 60;
                 self.soft_reset();
             }
             (0, b' ', b'q') => {
@@ -2818,6 +2828,68 @@ impl Term {
         self.respond(&format!("\x1b[{p}{};{}{s}R", r + 1, c + 1));
     }
 
+    /// DEC's device status reports, `CSI ? Ps n`. Those of a terminal with no printer, user-defined keys,
+    /// locator, macros or other sessions are answered as xterm 411 answers them, each from the level xterm
+    /// does (charproc.c:4645-4736): no printer (15), keys unlocked (25), a North American keyboard, ready, an
+    /// LK201 (26), no locator and its type unknown (55, 56), no room for macros (DECMSR, 62) and their
+    /// checksum (DECCKSR, 63), no errors on the line (75), no sessions (85).
+    #[cold]
+    #[inline(never)]
+    fn report_status(&mut self) {
+        let level = self.level;
+        let answer = match self.arg(0, 0) {
+            6 => return self.report_cursor(true),
+            996 => return self.report_theme(),
+            15 if level >= 2 => "\x1b[?13n".into(),
+            25 if level >= 2 => "\x1b[?20n".into(),
+            26 if level >= 2 => format!("\x1b[?27;1{}n", ";0".repeat(usize::from(level.min(4) - 2))),
+            55 if level >= 3 => "\x1b[?53n".into(),
+            56 if level >= 3 => "\x1b[?57;0n".into(),
+            62 if level >= 4 => "\x1b[0000*{".into(),
+            63 if level >= 4 => format!("\x1bP{}!~0000\x1b\\", self.arg(1, 0)),
+            75 if level >= 4 => "\x1b[?70n".into(),
+            85 if level >= 4 => "\x1b[?83n".into(),
+            _ => return,
+        };
+        self.respond(&answer);
+    }
+
+    /// XTSAVE and XTRESTORE (`CSI ? Pm s`, `CSI ? Pm r`) of one DEC mode: one that is kept is put aside, or set as
+    /// it was put aside, as xterm's savemodes and restoremodes do (charproc.c:8053, 8406). As there, the three
+    /// screen modes share one place, and so do 1000 to 1003; a mouse mode's place keeps which reports were asked
+    /// for; a screen comes back neither cleared nor with the cursor moved; and 1048 saves or restores the cursor.
+    /// What DECSET or DECRST is to set it to, if anything (so `private_mode` has one caller, inlined in `csi`).
+    #[cold]
+    #[inline(never)]
+    fn saved_mode(&mut self, mode: usize, restore: bool) -> Option<bool> {
+        let place = match mode {
+            1047 | 1049 => 47,
+            1001..=1003 => 1000,
+            _ => mode,
+        };
+        let mouse = matches!(place, 9 | 1000);
+        if mode == 1048 {
+            return Some(!restore);
+        } else if !restore {
+            let state = match self.dec_mode(mode) {
+                _ if mouse => self.screen.modes.mouse as usize,
+                ModeReport::Set => 1,
+                ModeReport::Reset => 0,
+                _ => return None,
+            };
+            self.saved_modes.retain(|s| s.0 != place);
+            self.saved_modes.push((place, state));
+            return None;
+        }
+        let was = self.saved_modes.iter().find(|s| s.0 == place)?.1;
+        match place {
+            _ if mouse => self.screen.modes.mouse = MouseMode::of(was).unwrap_or_default(),
+            47 => self.set_alt(was == 1, false),
+            _ => return Some(was == 1),
+        }
+        None
+    }
+
     /// A soft reset (DECSTR / DECSCL): modes, DECLRMM and the margins back to how they start.
     #[cold]
     #[inline(never)]
@@ -2831,7 +2903,7 @@ impl Term {
         self.set_h_margins(Margins::full(self.screen.cols()));
         // (Cursor stays put; below level 4, drop interior wrap: departure from xterm's ReallyReset.)
         let Cursor { row, col, wrap, .. } = self.screen.cursor;
-        let wrap = wrap && (self.level4 || col + 1 == self.screen.cols());
+        let wrap = wrap && (self.level >= 4 || col + 1 == self.screen.cols());
         self.screen.cursor = Cursor { row, col, wrap, ..Cursor::default() };
         // (The saved cursor of the screen shown alone, as xterm's DECSTR: charproc.c:14558.)
         self.screen.buffer_mut().saved = Cursor::default();
@@ -2892,7 +2964,7 @@ impl Term {
     }
 
     fn private_mode(&mut self, mode: usize, on: bool) {
-        if mode == 69 && !self.level4 {
+        if mode == 69 && self.level < 4 {
             return;
         }
         self.screen.switches().filter(|s| s.0 == mode).for_each(|s| *s.1 = on);
