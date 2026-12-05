@@ -6,7 +6,7 @@
 
 use crate::sys::{self, Winsize};
 use crate::term::files::{self, Ctl};
-use crate::term::{CellPx, Out, SIZE_MAX, TERM, Term};
+use crate::term::{CellPx, Out, SIZE_MAX, TERM, Term, Which};
 use crate::{Failed, plain, replace};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -463,9 +463,9 @@ impl Holder {
                 let Some((master, _)) = &self.pty else {
                     return Err("the program was hung up".into());
                 };
-                sys::set_winsize(master, winsize(cols, rows, cell)).map_err(|e| e.to_string())?;
+                sys::set_winsize(master, winsize(cols.get(), rows.get(), cell)).map_err(|e| e.to_string())?;
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
-                self.term.resize(usize::from(cols), usize::from(rows), cell);
+                self.term.resize(usize::from(cols.get()), usize::from(rows.get()), cell);
             }
             // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
             Ctl::Colours(colours) => self.term.tell_colours(colours),
@@ -649,12 +649,12 @@ impl Holder {
         ];
         // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 5], alt: bool| {
-            let files = files::render(term, alt)?;
+        let folder = |names: [&'static str; 5], which| {
+            let files = files::render(term, which)?;
             let texts = [String::new(), files.lines, files.screen, files.styled, files.cursor];
             Some(names.into_iter().zip(texts.map(Some)))
         };
-        let (main, alt) = (folder(MAIN, false), folder(ALT, true));
+        let (main, alt) = (folder(MAIN, Which::Main), folder(ALT, Which::Alt));
         // `shown` is a link to the folder of the screen drawn: `alt` is filled before it is
         // turned there, and goes (with all that is in it) after it is turned back.
         let hist = [("history", Some(String::new()))];

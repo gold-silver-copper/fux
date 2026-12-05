@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use crate::keys::{Answer, Event, Input, Phase, Read, Report, read};
-use crate::term::{CellPx, Slot, Term, files};
+use crate::term::{CellPx, Slot, Term, Which, files};
 
 /// The key at the start of the bytes, as the one parser tells it: how long it is and its name (a report's none).
 fn next(bytes: &[u8], whole: bool) -> Option<(usize, String)> {
@@ -653,7 +653,7 @@ fn a_round_whose_writes_fail_still_tries_state_keeps_the_fifos_and_leaves_genera
             let written = fake.files.get("history").cloned().unwrap_or_default();
             assert!(history.starts_with(&written) && (!done || written == history), "history: {written:?}");
             let screen = |alt| files::render(&holder.term, alt).map(|files| files.screen.into_bytes());
-            let (main, alt, file) = (screen(false), screen(true), |name: &str| fake.files.get(name));
+            let (main, alt, file) = (screen(Which::Main), screen(Which::Alt), |name: &str| fake.files.get(name));
             let shown = Some(if alt.is_some() { &b"alt"[..] } else { b"main" });
             let agree = file("main/screen") == main.as_ref() && file("alt/screen") == alt.as_ref();
             assert!(!done || (agree && file("shown").map(Vec::as_slice) == shown), "the screens: {ops:?}");
@@ -684,7 +684,7 @@ fn a_line_that_never_ends_is_ended_at_8_mib_however_much_of_it_is_written_at_onc
     assert_eq!(lines.iter().map(|line| line.len()).collect::<Vec<_>>()[..2], [8 << 20, (8 << 20) - 1]);
     assert!(lines[2].starts_with("é".as_bytes()) && String::from_utf8(owed.clone()).is_ok());
     // The mark is where what it marked is in the third line: history's and then the screen's.
-    let third = [lines[2], files::render(&term, false).unwrap().screen.replace('\n', "").as_bytes()].concat();
+    let third = [lines[2], files::render(&term, Which::Main).unwrap().screen.replace('\n', "").as_bytes()].concat();
     let mark = term.marks().into_iter().find(|mark| matches!(mark.kind, crate::term::MarkKind::Output)).unwrap();
     assert_eq!((mark.line, &third[mark.byte..mark.byte + 4]), (2, &b"MARK"[..]));
 }

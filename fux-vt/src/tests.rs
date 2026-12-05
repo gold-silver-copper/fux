@@ -5,27 +5,25 @@
 
 use crate::{
     BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
-    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Width, files, with_next,
+    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
     /// For tests: of the screen shown, its text plain and with its looks, the rows that go on,
     /// and the lines before it.
     pub fn plain(&self) -> String {
-        files::render(self, self.screen.is_alt()).map(|files| files.screen).unwrap_or_default()
+        files::render(self, self.screen.which).map(|files| files.screen).unwrap_or_default()
     }
     pub fn styled(&self) -> String {
-        files::render(self, self.screen.is_alt()).map(|files| files.styled).unwrap_or_default()
+        files::render(self, self.screen.which).map(|files| files.styled).unwrap_or_default()
     }
     pub fn wraps(&self) -> String {
-        files::render(self, self.screen.is_alt())
+        files::render(self, self.screen.which)
             .and_then(|files| files.lines.lines().nth(1).map(String::from))
             .unwrap_or_default()
     }
     pub fn top(&self) -> usize {
-        files::render(self, self.screen.is_alt())
-            .and_then(|files| files.lines.lines().next()?.parse().ok())
-            .unwrap_or(0)
+        files::render(self, self.screen.which).and_then(|files| files.lines.lines().next()?.parse().ok()).unwrap_or(0)
     }
     fn words(&self) -> String {
         files::modes(self)
@@ -820,23 +818,26 @@ fn each_screen_is_told_by_its_own_name_whichever_is_shown_and_in_its_own_numberi
     // covered, the main screen is told as before; the alternate screen is there only while a
     // program has it.
     let mut term = term(8, 4, "0\r\n1\r\n\x1b]10;#102030\x07\x1b[31mred\x1b[m\r\na line that wraps");
-    let told = |term: &Term, alt: bool| files::render(term, alt).map(|files| (files.screen, files.styled, files.lines));
-    let before = told(&term, false).expect("the main screen is always told");
-    assert_eq!((told(&term, true), before.2.as_str()), (None, "2\n2 3\n"));
+    let told = |term: &Term, which| files::render(term, which).map(|files| (files.screen, files.styled, files.lines));
+    let before = told(&term, Which::Main).expect("the main screen is always told");
+    assert_eq!((told(&term, Which::Alt), before.2.as_str()), (None, "2\n2 3\n"));
     assert_eq!((term.plain(), term.styled()), (before.0.clone(), before.1.clone()));
     term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen that wraps");
-    assert_eq!(told(&term, false), Some(before));
+    assert_eq!(told(&term, Which::Main), Some(before));
     // The alternate screen is in no text: its lines are counted from its own first row.
-    let alt = told(&term, true).expect("a program has it");
+    let alt = told(&term, Which::Alt).expect("a program has it");
     assert!(alt.0.starts_with("full\nscreen t\n") && alt.0 == term.plain() && alt.1 == term.styled());
     assert_eq!(alt.2, "0\n2 3\n");
     // A resize wraps the main screen anew under the program, and it is told anew: as it is
     // shown when the program leaves.
     term.resize(12, 4, None);
-    let wrapped = told(&term, false).expect("the main screen is always told");
+    let wrapped = told(&term, Which::Main).expect("the main screen is always told");
     assert!(wrapped.2 == "2\n2\n" && wrapped.0.starts_with("red\na line that \nwraps\n"), "{wrapped:?}");
     term.feed(b"\x1b[?1049l");
-    assert_eq!((told(&term, true), told(&term, false), term.plain()), (None, Some(wrapped.clone()), wrapped.0));
+    assert_eq!(
+        (told(&term, Which::Alt), told(&term, Which::Main), term.plain()),
+        (None, Some(wrapped.clone()), wrapped.0)
+    );
 }
 
 #[test]
@@ -845,20 +846,20 @@ fn a_screens_text_alone_is_its_screen_file() {
     // main one back. Wide glyphs come once, and hard-ended rows lose their trailing blanks, wrapped ones do not.
     let mut term = term(8, 4, "a line that wraps\r\n\u{4e16}\u{754c}x   \r\n\x1b[41m  \x1b[m  ");
     let main = Some("hat wrap\ns\n\u{4e16}\u{754c}x\n\n".to_owned());
-    assert_eq!(files::text(&term, false), main);
+    assert_eq!(files::text(&term, Which::Main), main);
     let same = |term: &Term| {
-        for alt in [false, true] {
-            assert_eq!(files::text(term, alt), files::render(term, alt).map(|files| files.screen), "{alt}");
+        for which in [Which::Main, Which::Alt] {
+            assert_eq!(files::text(term, which), files::render(term, which).map(|files| files.screen), "{which:?}");
         }
     };
     same(&term);
     term.feed(b"\x1b[?1049h\x1b[Hfull\r\nscreen, it wraps \xe4\xb8\x96   ");
     same(&term);
     let alt = Some("full\nscreen, \nit wraps\n \u{4e16}\n".to_owned());
-    assert_eq!((files::text(&term, true), files::text(&term, false)), (alt, main));
+    assert_eq!((files::text(&term, Which::Alt), files::text(&term, Which::Main)), (alt, main));
     term.feed(b"\x1b[?1049l");
     same(&term);
-    assert_eq!(files::text(&term, true), None);
+    assert_eq!(files::text(&term, Which::Alt), None);
 }
 
 #[test]
@@ -1713,7 +1714,7 @@ fn what_decides_how_the_next_bytes_act_can_be_read() {
     // The main screen's saved cursor (behind the alternate screen), the alternate one's, the
     // scroll region, the pen, a wrap that waits, and autowrap.
     let mut term = term(10, 6, "\x1b[3;4H\x1b[1m\x1b[?1049h\x1b[2;2H\x1b7\x1b[2;5r\x1b[31m\x1b[1;7Habcd");
-    let (main, alt) = (term.saved(false), term.saved(true));
+    let (main, alt) = (term.saved(Which::Main), term.saved(Which::Alt));
     assert_eq!((main.row, main.col, main.style().is_bold()), (2, 3, true));
     assert_eq!((alt.row, alt.col, alt.style().is_bold()), (1, 1, true));
     assert_eq!(term.margins(), (1, 4));
@@ -1729,7 +1730,10 @@ fn what_decides_how_the_next_bytes_act_can_be_read() {
 fn each_screen_keeps_its_own_saved_cursor_and_keyboard_flags_across_switches() {
     let mut term = term(10, 6, "\x1b[2;3H\x1b7\x1b[>1u\x1b[>3u\x1b[?1047h\x1b[4;5H\x1b7\x1b[>5u\x1b[?1047l");
     let at = |cursor: crate::Cursor| (cursor.row(), cursor.col());
-    assert_eq!((at(term.saved(false)), at(term.saved(true)), term.shown().modes().keys), ((1, 2), (3, 4), 3));
+    assert_eq!(
+        (at(term.saved(Which::Main)), at(term.saved(Which::Alt)), term.shown().modes().keys),
+        ((1, 2), (3, 4), 3)
+    );
     term.feed(b"\x1b[<u\x1b[?1047h");
     assert_eq!(term.shown().modes().keys, 5);
     term.feed(b"\x1b[H\x1b8\x1b[<u");
@@ -2549,12 +2553,13 @@ fn every_cells_link_reads_back_from_the_styled_screen_and_each_row_ends_its_link
 #[test]
 fn a_ctl_line_reads_back_as_it_is_written_and_no_other_is_read() {
     use files::Ctl;
+    let side = |n| core::num::NonZeroU16::new(n).unwrap();
     let colours = Colours { background: Some([1, 2, 3]), ..Colours::default() };
     for ctl in [
         Ctl::Kill(None),
         Ctl::Kill(Some(9)),
-        Ctl::Resize { cols: 80, rows: 24, cell: None },
-        Ctl::Resize { cols: 500, rows: 1, cell: Some(CellPx { w: 9, h: u16::MAX }) },
+        Ctl::Resize { cols: side(80), rows: side(24), cell: None },
+        Ctl::Resize { cols: side(500), rows: side(1), cell: Some(CellPx { w: 9, h: u16::MAX }) },
         Ctl::Colours(colours),
         Ctl::Notify("a b".into()),
     ] {
@@ -2643,7 +2648,7 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     for (cols, rows) in [(10, 5), (12, 4)] {
         let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7");
         r.resize(cols, rows, None);
-        assert!(!r.shown().cursor().waits_to_wrap() && !r.saved(false).waits_to_wrap());
+        assert!(!r.shown().cursor().waits_to_wrap() && !r.saved(Which::Main).waits_to_wrap());
         r.feed(b"Z");
         assert_eq!((r.shown().cell_at(0, 6).unwrap().text, r.shown().cell_at(1, 0).unwrap().text), ("Z", " "));
     }

@@ -927,8 +927,9 @@ impl View {
             // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
             // may have another's, of the same size: it is asked all the same), once each time that is another.
             // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
-            let resize = Ctl::Resize { cols: size.cols, rows: size.rows, cell };
-            if size.cols > 0 && size.rows > 0 && pane.asked.as_ref() != Some(&resize) {
+            let side = std::num::NonZeroU16::new;
+            let resize = side(size.cols).zip(side(size.rows)).map(|(cols, rows)| Ctl::Resize { cols, rows, cell });
+            if let Some(resize) = resize.filter(|resize| pane.asked.as_ref() != Some(resize)) {
                 if order(&directory, &resize) {
                     pane.asked = Some(resize);
                 } else if held {
@@ -1350,7 +1351,8 @@ mod tests {
         fn snap(p: &Pane, col: usize) -> (Seen, &str, &str, Option<&str>) {
             (p.seen, &p.state, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
         }
-        let asked = Some(Ctl::Resize { cols: 80, rows: 24, cell: None });
+        let side = |n| std::num::NonZeroU16::new(n).unwrap();
+        let asked = Some(Ctl::Resize { cols: side(80), rows: side(24), cell: None });
         let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
         // Absent generation commits seen = Read(None); bad `size` rows fall back to SIZE_MAX.
         put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);

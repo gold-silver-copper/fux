@@ -631,9 +631,9 @@ struct Buffer {
     keys: (u8, Vec<u8>),
 }
 
-/// Which screen is shown.
-#[derive(Clone, Copy, PartialEq)]
-enum Which {
+/// Which screen: the main one, or the alternate one a program may have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Which {
     Main,
     Alt,
 }
@@ -786,6 +786,11 @@ impl Screen {
         self.which == Which::Alt
     }
 
+    /// Which screen is shown.
+    pub fn which(&self) -> Which {
+        self.which
+    }
+
     pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
         let row = self.buffer().grid.get(row)?;
         Some((0..row.cells().len()).filter_map(move |col| row.linked(col, Some(&self.links))))
@@ -906,10 +911,10 @@ impl Term {
         &self.screen
     }
 
-    /// The cursor saved on the main screen, or (`alt`) on the alternate one (DECSC; on the
-    /// main screen also mode 1049, which brings it back as it leaves the alternate one).
-    pub fn saved(&self, alt: bool) -> Cursor {
-        if alt { self.screen.alt.saved } else { self.screen.main.saved }
+    /// The cursor saved on a screen (DECSC; on the main one also mode 1049, which brings it back
+    /// as it leaves the alternate one).
+    pub fn saved(&self, which: Which) -> Cursor {
+        if which == Which::Alt { self.screen.alt.saved } else { self.screen.main.saved }
     }
 
     /// The scroll region: its first and last rows, from 0 (DECSTBM).
