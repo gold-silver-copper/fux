@@ -6,8 +6,8 @@
 use crate::grid::{Cell, Grid, Row};
 use crate::width::Joiner;
 use crate::{
-    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
-    Slot, Style, Term, URI_MAX, colour, with_next,
+    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, PROTECTED, Palette,
+    SIZE_MAX, Screen, Slot, Style, Term, URI_MAX, colour, with_next,
 };
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -320,11 +320,11 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     };
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell::blank(plain).with_style(Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain });
-    // (An underline with no colour of its own has the text's.)
+    // (An underline with no colour of its own has the text's; a cell's protection is not told.)
     let look = |cell: &Cell| {
-        let Style { fg, bg, ul, .. } = cell.style;
+        let Style { fg, bg, ul, flags, .. } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
-        cell.with_style(Style { fg, bg, ul, ..cell.style })
+        cell.with_style(Style { fg, bg, ul, flags: flags & !PROTECTED, ..cell.style })
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = cells.last().filter(|_| goes_on && row.gap());

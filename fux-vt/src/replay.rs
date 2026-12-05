@@ -2,18 +2,19 @@
 
 use crate::grid::{Cell, Row};
 use crate::width::{Joiner, spread, width};
-use crate::{Cursor, CursorShape, Links, Modes, MouseMode, Style, Term, Which, with_next};
+use crate::{Cursor, CursorShape, Guard, Links, Modes, MouseMode, PROTECTED, Style, Term, Which, with_next};
 use std::fmt::Write as _;
 
 /// What brings a terminal in any state to the one a replay goes on from, leaving what belongs to its user and
 /// what fux-vt does not keep (scrollback, colours, keyboard flags, the tab stops past the edge, titles,
 /// modifyOtherKeys, DECSCNM, the cursor's colour…) as they are: a sequence or string cut off ends (CAN, then ST
-/// for a terminal that keeps CAN in a string), as does a link (OSC 8); what follows is shown at once, at the end
+/// for a terminal that keeps CAN in a string), as does a link (OSC 8); the protection is DEC's, so that an erase
+/// takes what is protected (DECSCA); what follows is shown at once, at the end
 /// (synchronized output); the alternate screen is cleared, its keyboard flags on top set to none (kitty and foot
 /// keep them for the next program there) and left (1049, which every terminal with that screen knows; Alacritty
-/// not 47); the modes, scroll region, cursor's shape and character sets as a reset leaves them.
-const PRELUDE_HEAD: &str = "\x18\x1b\\\x1b]8;;\x1b\\\x1b[?2026h\x1b[?1049h\x1b[m\x1b[2J\x1b[=0;1u\x1b[?1049l";
-const PRELUDE_TAIL: &str = "\x1b[?6l\x1b[?69l\x1b[r\x1b[4l\
+/// not 47); the modes, scroll region, DECSACE, cursor's shape and character sets as a reset leaves them.
+const PRELUDE_HEAD: &str = "\x18\x1b\\\x1b]8;;\x1b\\\x1b[0\"q\x1b[?2026h\x1b[?1049h\x1b[m\x1b[2J\x1b[=0;1u\x1b[?1049l";
+const PRELUDE_TAIL: &str = "\x1b[?6l\x1b[?69l\x1b[r\x1b[4l\x1b[*x\
     \x1b[?7h\x1b[?25h\x1b[0 q\x1b(B\x1b)B\x0f\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l";
 
 impl Term {
@@ -24,9 +25,9 @@ impl Term {
     /// saved cursor (DECSC) and its keyboard flags (assigned to the entry on top of its stack, then those pushed
     /// aside pushed); each tab stop left of the right edge, set or cleared; the colours the program set (OSC 4, 10,
     /// 11); the title and the icon's name the program set, empty too; the scroll region; the cursor (origin mode,
-    /// place, pen, character sets); the modes; synchronized output ended, but if the program has it on; the
-    /// link (OSC 8) open, if one is, so that what is printed next is part of it. A cell's link is told around
-    /// it, each ended at its row's end. A row the
+    /// place, pen and its protection, DEC's or ISO's, character sets); DECSACE; the modes; synchronized output
+    /// ended, but if the program has it on; the link (OSC 8) open, if one is, so that what is printed next is part
+    /// of it. A cell's link is told around it, each ended at its row's end, and its protection before it. A row the
     /// text wraps into is told by wrapping into it, a cursor that waits to wrap by printing its row's last character
     /// again, as a program does; after a cell that is not one ASCII character the next is put by its column (CHA),
     /// in case a terminal measures it otherwise, and a row the next does not go on from is erased past its last cell
@@ -47,7 +48,9 @@ impl Term {
     /// stack cannot be emptied (a program's `CSI 23 t` may bring back one the terminal had); modes 2048 and 2031, as
     /// the reports a program asked for are its holder's to send; the outer colours told (`Term::tell_colours`), the
     /// terminal's own. With the main screen shown, the alternate one (xterm clears it as it leaves it and tmux drops
-    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: a cursor in origin mode
+    /// it) with its saved cursor and keyboard flags (those on top are none). Told otherwise: no protection asked
+    /// for since a reset, with a cell, the pen or a saved cursor told protected, as DEC's (only a reset makes it
+    /// none); a cursor in origin mode
     /// above the scroll region (only DECRC puts one there, and the saved cursor it would come from is wanted for its
     /// own) at the region's top; one below it (no move reaches it on every terminal) as the terminal's DECRC brings it
     /// back if the saved cursor is on its row (xterm: at the region's bottom), then moved by columns (Alacritty's CHA
@@ -68,6 +71,9 @@ impl Term {
         let mut out = String::from(PRELUDE_HEAD);
         out.push_str(if self.level4 { "\x1b[64;1\"p" } else { "\x1b[63;1\"p" });
         out.push_str(PRELUDE_TAIL);
+        if self.extent != 0 {
+            let _ = write!(out, "\x1b[{}*x", self.extent);
+        }
         let (shown, margins, h_margins) = (self.screen.which, self.margins(), self.h_margins());
         let (cursor, buffer) = (self.screen.cursor, self.screen.buffer());
         let (grid, full) = (&buffer.grid, (0, buffer.grid.len().saturating_sub(1)));
@@ -111,6 +117,9 @@ impl Term {
                 // (On the main screen too, where kitty keeps its own; its cursor as saved.)
                 self.tab_stops(&mut out);
                 out.push_str("\x1b8\x1b[?1049h");
+                if self.screen.main.saved.style.flags & PROTECTED != 0 {
+                    out.push_str("\x1b[0\"q");
+                }
             }
             let grid = &buffer.grid;
             save_cursor(buffer.saved, (grid.len(), grid.cols()), self.level4, &mut out);
@@ -154,6 +163,21 @@ impl Term {
             &self.screen.links,
             &mut out,
         );
+        // The pen's protection, and whose it is: ISO's (SPA, then EPA if the pen has none) or DEC's; none asked for
+        // since a reset is DEC's if anything told is protected (as no sequence but a reset makes it so).
+        let buffers =
+            [Some(&self.screen.main), (shown == Which::Alt).then_some(&self.screen.alt)].into_iter().flatten();
+        let styles = buffers.flat_map(|buffer| buffer.grid.iter().flat_map(Row::cells).map(|cell| cell.style));
+        let saved = [self.screen.main.saved.style, self.screen.alt.saved.style]
+            .into_iter()
+            .take(1 + usize::from(shown == Which::Alt));
+        let told = styles.chain(saved).chain([cursor.style]).any(|style| style.flags & PROTECTED != 0);
+        let protected = cursor.style.flags & PROTECTED != 0;
+        let _ = match self.guard {
+            Guard::Iso => write!(out, "\x1bV{}", if protected { "" } else { "\x1bW" }),
+            Guard::Off if !told => Ok(()),
+            _ => write!(out, "\x1b[{}\"q", u8::from(protected)),
+        };
         if temp_lr {
             out.push_str("\x1b[?69l");
             if self.screen.declrmm {
@@ -212,7 +236,8 @@ impl Term {
             let end = used(row.cells()).min(cols);
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
-            let odd = print(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
+            let odd =
+                print::<false>(row, end, cols.min(row.cells().len()), &mut Joiner::default(), style, links, &mut out);
             if end < cols {
                 pen(style, Style::default(), &mut out);
                 if odd {
@@ -350,7 +375,7 @@ fn paint(grid: &[Row], wait: Option<usize>, links: &Links, out: &mut String) {
         let used = if goes_on { cells.len().saturating_sub(usize::from(gap)) } else { used(cells) };
         // (Wrapped into, a row has a character at least.)
         let end = used.max(usize::from(wrapped));
-        if print(row, end, row.cells().len(), &mut joiner, &mut style, links, out)
+        if print::<true>(row, end, row.cells().len(), &mut joiner, &mut style, links, out)
             && !goes_on
             && end < row.cells().len()
         {
@@ -362,6 +387,7 @@ fn paint(grid: &[Row], wait: Option<usize>, links: &Links, out: &mut String) {
             let _ = write!(out, "\x1b[{}G\x1b[X", row.cells().len());
         }
     }
+    protect(&mut style, Style::default(), out);
 }
 
 /// How many of `cells` are up to the last that is not a blank of the default pen.
@@ -369,19 +395,28 @@ fn used(cells: &[Cell]) -> usize {
     cells.iter().rposition(|cell| *cell != Cell::blank(Style::default())).map_or(0, |last| last + 1)
 }
 
-/// The pen `to`, if `style` is not it already.
+/// The pen's looks `to`, if `style` does not have them already (its protection stays as it was: `protect`).
 fn pen(style: &mut Style, to: Style, out: &mut String) {
+    let to = Style { flags: (to.flags & !PROTECTED) | (style.flags & PROTECTED), ..to };
     if std::mem::replace(style, to) != to {
         to.sgr(out);
+    }
+}
+
+/// The pen's protection `to`'s (DECSCA), if `style` does not have it already.
+fn protect(style: &mut Style, to: Style, out: &mut String) {
+    if (style.flags ^ to.flags) & PROTECTED != 0 {
+        style.flags ^= PROTECTED;
+        let _ = write!(out, "\x1b[{}\"q", u8::from(to.flags & PROTECTED != 0));
     }
 }
 
 /// Prints the cells of `row` before column `end`, from where the cursor is, in their pens and links, the row's
 /// edge (where a cluster drawn past it is told by its first character) at column `edge`: after a cell that is
 /// not one ASCII character the next is put by its column (CHA), and U+200B keeps apart two characters that
-/// would read as one where they are kept as one (`joiner` has those printed before). Whether the last is not
-/// one ASCII character.
-fn print(
+/// would read as one where they are kept as one (`joiner` has those printed before); with `PROTECT`, each cell's
+/// protection (`protect`). Whether the last is not one ASCII character.
+fn print<const PROTECT: bool>(
     row: &Row,
     end: usize,
     edge: usize,
@@ -397,6 +432,9 @@ fn print(
         }
         if std::mem::replace(&mut link, cell.link) != cell.link {
             links.tell(link, out);
+        }
+        if PROTECT {
+            protect(style, cell.style, out);
         }
         pen(style, cell.style, out);
         let text = told(row.str(cell), edge.saturating_sub(x));
@@ -428,7 +466,9 @@ fn save_cursor(cursor: Cursor, (rows, cols): (usize, usize), level4: bool, out: 
     }
     cursor.style.sgr(out);
     let ([g0, g1], set) = (cursor.graphics.map(|graphics| if graphics { '0' } else { 'B' }), cursor.shift);
-    let _ = write!(out, "\x1b({g0}\x1b){g1}{}\x1b7", if set { '\x0e' } else { '\x0f' });
+    let protected = cursor.style.flags & PROTECTED != 0;
+    let _ = write!(out, "\x1b({g0}\x1b){g1}{}", if set { '\x0e' } else { '\x0f' });
+    out.push_str(if protected { "\x1b[1\"q\x1b7\x1b[0\"q" } else { "\x1b7" });
     if interior {
         out.push_str("\x1b[?69l");
     }
@@ -477,6 +517,7 @@ fn place(
             joiner.apart(before.map(|cell| cells.str(cell)).unwrap_or_default());
             let joins = joiner.apart(cells.str(cell));
             out.push_str(if tail { "\x08" } else { "" });
+            out.push_str(if cell.is_protected() { "\x1b[1\"q" } else { "" });
             cell.style.sgr(out);
             let link = cell.link;
             if link != 0 {

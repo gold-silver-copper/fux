@@ -5,8 +5,9 @@
 
 use crate::replay::told;
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
-    MarkKind, Out, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, Cursor, DIM, Frame, Guard, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark,
+    MarkKind, Out, PROTECTED, REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files,
+    with_next,
 };
 
 impl Term {
@@ -542,8 +543,8 @@ fn what_fux_is_and_can_do_is_answered_under_its_own_name_and_no_more() {
     assert_eq!(said("\x1b[2;3;4;7m\x1bP$qm\x1b\\"), "\x1bP1$r0;4;7;2;3m\x1b\\");
     assert!(term(20, 5, "\x1b[2;3;4;7mx").styled().starts_with("\x1b[0;4;7;2;3mx"));
     assert_eq!(
-        said("\x1b[2;4r\x1b[5 q\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\\x1bP$q\"q\x1b\\"),
-        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1;20s\x1b\\\x1bP0$r\x1b\\"
+        said("\x1b[2;4r\x1b[5 q\x1b[2*x\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qs\x1b\\\x1bP$q*x\x1b\\\x1bP$q\"p\x1b\\"),
+        "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1;20s\x1b\\\x1bP1$r2*x\x1b\\\x1bP0$r\x1b\\"
     );
     // However many names are asked for, each is answered by itself (the last here is no name),
     // until 16 KiB of answers wait, as for every answer: the rest are dropped, and that is said.
@@ -2154,7 +2155,8 @@ const BITS: &str = "a|hello, world|0123456789abcdefghijklmnopq|\x1b[99G\x08\x08a
         \x1b]4;1;#aabbcc\x07|\x1b]10;#112233\x07|\x1b]11;#445566\x07|\x1b]104;1\x07|\x1b]110\x07|\
         \x1b]0;a title\x07|\x1b]2;t2\x1b\\|\x1b]1;i1\x07|\x1b[22t|\x1b[23t|\x1b[?1h|\x1b=|\x1b>|\x1b[?1002h|\
         \x1b[?1000h|\x1b[?9h|\x1b[?1003l|\x1b[?1006h|\x1b[?2004h|\x1b[?1004h|\x1b[?25l|\x1b[?25h|\x1b[?2026h|\
-        \x1b[?2026l|\x1b[!p|\x1b[63;1\"p|\x1b[64;1\"p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\";
+        \x1b[?2026l|\x1b[!p|\x1b[63;1\"p|\x1b[64;1\"p|\x1b#8|\x1b[31;1m|\x1b[4:3;58:2::1:2:3m|\x1b[44m|\x1b[m|\x1bc|\x1b]2;|\x1b]1;\x07|\x1b]2;cut|\x1b[|\x1b]8;;http://a\x1b\\|\x1b]8;id=x;file:///b\x07|\x1b]8;;\x1b\\|\
+        \x1b[1\"q|\x1b[\"q|\x1bV|\x1bW|\x1b[?J|\x1b[?1K|\x1b[2*x|\x1b[1;2;2;4${|\x1b[88;2;2;3;5$x|\x1b[2;1;3;4;;1;3$v|\x1b[1;1;2;3;1;7$r|\x1b[1;2;2;5;0$t";
 
 #[test]
 fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
@@ -2214,6 +2216,13 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
         if live_wide && !restored_waits {
             live.wrap = false;
         }
+        // (Told otherwise: no protection asked for since a reset, while something told is protected, as DEC's.)
+        let shown = [Some(&screen.main), alt.then_some(&screen.alt)].into_iter().flatten();
+        let cells = shown.flat_map(|buffer| {
+            buffer.grid.iter().flat_map(Row::cells).map(|cell| cell.style).chain([buffer.saved.style])
+        });
+        let protected = cells.chain([live.style]).any(|style| style.flags & PROTECTED != 0);
+        let guard = if term.guard == Guard::Off && protected { Guard::Dec } else { term.guard };
         let alt_grid = [(&screen.main, Which::Main), (&screen.alt, Which::Alt)];
         let grids = alt_grid.map(|(buffer, which)| {
             let grid = &buffer.grid;
@@ -2228,9 +2237,10 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
                 let cols = row.cells().len();
                 let cells = (0..cols).filter_map(|x| row.linked(x, Some(&screen.links))).enumerate();
                 let cell = |(x, c): (usize, CellRef)| {
-                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from))
+                    let protected = row.cells().get(x).is_some_and(Cell::is_protected);
+                    (told(c.text, cols - x).into(), c.width, c.style, c.link.map(String::from), protected)
                 };
-                let cells: Vec<(String, _, _, _)> = cells.map(cell).collect();
+                let cells: Vec<(String, _, _, _, _)> = cells.map(cell).collect();
                 (cells, row.continues() && y > 0, row.gap() && goes_on && wide && !waits(y))
             });
             // (Not told: the alternate screen, with its saved cursor, while the main one is shown.)
@@ -2260,6 +2270,7 @@ fn a_terminal_fed_the_replay_of_another_is_in_its_state_whatever_it_was_in() {
             titles,
             keys.to_vec(),
             link,
+            (guard, term.extent),
         );
         (grids, cursor(live), modes, more, tabs, colours)
     };
@@ -3057,4 +3068,64 @@ fn decxcpr_and_cpr_report_origin_relative_coordinates_with_margins() {
     assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[2;3R\x1b[?2;3;1R\x1bP1$r3;8s\x1b\\");
     t.feed(b"\x1b[?6l\x1b[3;5H\x1b[6n\x1b[?6n");
     assert_eq!(String::from_utf8(t.take(0).reply).unwrap(), "\x1b[3;5R\x1b[?3;5;1R");
+}
+
+#[test]
+fn protection_is_kept_by_the_erases_its_kind_names_and_is_never_shown() {
+    // DEC's (DECSCA 1) outlives SGR 0 and DECSC/DECRC and is kept by DECSED, DECSEL and DECSERA; ED, EL and ECH
+    // erase it (xterm's do_erase_display lifts DEC's for them). After DECSTR none is asked for: DECSEL takes all.
+    let mut t = term(
+        6,
+        2,
+        "\x1b[1\"qa\x1b[mb\x1b[0\"qc\x1b[?2J\x1b[1;1;1;6${\x1b[1\"q\x1b7\x1b[0\"q\x1b8\x1b[2;1He\x1b[2;2H\x1b[?J",
+    );
+    assert_eq!(t.plain(), "ab\ne\n");
+    t.feed(b"\x1b[2J\x1b[1;1H\x1b[1\"qab\x1b[!p\x1b[?2K");
+    assert_eq!(t.plain(), "\n\n");
+    // So after an erase of the whole screen that kept nothing (util.c:2478), till DECSCA or SPA asks again.
+    t.feed(b"\x1b[1\"q\x1b[?2Jx\x1b[?2K\x1b[1\"qy\x1b[?2K");
+    assert_eq!(t.plain(), "   y\n\n");
+    t.feed(b"\x1b[0\"q\x1b[2J");
+    // ISO's (SPA, EPA) is kept by ED, EL and ECH (ECMA-48, ERM reset) and DECSED (xterm's known bug), not DECSERA.
+    t.feed(b"\x1b[1;1H\x1bVx\x1bWy\x1b[1;1H\x1b[K\x1b[2X\x1b[J\x1b[?J\x1bV\x1bP$q\"q\x1b\\\x1bW");
+    assert_eq!((t.plain(), &t.take(0).reply[..]), ("x\n\n".into(), &b"\x1bP1$r0\"q\x1b\\"[..]));
+    t.feed(b"\x1b[1;1;1;1${");
+    assert_eq!(t.plain(), "\n\n");
+    // It is no look: neither a cell's looks nor the pane's files tell it.
+    let shown = term(4, 1, "\x1b[1\"q\x1b[1mx");
+    assert_eq!(shown.shown().cell_at(0, 0).unwrap().style, Style { flags: BOLD, ..Style::default() });
+    assert_eq!(shown.styled(), term(4, 1, "\x1b[1mx").styled());
+}
+
+#[test]
+fn a_rectangle_cutting_a_wide_character_leaves_no_half_and_a_copy_carries_text_looks_and_protection() {
+    // DECERA over the second half of 日 erases it whole (xterm's ScrnFillRectangle); DECCRA copies a cluster and a
+    // protected x, onto itself too (read before written), and a half cut at the source's edge lands as a blank.
+    let mut t = term(8, 3, "日本e\u{301}\x1b[1\"qx\x1b[0\"q\x1b[1;2;1;2$z");
+    t.feed(b"\x1b[1;3;1;6;1;2;1$v\x1b[1;4;1;6;;3;1$v\x1b[1;3;1;6;;1;4$v");
+    assert_eq!((t.plain(), t.lines().2), ("   本e\u{301}x\n本e\u{301}x\n e\u{301}x\n".into(), true));
+    t.feed(b"\x1b[?2J");
+    assert_eq!(t.plain(), "      x\n   x\n  x\n");
+    // DECERA and DECFRA write in the pen's looks, the cell's colours kept unless the pen has one (ScrnFillRectangle).
+    let erased =
+        |pen: &str| term(2, 1, &format!("\x1b[41mab\x1b[m{pen}\x1b[1;1;1;1$z")).shown().cell_at(0, 0).unwrap().style;
+    assert_eq!(erased("\x1b[1m"), Style { bg: crate::Color::Indexed(1), flags: BOLD, ..Style::default() });
+    assert_eq!(erased("\x1b[32m"), Style { fg: crate::Color::Indexed(2), ..Style::default() });
+}
+
+#[test]
+fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
+    let bold = |t: &Term| {
+        let row = |y| (0..4).map(move |x| if t.shown().cell_at(y, x).unwrap().style.is_bold() { 'B' } else { '.' });
+        (0..3).map(|y| row(y).collect::<String>()).collect::<Vec<_>>().join("/")
+    };
+    // A stream (DECSACE 0) runs from the first corner to the second across rows' ends, past a cell with nothing in it;
+    // a rectangle (DECSACE 2) is its corners' columns, every cell in it.
+    let mut t = term(4, 3, "abcd\r\nefgh\r\nij\x1b[1;2;3;3;1$r");
+    assert_eq!(bold(&t), ".BBB/BBBB/BB..");
+    t.feed(b"\x1b[2*x\x1b[1;2;3;3;1$t");
+    assert_eq!(bold(&t), "...B/B..B/B.B.");
+    // Either half of a wide character restyles both.
+    let wide = term(4, 1, "日x\x1b[1;2;1;2;7$r");
+    assert!((0..2).all(|x| wide.shown().cell_at(0, x).unwrap().style.is_reverse()));
 }

@@ -1,51 +1,6 @@
 # esctest2's tests that fux-vt does not pass: NAME<TAB>OUTCOME<TAB>REASON (see README.md).
 # tools/esctest/run.py fails when any test's outcome differs from this file, either way.
 
-# Rectangular area operations (DEC STD 070 5.12.1).
-DECCRATests.test_DECCRA_defaultValuesInDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_defaultValuesInSource	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_destinationPartiallyOffscreen	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_nonOverlappingSourceAndDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_overlappingSourceAndDest	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECCRATests.test_DECCRA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECERATests.test_DECERA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECERATests.test_DECERA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECERATests.test_DECERA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECERATests.test_DECERA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECERATests.test_DECERA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECFRATests.test_DECFRA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECFRATests.test_DECFRA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECFRATests.test_DECFRA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECFRATests.test_DECFRA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECFRATests.test_DECFRA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECSERATests.test_DECSERA_basic	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECSERATests.test_DECSERA_defaultArgs	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECSERATests.test_DECSERA_ignoresMargins	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECSERATests.test_DECSERA_overlyLargeSourceClippedToScreenSize	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-DECSERATests.test_DECSERA_respectsOriginMode	fail	not implemented: rectangular area operations (DECCRA, DECFRA, DECERA, DECSERA; DEC STD 070 5.12.1)
-
-# Protection: DEC's (DECSCA with DECSED/DECSEL/DECSERA) and ISO's (SPA/EPA with ED/EL/ECH, ECMA-48 7.2.4 ERM).
-DECRQSSTests.test_DECRQSS_DECSCA	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_0_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_0_WithScrollRegion_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_1_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_1_WithScrollRegion_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_2_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_2_WithScrollRegion_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_DECSCA_2	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSEDTests.test_DECSED_Default_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSELTests.test_DECSEL_0_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSELTests.test_DECSEL_1_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSELTests.test_DECSEL_2_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSELTests.test_DECSEL_Default_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSELTests.test_DECSEL_IgnoresScrollRegion_Protection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-DECSERATests.test_DECSERA_doesNotRespectISOProtect	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-ECHTests.test_ECH_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-EDTests.test_ED_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-ELTests.test_EL_respectsISOProtection	fail	not implemented: protected characters (DECSCA, DECSED, DECSEL, DEC STD 070 5-166; SPA/EPA, ECMA-48 8.3.129, 8.3.46)
-
 # Reverse wraparound: xterm's modes 45 and 1045.
 BSTests.test_BS_AfterNoWrappedInlines	fail	xterm-only: reverse wraparound (modes 45 and 1045)
 BSTests.test_BS_AfterOneWrappedInline	fail	xterm-only: reverse wraparound (modes 45 and 1045)
@@ -74,7 +29,6 @@ DECRQMTests.test_DECRQM_DEC_DECSCLM	fail	not implemented: the mode DECSCLM (DECR
 DECRQMTests.test_DECRQM_DEC_DECSCNM	fail	not implemented: the mode DECSCNM (DECRQM answers 0, not recognized)
 
 # DECRQSS of a setting fux-vt does not keep: it answers 0 (not valid).
-DECRQSSTests.test_DECRQSS_DECSACE	fail	not implemented: DECSACE, so DECRQSS does not know it
 DECRQSSTests.test_DECRQSS_DECSASD	fail	not implemented: DECSASD, so DECRQSS does not know it
 DECRQSSTests.test_DECRQSS_DECSCL	fail	not implemented: DECSCL, so DECRQSS does not know it
 DECRQSSTests.test_DECRQSS_DECSLPP	fail	departure: lines per page (DECSLPP, DEC STD 070 5-75): a pane is as tall as its viewer makes it
@@ -179,8 +133,8 @@ XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroHeight	fail	xterm-only: windo
 XtermWinopsTests.test_XtermWinops_ResizePixels_ZeroWidth	fail	xterm-only: window operations (XTWINOPS, CSI t: resize, move, iconify, title stack and reports)
 
 # esctest's expectations of xterm's own bugs.
-DECSEDTests.test_DECSED_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
-DECSELTests.test_DECSEL_doesNotRespectISOProtect	fail	esctest: expects xterm's known bug (its DECSED and DECSEL respect ISO protection); fux-vt has no protection, so it does not show the bug and esctest fails it
+DECSEDTests.test_DECSED_doesNotRespectISOProtect	knownbug	esctest: xterm's known bug, which fux-vt shows too: its DECSED and DECSEL respect ISO protection (util.c:2405-2466 lifts DEC's alone); DEC STD 070 has no ISO protection, so xterm decides
+DECSELTests.test_DECSEL_doesNotRespectISOProtect	knownbug	esctest: xterm's known bug, which fux-vt shows too: its DECSED and DECSEL respect ISO protection (util.c:2405-2466 lifts DEC's alone); DEC STD 070 has no ISO protection, so xterm decides
 
 # esctest's own known xterm bugs: esctest expects them of xterm and reports "fails as expected".
 APCTests.test_APC_8bit	knownbug	esctest: Terminal "xterm" requires option "disableWideChars" for this test to pass.

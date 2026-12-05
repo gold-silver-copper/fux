@@ -2,7 +2,7 @@
 //! beyond its cells; and the rows that scroll.
 
 use crate::width::width;
-use crate::{Links, Style};
+use crate::{Links, PROTECTED, Style};
 use std::ops::{Deref, Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
@@ -78,8 +78,18 @@ impl Cell {
     }
 
     /// A space in `style`, of no link.
-    fn space(style: Style) -> Cell {
-        Cell { glyph: Glyph::Narrow(Text::char(' ')), style, link: 0 }
+    pub fn space(style: Style) -> Cell {
+        Cell::narrow(' ', (style, 0))
+    }
+
+    /// The character `c`, one column wide, in `style` and link `link`.
+    pub fn narrow(c: char, (style, link): (Style, u16)) -> Cell {
+        Cell { glyph: Glyph::Narrow(Text::char(c)), style, link }
+    }
+
+    /// It is protected from a selective erase (DECSCA 1, or SPA).
+    pub fn is_protected(&self) -> bool {
+        self.style.flags & PROTECTED != 0
     }
 
     /// The same, in `style`.
@@ -207,7 +217,7 @@ impl Row {
         Some(CellRef {
             text: self.str(cell),
             width,
-            style: cell.style,
+            style: Style { flags: cell.style.flags & !PROTECTED, ..cell.style },
             link: links.and_then(|links| links.get(cell.link)),
         })
     }
@@ -361,6 +371,18 @@ impl Row {
         grew
     }
 
+    /// Writes `cell` at `col`, its text being `text` (a blank of its looks if the row has no room for that).
+    fn set(&mut self, col: usize, cell: Cell, text: &str) {
+        let glyph = match cell.glyph {
+            Glyph::WideTail => Some(Glyph::WideTail),
+            Glyph::Narrow(_) => self.keep(col, text).map(Glyph::Narrow),
+            Glyph::Wide(_) => self.keep(col, text).map(Glyph::Wide),
+        };
+        if let Some(at) = self.cells.get_mut(col) {
+            *at = glyph.map_or(Cell::space(cell.style), |glyph| Cell { glyph, ..cell });
+        }
+    }
+
     /// Repairs it after cells moved: half of a wide character becomes a blank of its looks (no link).
     fn tidy(&mut self) {
         let mut lead = false;
@@ -420,6 +442,48 @@ impl Grid {
     pub fn fill(&mut self, row: usize, cells: Range<usize>, cell: Cell) {
         if let Some(row) = self.rows.get_mut(row) {
             row.fill(cells, cell.style);
+        }
+    }
+
+    /// `f` on each of cells `cells` of row `row`; then half of a wide character left is a blank, and a gap there is
+    /// none. Whether the row goes on from the one above stays as it was.
+    pub fn each(&mut self, row: usize, cells: Range<usize>, f: impl FnMut(&mut Cell)) {
+        if let Some(row) = self.rows.get_mut(row) {
+            row.cells.get_mut(cells.clone()).into_iter().flatten().for_each(f);
+            row.gaps.retain(|gap| !cells.contains(gap));
+            row.tidy();
+        }
+    }
+
+    /// Copies the cells of rows `rows` and columns `cols` to those from `to` on (DECCRA), as far as `end` (the last
+    /// row and column it may write), with their text, looks, protection and links: all taken first, so that a copy
+    /// over itself copies what was there. Half of a wide character, cut at an edge, is a blank (`Grid::each`).
+    pub fn copy(
+        &mut self,
+        rows: RangeInclusive<usize>,
+        cols: RangeInclusive<usize>,
+        to: (usize, usize),
+        end: (usize, usize),
+    ) {
+        let (mut text, mut taken) = (String::new(), Vec::new());
+        for row in self.rows.get(rows).into_iter().flatten() {
+            for cell in row.cells.get(cols.clone()).into_iter().flatten() {
+                let at = text.len();
+                text.push_str(row.str(cell));
+                taken.push((*cell, at..text.len()));
+            }
+        }
+        let wide = cols.end().saturating_sub(*cols.start()) + 1;
+        let high = taken.len() / wide;
+        for (i, (cell, at)) in taken.into_iter().enumerate() {
+            let (y, x) = (to.0 + i / wide, to.1 + i % wide);
+            if let Some(row) = self.rows.get_mut(y).filter(|_| y <= end.0 && x <= end.1) {
+                row.set(x, cell, text.get(at).unwrap_or_default());
+            }
+        }
+        let last = end.1.min(to.1 + wide - 1);
+        for y in to.0..=end.0.min(to.0 + high.saturating_sub(1)) {
+            self.each(y, to.1..last + 1, |_| {});
         }
     }
 
