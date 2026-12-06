@@ -1,7 +1,7 @@
 //! Properties of the emulator. None of them
 //! fixes what a screen looks like beyond what its program asked for.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::string_slice, clippy::panic)]
 
 use crate::{
     BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
@@ -1645,10 +1645,10 @@ fn in_memory_vt_api_for_external_consumers() {
     assert_eq!(
         marks,
         vec![
-            Mark { line: 1, byte: 0, kind: MarkKind::Prompt, exit: None },
-            Mark { line: 1, byte: 2, kind: MarkKind::Command, exit: None },
-            Mark { line: 1, byte: 4, kind: MarkKind::Output, exit: None },
-            Mark { line: 3, byte: 0, kind: MarkKind::End, exit: Some(7) },
+            Mark { line: 1, byte: 0, kind: MarkKind::Prompt },
+            Mark { line: 1, byte: 2, kind: MarkKind::Command },
+            Mark { line: 1, byte: 4, kind: MarkKind::Output },
+            Mark { line: 3, byte: 0, kind: MarkKind::End(Some(7)) },
         ]
     );
 
@@ -2675,7 +2675,7 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
     assert!(t.lines().2, "no orphan wide halves after SU in margins");
     assert_eq!(t.shown().cell_at(0, 3).unwrap().text, "e\u{301}");
     assert_eq!(t.shown().cell_at(1, 8).unwrap().text, "a");
-    assert!(matches!(t.marks.as_slice(), [(crate::At::Screen(0, 3), MarkKind::Prompt, None)]));
+    assert!(matches!(t.marks.as_slice(), [(crate::At::Screen(0, 3), MarkKind::Prompt)]));
     // SU inside margins keeps the cluster join for a cell outside the margin rectangle.
     let outside = term(10, 4, "\x1b[?69h\x1b[1;4s\x1b[1;8He\x1b[S\u{0301}");
     assert_eq!(outside.shown().cell_at(0, 7).unwrap().text, "e\u{0301}");
@@ -2684,7 +2684,7 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
     assert!(cont.shown().row_wraps(4), "row below vertical region keeps continues");
     // A mark scrolled off the bottom inside margins is parked past the last column, as full width does.
     let parked = term(10, 4, "\x1b[3;2H\x1b]133;A\x07\x1b[?69h\x1b[1;4s\x1b[1;3r\x1b[T");
-    assert!(matches!(parked.marks.as_slice(), [(crate::At::Screen(2, 10), MarkKind::Prompt, None)]));
+    assert!(matches!(parked.marks.as_slice(), [(crate::At::Screen(2, 10), MarkKind::Prompt)]));
     // Full-height scrolling with narrowed left/right margins sends nothing to history.
     let mut h = term(8, 3, "\x1b[?69h\x1b[2;5s\x1b[1;2Ha\r\nb\r\nc\r\nd\r\ne");
     assert!(h.take(0).history.is_empty());

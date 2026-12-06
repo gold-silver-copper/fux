@@ -1,6 +1,6 @@
 //! Properties of the key names beside the emulator they agree with.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::string_slice, clippy::panic)]
 
 use crate::keys::{Answer, Event, Input, Phase, Read, Report, read};
 use crate::term::{CellPx, Slot, Term, Which, files};
@@ -830,7 +830,7 @@ mod input_prop {
                             Ok(0) => panic!("unexpected EOF draining pane FIFO"),
                             Ok(k) => pane.extend_from_slice(&buf[..k]),
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                             Err(err) => panic!("fifo drain failed: {err}"),
                         }
                     }
