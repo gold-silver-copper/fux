@@ -608,11 +608,7 @@ impl Grid {
         }
         if !source.text.is_empty() {
             // Scrub foreign cluster offsets before `put` can compact `row.text`.
-            for cell in row.cells.get_mut(cols.clone()).into_iter().flatten() {
-                if cell.is_cluster() {
-                    *cell = Cell::blank(blank.style);
-                }
-            }
+            into.iter_mut().filter(|c| c.is_cluster()).for_each(|c| *c = Cell::blank(blank.style));
             for x in cols.clone() {
                 let Some(&cell) = source.cells.get(x).filter(|cell| cell.is_cluster()) else { continue };
                 let wide = cell.is_wide();

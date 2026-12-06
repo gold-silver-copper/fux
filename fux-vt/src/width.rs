@@ -51,20 +51,25 @@ fn class(c: char) -> u16 {
     }
 }
 
+/// The multi-character grapheme cluster chain in progress (UAX #29 GB9c, GB11, GB12/13).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Chain {
+    #[default]
+    None,
+    Picture,
+    PictureJoined,
+    Regional,
+    Consonant,
+    Linked,
+}
+
 /// What must be known of the characters so far to tell whether the next one
 /// goes on with the same cluster.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Joiner {
     /// The class of the character before, and that there was one.
     before: Option<u16>,
-    /// An emoji and marks came before (and then a joiner).
-    picture: bool,
-    picture_joined: bool,
-    /// An odd number of regional indicators came before: the next one makes a flag.
-    regional: bool,
-    /// A consonant of a conjunct came before (and then a linker).
-    consonant: bool,
-    linked: bool,
+    chain: Chain,
 }
 
 impl Joiner {
@@ -77,17 +82,24 @@ impl Joiner {
             (CR | LF | CONTROL, _) | (_, CR | LF | CONTROL) => false,
             (L, L | V | LV | LVT) | (LV | V, V | T) | (LVT | T, T) => true,
             (_, EXTEND | JOINER | SPACING) | (PREPEND, _) => true,
-            _ => {
-                (self.linked && conjunct == CONSONANT)
-                    || (self.picture_joined && class & PICTURE != 0)
-                    || (self.regional && kind == REGIONAL)
-            }
+            _ => match self.chain {
+                Chain::Linked => conjunct == CONSONANT,
+                Chain::PictureJoined => class & PICTURE != 0,
+                Chain::Regional => kind == REGIONAL,
+                Chain::None | Chain::Picture | Chain::Consonant => false,
+            },
         });
-        self.picture_joined = self.picture && kind == JOINER;
-        self.picture = class & PICTURE != 0 || (self.picture && kind == EXTEND);
-        self.regional = kind == REGIONAL && !self.regional;
-        self.linked = self.consonant && (conjunct == LINKER || (self.linked && conjunct == CONJUNCT));
-        self.consonant = conjunct == CONSONANT || (self.consonant && conjunct != 0);
+        self.chain = match self.chain {
+            _ if class & PICTURE != 0 => Chain::Picture,
+            Chain::Regional if kind == REGIONAL => Chain::None,
+            _ if kind == REGIONAL => Chain::Regional,
+            _ if conjunct == CONSONANT => Chain::Consonant,
+            Chain::Picture if kind == JOINER => Chain::PictureJoined,
+            Chain::Picture if kind == EXTEND => Chain::Picture,
+            Chain::Consonant if conjunct == LINKER => Chain::Linked,
+            Chain::Consonant | Chain::Linked if conjunct != 0 => self.chain,
+            _ => Chain::None,
+        };
         self.before = Some(class);
         joins
     }

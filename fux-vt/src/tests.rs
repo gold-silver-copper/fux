@@ -2041,9 +2041,13 @@ fn a_run_of_ascii_comes_out_as_each_of_its_bytes_printed_alone() {
     let more = more.chain(["\x1b[2;3r", "\x1b[r", "\x1b[2;5H", "\x1b[99G", "\x1b[2@", "\x1b[3P", "\x1b[2X", "\x1b[J"]);
     let more =
         more.chain(["\x1b]133;A\x07", "\x1b]133;B\x07", "\x1b[6n", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l"]);
-    let bits: Vec<&[u8]> =
-        bits.into_iter().chain(more).chain(["\x1b[31;1m", "\x1b[m", "\x1bc"]).map(str::as_bytes).collect();
-    let bits: Vec<&[u8]> = bits.into_iter().chain([&b"\xe6\x97"[..], b"\xff", b"\x1b[", b"\x1b]0;t"]).collect();
+    let bits: Vec<&[u8]> = bits
+        .into_iter()
+        .chain(more)
+        .chain(["\x1b[31;1m", "\x1b[m", "\x1bc"])
+        .map(str::as_bytes)
+        .chain([&b"\xe6\x97"[..], b"\xff", b"\x1b[", b"\x1b]0;t"])
+        .collect();
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = |n: usize| {
         seed ^= seed << 13;

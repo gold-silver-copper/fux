@@ -1375,11 +1375,9 @@ impl Term {
             return;
         }
         let (end, n, blank) = (right + 1, n.min(bottom + 1 - from), self.blank());
-        if self.cluster.is_some_and(|last| {
+        self.cluster.take_if(|last| {
             last.at.is_some_and(|(row, col, _)| (from..=bottom).contains(&row) && (left..end).contains(&col))
-        }) {
-            self.cluster = None;
-        }
+        });
         for row in from..=bottom {
             self.split(row, left);
             self.split(row, end);
@@ -1404,25 +1402,17 @@ impl Term {
         }
     }
 
-    fn linefeed(&mut self, wrapping: bool) {
+    /// IND/LF (`down`) and RI (`!down`): move one row, scrolling the region when at its edge inside horizontal margins.
+    fn index_row(&mut self, down: bool, wrapping: bool) {
         self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.margins().1 {
+        let (top, bottom) = self.margins();
+        let row = self.screen.cursor.row;
+        if row == if down { bottom } else { top } {
             if self.in_lr(self.screen.cursor.col) {
-                self.scroll(self.margins().0, 1, true, wrapping);
-            }
-        } else if self.screen.cursor.row + 1 < self.screen.rows() {
-            self.screen.cursor.row += 1;
-        }
-    }
-
-    fn reverse_linefeed(&mut self) {
-        self.screen.cursor.wrap = false;
-        if self.screen.cursor.row == self.margins().0 {
-            if self.in_lr(self.screen.cursor.col) {
-                self.scroll(self.margins().0, 1, false, false);
+                self.scroll(top, 1, down, down && wrapping);
             }
         } else {
-            self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
+            self.screen.cursor.row = if down { (row + 1).min(self.screen.rows() - 1) } else { row.saturating_sub(1) };
         }
     }
 
@@ -1604,10 +1594,10 @@ impl Term {
                         self.grid().set_gap(row);
                     }
                     (self.screen.cursor.col, has) = (0, 0);
-                    self.linefeed(true);
+                    self.index_row(true, true);
                     wrapped = row == self.margins().1 || row + 1 < self.screen.rows();
                 } else {
-                    self.linefeed(false);
+                    self.index_row(true, false);
                     (self.screen.cursor.col, has) = (left, 0);
                     edge = limit(left);
                 }
@@ -2048,7 +2038,7 @@ impl Term {
             }
             0x08 => self.move_cols(1, false),
             0x09 => self.tab(1, false),
-            0x0a..=0x0c => self.linefeed(false),
+            0x0a..=0x0c => self.index_row(true, false),
             0x0d => self.carriage_return(),
             0x0e => self.screen.cursor.shift = true,
             0x0f => self.screen.cursor.shift = false,
@@ -2124,12 +2114,11 @@ impl Term {
             b'6' | b'9' => self.index_column(byte == b'9'),
             b'7' => self.save_cursor(),
             b'8' => self.restore_cursor(),
-            b'D' => self.linefeed(false),
+            b'D' | b'M' => self.index_row(byte == b'D', false),
             b'E' => {
-                self.linefeed(false);
+                self.index_row(true, false);
                 self.carriage_return();
             }
-            b'M' => self.reverse_linefeed(),
             // SPA and EPA (ECMA-48 8.3.129, 8.3.46): what is printed between is guarded, the protection ISO's.
             b'V' => {
                 (self.guard, self.screen.cursor.style.flags) = (Guard::Iso, self.screen.cursor.style.flags | PROTECTED)
@@ -2347,15 +2336,15 @@ impl Term {
             // typed begins, `C` where its output begins, `D[;CODE]` where it ended. Each is kept
             // as the place the cursor is at.
             "133" if !self.screen.is_alt() => {
-                let kind = match rest.split(';').next() {
+                let mut parts = rest.split(';');
+                let kind = match parts.next() {
                     Some("A") => MarkKind::Prompt,
                     Some("B") => MarkKind::Command,
                     Some("C") => MarkKind::Output,
                     Some("D") => MarkKind::End,
                     _ => return,
                 };
-                let code =
-                    rest.split(';').nth(1).filter(|_| kind == MarkKind::End).and_then(|code| code.parse::<u8>().ok());
+                let code = parts.next().filter(|_| kind == MarkKind::End).and_then(|c| c.parse::<u8>().ok());
                 let (row, col) = self.screen.cursor.place();
                 let here = At::Screen(row, col);
                 // A prompt before a mark says that mark's text is there no more (the prompt was
@@ -2533,9 +2522,9 @@ impl Term {
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
                 let ((off_y, _), (off_x, _)) = self.bounds();
                 let (top, bottom) =
-                    ((self.arg(2, 1) - 1 + off_y).min(rows - 1), (self.arg(4, rows) - 1 + off_y).min(rows - 1));
+                    (self.corner(2, (off_y, rows - 1), off_y), self.corner(4, (off_y, rows - 1), rows - 1));
                 let (left, right) =
-                    ((self.arg(3, 1) - 1 + off_x).min(cols - 1), (self.arg(5, cols) - 1 + off_x).min(cols - 1));
+                    (self.corner(3, (off_x, cols - 1), off_x), self.corner(5, (off_x, cols - 1), cols - 1));
                 // Clamped first, compared after (DEC is silent on the order): Pt past the page is its last row.
                 if top > bottom || left > right {
                     return; // (DEC STD 070: the sequence is ignored)
@@ -2543,14 +2532,12 @@ impl Term {
                 // DEC STD 070 does not say how the sum is made. As esctest expects of xterm by default (its
                 // --xterm-checksum 0): the characters' codes added in 16 bits and negated, the style left out.
                 // A blank counts as the space it shows, a wide character's second half as nothing.
-                let mut sum = 0u32;
-                for y in top..=bottom {
-                    for cell in (left..=right).filter_map(|x| self.screen.cell_at(y, x)) {
-                        sum = cell.text.chars().fold(sum, |sum, c| sum.wrapping_add(u32::from(c)));
-                    }
-                }
-                let pid = self.arg(0, 0);
-                self.respond(&format!("\x1bP{pid}!~{:04X}\x1b\\", sum.wrapping_neg() & 0xffff));
+                let screen = &self.screen;
+                let sum = (top..=bottom)
+                    .flat_map(|y| (left..=right).filter_map(move |x| screen.cell_at(y, x)))
+                    .flat_map(|cell| cell.text.chars())
+                    .fold(0u32, |sum, c| sum.wrapping_add(u32::from(c)));
+                self.respond(&format!("\x1bP{}!~{:04X}\x1b\\", self.arg(0, 0), sum.wrapping_neg() & 0xffff));
             }
             (0, 0, b'c') => self.respond(DA),
             (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
@@ -2769,11 +2756,9 @@ impl Term {
             996 => return self.report_theme(),
             15 if level >= 2 => "\x1b[?13n",
             25 if level >= 2 => "\x1b[?20n",
-            26 if level >= 2 => match level {
-                2 => "\x1b[?27;1n",
-                3 => "\x1b[?27;1;0n",
-                _ => "\x1b[?27;1;0;0n",
-            },
+            26 if level >= 2 => {
+                ["\x1b[?27;1n", "\x1b[?27;1;0n"].get(usize::from(level - 2)).copied().unwrap_or("\x1b[?27;1;0;0n")
+            }
             55 if level >= 3 => "\x1b[?53n",
             56 if level >= 3 => "\x1b[?57;0n",
             62 if level >= 4 => "\x1b[0000*{",
@@ -2916,15 +2901,16 @@ impl Term {
                 // Asked for while already there, it is left as it is (as in xterm).
                 self.set_alt(on, on && !self.screen.is_alt());
             }
-            1048 if on => self.save_cursor(),
-            1048 => self.restore_cursor(),
-            1049 if on => {
-                self.save_cursor();
-                self.set_alt(true, true);
-            }
-            1049 => {
-                self.set_alt(false, false);
-                self.restore_cursor();
+            1048 | 1049 => {
+                if on {
+                    self.save_cursor();
+                }
+                if mode == 1049 {
+                    self.set_alt(on, on);
+                }
+                if !on {
+                    self.restore_cursor();
+                }
             }
             2048 if on => self.report_size(),
             9 | 1000 | 1002 | 1003 => self.screen.modes.mouse = MouseMode::of(mode).filter(|_| on).unwrap_or_default(),
@@ -2945,14 +2931,8 @@ impl Term {
                     // other is one plain line.
                     use Underline::*;
                     let kind = self.csi.params.get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
-                    style.underline = match kind {
-                        0 => None,
-                        2 => Some(Double),
-                        3 => Some(Curly),
-                        4 => Some(Dotted),
-                        5 => Some(Dashed),
-                        _ => Some(Single),
-                    };
+                    let kinds = [None, Some(Single), Some(Double), Some(Curly), Some(Dotted), Some(Dashed)];
+                    style.underline = kinds.get(usize::from(kind)).copied().unwrap_or(Some(Single));
                 }
                 24 => style.underline = None,
                 5 => style.blink = Some(Blink::Slow),
