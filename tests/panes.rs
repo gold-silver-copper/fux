@@ -2753,7 +2753,7 @@ fn a_line_of_ctl_that_has_not_ended_writes_no_screen() {
 fn a_key_typed_before_the_viewer_starts_is_told_the_terminals_size_and_none_where_there_is_none() {
     // A key typed before the viewer starts: it is waiting on the terminal when the viewer starts (`dd`
     // took the byte before it). Its script is told the terminal's size, not 0.
-    let (outer, inner) = (Session::new("souter"), Session::new("sinner"));
+    let (outer, inner) = (Session::new("preouter"), Session::new("preinner"));
     let keys = inner.0.join(".keys");
     fs::create_dir_all(&keys).unwrap();
     fs::write(keys.join("x"), "#!/bin/sh\necho \"$COLUMNS $LINES\" > session/.told\n").unwrap();

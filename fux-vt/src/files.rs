@@ -275,12 +275,12 @@ impl FromStr for Ctl {
 /// The shell's marks formatted for the `marks` file: `LINE AT KIND [CODE]`.
 pub fn marks(term: &Term) -> String {
     let mut out = String::new();
-    for Mark { line, byte, kind, exit } in term.marks() {
-        let name = match kind {
-            MarkKind::Prompt => "prompt",
-            MarkKind::Command => "command",
-            MarkKind::Output => "output",
-            MarkKind::End => "end",
+    for Mark { line, byte, kind } in term.marks() {
+        let (name, exit) = match kind {
+            MarkKind::Prompt => ("prompt", None),
+            MarkKind::Command => ("command", None),
+            MarkKind::Output => ("output", None),
+            MarkKind::End(exit) => ("end", exit),
         };
         let _ = write!(out, "{line} {byte} {name}");
         let _ = exit.map(|code| write!(out, " {code}"));

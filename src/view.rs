@@ -931,17 +931,8 @@ impl View {
         }
         let mut back = std::mem::take(&mut self.back);
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
-        // (With a pane, every cell is written below; with none, they are blanks.)
-        if current.is_none() {
-            back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
-        }
-        let mut cursor = String::new();
-        let mut title = None;
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-        let mut wants_focus = None;
-        let mut keys = 0;
-        let mut resize_pending = false;
-        if current.is_some() {
+        let (mut cursor, title, wants_focus, keys, resize_pending) = if current.is_some() {
             let pane = &mut self.pane;
             pane.read(seen, held);
             // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
@@ -949,6 +940,7 @@ impl View {
             // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
             let side = std::num::NonZeroU16::new;
             let resize = side(size.cols).zip(side(size.rows)).map(|(cols, rows)| Ctl::Resize { cols, rows, cell });
+            let mut resize_pending = false;
             if let Some(resize) = resize.filter(|resize| pane.asked.as_ref() != Some(resize)) {
                 if order(&directory, &resize) {
                     pane.asked = Some(resize);
@@ -1001,7 +993,8 @@ impl View {
                     let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
                 }
             }
-            title = Some(pane.title.clone()).filter(|title| !title.is_empty());
+            let title = Some(pane.title.clone()).filter(|title| !title.is_empty());
+            let mut cursor = String::new();
             if let Some((row, col)) = pane.screen.cursor.filter(|(row, col)| *row < h && *col < w) {
                 let _ = write!(cursor, "\x1b[{};{}H\x1b[{} q\x1b[?25h", row + 1, col + 1, pane.screen.shape.number());
             }
@@ -1011,14 +1004,20 @@ impl View {
             // And reports the mouse when, and as far as, a living program asked (always in the SGR form),
             // tells it when this terminal's window gains and loses the keys, and tells keys as it asked
             // (the kitty protocol), if the terminal can.
-            if held {
+            let (wants_focus, keys) = if held {
                 if let Some(mouse) = pane.screen.modes.mouse.number() {
                     let _ = write!(modes, "\x1b[?{}h\x1b[?1006h", mouse.max(1000));
                 }
-                wants_focus = pane.screen.modes.focus.then(|| directory.clone());
-                keys = pane.screen.modes.keys;
-            }
-        }
+                (pane.screen.modes.focus.then(|| directory.clone()), pane.screen.modes.keys)
+            } else {
+                (None, 0)
+            };
+            (cursor, title, wants_focus, keys, resize_pending)
+        } else {
+            // (With a pane, every cell is written above; with none, they are blanks.)
+            back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
+            (String::new(), None, None, 0, false)
+        };
         self.from = (!resize_pending).then_some(from);
         // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
         let hint = (current.is_none() && self.message.is_empty())
