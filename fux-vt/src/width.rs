@@ -89,6 +89,7 @@ impl Joiner {
                 Chain::None | Chain::Picture | Chain::Consonant => false,
             },
         });
+        // First matching arm wins: PICTURE, REGIONAL, and CONSONANT starters are disjoint in `RUNS` and reset the chain.
         self.chain = match self.chain {
             _ if class & PICTURE != 0 => Chain::Picture,
             Chain::Regional if kind == REGIONAL => Chain::None,

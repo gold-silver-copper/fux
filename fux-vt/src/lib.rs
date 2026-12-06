@@ -2756,9 +2756,11 @@ impl Term {
             996 => return self.report_theme(),
             15 if level >= 2 => "\x1b[?13n",
             25 if level >= 2 => "\x1b[?20n",
-            26 if level >= 2 => {
-                ["\x1b[?27;1n", "\x1b[?27;1;0n"].get(usize::from(level - 2)).copied().unwrap_or("\x1b[?27;1;0;0n")
-            }
+            26 if level >= 2 => match level {
+                2 => "\x1b[?27;1n",
+                3 => "\x1b[?27;1;0n",
+                _ => "\x1b[?27;1;0;0n",
+            },
             55 if level >= 3 => "\x1b[?53n",
             56 if level >= 3 => "\x1b[?57;0n",
             62 if level >= 4 => "\x1b[0000*{",
@@ -2901,16 +2903,15 @@ impl Term {
                 // Asked for while already there, it is left as it is (as in xterm).
                 self.set_alt(on, on && !self.screen.is_alt());
             }
-            1048 | 1049 => {
-                if on {
-                    self.save_cursor();
-                }
-                if mode == 1049 {
-                    self.set_alt(on, on);
-                }
-                if !on {
-                    self.restore_cursor();
-                }
+            1048 if on => self.save_cursor(),
+            1048 => self.restore_cursor(),
+            1049 if on => {
+                self.save_cursor();
+                self.set_alt(true, true);
+            }
+            1049 => {
+                self.set_alt(false, false);
+                self.restore_cursor();
             }
             2048 if on => self.report_size(),
             9 | 1000 | 1002 | 1003 => self.screen.modes.mouse = MouseMode::of(mode).filter(|_| on).unwrap_or_default(),
