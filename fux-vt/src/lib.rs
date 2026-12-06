@@ -372,7 +372,7 @@ pub enum MarkKind {
     Prompt,
     Command,
     Output,
-    End,
+    End(Option<u8>),
 }
 
 /// One OSC 133 shell mark, in the pane text's line/byte numbering.
@@ -381,7 +381,6 @@ pub struct Mark {
     pub line: usize,
     pub byte: usize,
     pub kind: MarkKind,
-    pub exit: Option<u8>,
 }
 
 /// Where a mark is: on the main screen, a row and a column, for as long as its row is there
@@ -731,8 +730,8 @@ pub struct Term {
     /// of the cluster that was in its cell, if one was.
     cluster: Option<Last>,
     under: String,
-    /// The marks a shell put at its prompts (OSC 133): where, kind, exit code. The last thousand.
-    marks: Vec<(At, MarkKind, Option<u8>)>,
+    /// The marks a shell put at its prompts (OSC 133): where, kind (with exit code on `End`). The last thousand.
+    marks: Vec<(At, MarkKind)>,
     /// How many marks were before those: the oldest, dropped as more than a thousand came.
     dropped: u64,
     /// Where history ends.
@@ -1184,8 +1183,8 @@ impl Term {
         self.marks
             .iter()
             .zip(self.texts(0..usize::MAX))
-            .filter_map(|(&(_, kind, exit), at)| match at {
-                At::Text(line, byte) => Some(Mark { line, byte, kind, exit }),
+            .filter_map(|(&(_, kind), at)| match at {
+                At::Text(line, byte) => Some(Mark { line, byte, kind }),
                 At::Screen(..) => None,
             })
             .collect()
@@ -1734,7 +1733,7 @@ impl Term {
         // command begins, in that order and still on the screen (where each is, noted before
         // the marks become places in the text).
         let pending = match self.marks.as_slice() {
-            [.., (At::Screen(ar, ac), MarkKind::Prompt, _), (At::Screen(br, bc), MarkKind::Command, _)]
+            [.., (At::Screen(ar, ac), MarkKind::Prompt), (At::Screen(br, bc), MarkKind::Command)]
                 if (br, bc) > (ar, ac) =>
             {
                 Some(((*ar, *ac), (*br, *bc)))
@@ -2089,14 +2088,6 @@ impl Term {
         }
     }
 
-    fn set_lr_margins(&mut self, left_1: usize) {
-        let cols = self.screen.cols();
-        if let Some(margins) = Margins::new(left_1 - 1, self.arg(1, cols).min(cols) - 1, cols) {
-            self.set_h_margins(margins);
-            self.move_to(0, 0);
-        }
-    }
-
     fn escape(&mut self, byte: u8) {
         self.state = State::Ground;
         if byte != b'[' {
@@ -2341,10 +2332,9 @@ impl Term {
                     Some("A") => MarkKind::Prompt,
                     Some("B") => MarkKind::Command,
                     Some("C") => MarkKind::Output,
-                    Some("D") => MarkKind::End,
+                    Some("D") => MarkKind::End(parts.next().and_then(|c| c.parse().ok())),
                     _ => return,
                 };
-                let code = parts.next().filter(|_| kind == MarkKind::End).and_then(|c| c.parse::<u8>().ok());
                 let (row, col) = self.screen.cursor.place();
                 let here = At::Screen(row, col);
                 // A prompt before a mark says that mark's text is there no more (the prompt was
@@ -2362,7 +2352,7 @@ impl Term {
                         self.marks.pop();
                     }
                 }
-                self.marks.push((here, kind, code));
+                self.marks.push((here, kind));
                 let extra = self.marks.len().saturating_sub(1000);
                 self.marks.drain(..extra);
                 self.dropped += extra as u64;
@@ -2583,14 +2573,17 @@ impl Term {
                     self.screen.cursor_shape = shape;
                 }
             }
-            (0, 0, b'r') => {
-                let rows = self.screen.rows();
-                if let Some(margins) = Margins::new(n - 1, self.arg(1, rows).min(rows) - 1, rows) {
-                    self.margins = margins;
+            (0, 0, b'r' | b's') if last == b'r' || self.screen.declrmm => {
+                let limit = if last == b'r' { self.screen.rows() } else { self.screen.cols() };
+                if let Some(margins) = Margins::new(n - 1, self.arg(1, limit).min(limit) - 1, limit) {
+                    if last == b'r' {
+                        self.margins = margins;
+                    } else {
+                        self.set_h_margins(margins);
+                    }
                     self.move_to(0, 0);
                 }
             }
-            (0, 0, b's') if self.screen.declrmm => self.set_lr_margins(n),
             (0, 0, b's') => self.save_cursor(),
             (0, 0, b'u') => self.restore_cursor(),
             // The kitty keyboard protocol: a program says how it wants keys told (`=` sets, `>`
@@ -2805,11 +2798,7 @@ impl Term {
             _ => return None,
         };
         if !restore {
-            if on {
-                self.saved_flags.insert(place);
-            } else {
-                self.saved_flags.remove(&place);
-            }
+            let _ = if on { self.saved_flags.insert(place) } else { self.saved_flags.remove(&place) };
             return None;
         }
         let on = self.saved_flags.contains(&place);
