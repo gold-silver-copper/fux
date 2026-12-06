@@ -163,11 +163,11 @@ pub(crate) enum Tick {
     Wait(i32),
 }
 
-/// One write of a round: a cached pane file (`Sync`, `None` removes it), a one-shot file (`Once`),
+/// One write of a round: a cached pane file (`Sync`, `None` removes it), the clipboard (`Clipboard`),
 /// a notice (`Notice`), or the program's working directory (`Cwd(host, path)`).
 enum Step {
     Sync(&'static str, Option<Vec<u8>>),
-    Once(&'static str, Vec<u8>),
+    Clipboard(Vec<u8>),
     Notice(Vec<u8>),
     Cwd(String, String),
 }
@@ -608,7 +608,7 @@ impl Holder {
                 self.written.insert(name, bytes);
                 Ok(())
             }
-            Step::Once(name, bytes) => self.put(name, Some(&bytes)),
+            Step::Clipboard(bytes) => self.put("clipboard", Some(&bytes)),
             Step::Notice(bytes) => {
                 self.noticed = self.noticed.wrapping_add(1);
                 self.put("notice", Some(&bytes))
@@ -681,7 +681,7 @@ impl Holder {
         // What the program said once is this round's to write, as history is: what a round that
         // fails did not write of it is lost, and the log has the failure. A clipboard set again is
         // written again (what is on the terminal's clipboard may be another's by now).
-        plan.extend(out.clipboard.map(|bytes| Step::Once("clipboard", bytes)));
+        plan.extend(out.clipboard.map(Step::Clipboard));
         // The directory the program says it is in, and on which host: whether it is kept is asked when it is
         // written. (The file is the program's to write too: what it says is written, whatever was written last.)
         plan.extend(out.cwd.map(|(host, path)| Step::Cwd(host, path)));

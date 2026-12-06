@@ -20,7 +20,7 @@ use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
 pub use crate::grid::{CellRef, Row, Width};
 use crate::width::{Joiner, width};
 use alloc::borrow::ToOwned as _;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString as _};
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
@@ -711,13 +711,6 @@ fn xterm(index: u8) -> Option<[u8; 3]> {
     }
 }
 
-/// What XTSAVE put aside for one mode place: a boolean mode, or the mouse reporting mode.
-#[derive(Clone, Copy)]
-enum SavedMode {
-    Flag(bool),
-    Mouse(MouseMode),
-}
-
 pub struct Term {
     screen: Screen,
     told: Told,
@@ -725,8 +718,9 @@ pub struct Term {
     insert: bool,
     /// Conformance level (DECSCL, 1 to 5): from 4, DECLRMM/DECSLRM and the rectangular area operations are recognized.
     level: u8,
-    /// The DEC modes put aside by XTSAVE, each by its place (`saved_mode`) with its state.
-    saved_modes: BTreeMap<usize, SavedMode>,
+    /// The boolean DEC modes put aside as set by XTSAVE (`saved_mode`), and the saved mouse modes (places 9 and 1000).
+    saved_flags: BTreeSet<usize>,
+    saved_mouse: (MouseMode, MouseMode),
     /// Whose protection was asked for last: what the erases keep (`Guard`).
     guard: Guard,
     /// DECSACE's Ps: 2, DECCARA and DECRARA change a rectangle; any other, a stream of cells.
@@ -887,7 +881,8 @@ impl Term {
             margins: Margins::full(rows),
             insert: false,
             level: 4,
-            saved_modes: BTreeMap::new(),
+            saved_flags: BTreeSet::new(),
+            saved_mouse: (MouseMode::Off, MouseMode::Off),
             guard: Guard::Off,
             extent: 0,
             tabs: if wrap { (0..SIZE_MAX).map(|c| c % 8 == 0).collect() } else { Vec::new() },
@@ -1063,17 +1058,32 @@ impl Term {
         true
     }
 
-    /// Keeps `row` in history (and `Out::rows` if requested), noting any overflow refusal once.
-    fn push_history(told: &Told, tail: &mut Tail, out: &mut Out, row: &Row, text: &[Cell], goes_on: bool) {
-        if !Term::row_history(row, text, goes_on, told.history_max, tail, out) && told.history_max > 0 {
-            refuse(out, HISTORY_FULL);
-        }
+    /// Keeps `row` in history (and `Out::rows` if requested), accumulating `(history_full, rows_full)` overflow flags.
+    fn push_history(
+        told: &Told,
+        tail: &mut Tail,
+        out: &mut Out,
+        row: &Row,
+        text: &[Cell],
+        goes_on: bool,
+        full: &mut (bool, bool),
+    ) {
+        full.0 |= !Term::row_history(row, text, goes_on, told.history_max, tail, out) && told.history_max > 0;
         if told.keep_rows {
             if out.rows.len() < ROWS_MAX {
                 out.rows.push((row.clone(), goes_on));
             } else {
-                refuse(out, ROWS_FULL);
+                full.1 = true;
             }
+        }
+    }
+
+    fn refuse_history(out: &mut Out, (history, rows): (bool, bool)) {
+        if history {
+            refuse(out, HISTORY_FULL);
+        }
+        if rows {
+            refuse(out, ROWS_FULL);
         }
     }
 
@@ -1310,6 +1320,7 @@ impl Term {
         if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
+        let mut full = (false, false);
         for y in from..from + n {
             let grid = &self.screen.buffer().grid;
             // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
@@ -1321,10 +1332,11 @@ impl Term {
             let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
             if kept {
                 let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
-                Term::push_history(&self.told, &mut self.tail, &mut self.out, row, text, goes_on);
+                Term::push_history(&self.told, &mut self.tail, &mut self.out, row, text, goes_on, &mut full);
             }
             self.grid().empty(y, used, blank);
         }
+        Term::refuse_history(&mut self.out, full);
         self.grid().rotate(from..=bottom, n, true);
         // The rows have new neighbours at both ends of what moved. (The row now at the top of
         // the main screen may go on from the line that history has the start of.)
@@ -1794,10 +1806,12 @@ impl Term {
             wrapped.pop();
         }
         let up = wrapped.len().saturating_sub(rows);
+        let mut full = (false, false);
         // The rows above the screen go to history, which never gives them back.
         for (row, goes_on) in with_next(&wrapped).take(up) {
-            Term::push_history(&self.told, &mut self.tail, &mut self.out, row, row.text(goes_on), goes_on);
+            Term::push_history(&self.told, &mut self.tail, &mut self.out, row, row.text(goes_on), goes_on, &mut full);
         }
+        Term::refuse_history(&mut self.out, full);
         wrapped.drain(..up);
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
         cut.resize(cols, rows, blank);
@@ -1935,27 +1949,27 @@ impl Term {
     }
 
     fn byte(&mut self, byte: u8) {
-        match &mut self.state {
-            State::Ground => self.ground(byte),
-            State::Str { bytes, holed, esc } => {
-                let finish = if *esc {
-                    Some(((byte == b'\\').then_some("\x1b\\"), byte != b'\\'))
-                } else {
+        if matches!(self.state, State::Ground) {
+            return self.ground(byte);
+        }
+        if matches!(self.state, State::Str { .. }) {
+            let State::Str { mut bytes, mut holed, esc } = core::mem::replace(&mut self.state, State::Ground) else {
+                return;
+            };
+            match (esc, byte) {
+                (true, b'\\') => self.end_string(bytes, holed, Some("\x1b\\")),
+                (true, _) => {
+                    self.end_string(bytes, holed, None);
+                    self.state = State::Escape;
+                    self.byte(byte);
+                }
+                (false, 0x1b) => self.state = State::Str { bytes, holed, esc: true },
+                (false, 0x07) if bytes.first() == Some(&b']') => self.end_string(bytes, holed, Some("\x07")),
+                (false, 0x18 | 0x1a) => self.end_string(bytes, holed, None),
+                (false, byte) => {
                     match byte {
-                        0x1b => {
-                            *esc = true;
-                            None
-                        }
-                        0x07 if bytes.first() == Some(&b']') => Some((Some("\x07"), false)),
-                        0x18 | 0x1a => Some((None, false)),
-                        0x00..=0x1f | 0x7f => {
-                            *holed = true;
-                            None
-                        }
-                        _ if bytes.len() <= STRING_MAX => {
-                            bytes.push(byte);
-                            None
-                        }
+                        0x00..=0x1f | 0x7f => holed = true,
+                        _ if bytes.len() <= STRING_MAX => bytes.push(byte),
                         // Past its bound a string is dropped, and said so at once: it may never end.
                         // (The one byte too many is kept: the string's length says that it is dropped.)
                         _ if bytes.len() == STRING_MAX + 1 => {
@@ -1966,35 +1980,27 @@ impl Term {
                             } else {
                                 "a control string over 4 MiB (a clipboard, a title) was dropped"
                             });
-                            None
                         }
-                        _ => None,
+                        _ => {}
                     }
-                };
-                if let Some((end, replay)) = finish
-                    && let State::Str { bytes, holed, .. } = core::mem::replace(&mut self.state, State::Ground)
-                {
-                    self.end_string(bytes, holed, end);
-                    if replay {
-                        self.state = State::Escape;
-                        self.byte(byte);
-                    }
+                    self.state = State::Str { bytes, holed, esc: false };
                 }
             }
-            _ => match byte {
-                0x1b => self.state = State::Escape,
-                0x18 | 0x1a => {
-                    self.state = State::Ground;
-                    self.interrupt();
-                }
-                0x00..=0x1f => self.control(byte),
-                0x7f => {}
-                _ => match self.state {
-                    State::Escape => self.escape(byte),
-                    State::EscapeInter(first) => self.escape_inter(first, byte),
-                    State::Csi => self.csi(byte),
-                    State::Ground | State::Str { .. } => {}
-                },
+            return;
+        }
+        match byte {
+            0x1b => self.state = State::Escape,
+            0x18 | 0x1a => {
+                self.state = State::Ground;
+                self.interrupt();
+            }
+            0x00..=0x1f => self.control(byte),
+            0x7f => {}
+            _ => match self.state {
+                State::Escape => self.escape(byte),
+                State::EscapeInter(first) => self.escape_inter(first, byte),
+                State::Csi => self.csi(byte),
+                State::Ground | State::Str { .. } => {}
             },
         }
     }
@@ -2794,25 +2800,32 @@ impl Term {
         if mode == 1048 {
             return Some(!restore);
         }
-        let mouse = matches!(place, 9 | 1000);
-        let state = match self.dec_mode(mode) {
-            _ if mouse => SavedMode::Mouse(self.screen.modes.mouse),
-            ModeReport::Set => SavedMode::Flag(true),
-            ModeReport::Reset => SavedMode::Flag(false),
+        if let Some(slot) = match place {
+            9 => Some(&mut self.saved_mouse.0),
+            1000 => Some(&mut self.saved_mouse.1),
+            _ => None,
+        } {
+            if restore {
+                self.screen.modes.mouse = *slot;
+            } else {
+                *slot = self.screen.modes.mouse;
+            }
+            return None;
+        }
+        let on = match self.dec_mode(mode) {
+            ModeReport::Set => true,
+            ModeReport::Reset => false,
             _ => return None,
         };
         if !restore {
-            self.saved_modes.insert(place, state);
+            if on {
+                self.saved_flags.insert(place);
+            } else {
+                self.saved_flags.remove(&place);
+            }
             return None;
         }
-        if mouse {
-            self.screen.modes.mouse = match self.saved_modes.get(&place) {
-                Some(&SavedMode::Mouse(m)) => m,
-                _ => MouseMode::Off,
-            };
-            return None;
-        }
-        let on = matches!(self.saved_modes.get(&place), Some(SavedMode::Flag(true)));
+        let on = self.saved_flags.contains(&place);
         if place == 47 {
             self.set_alt(on, false);
             None

@@ -169,8 +169,11 @@ pub fn plain(text: &str) -> String {
 }
 
 /// What tells one writing of a file from the next: its number, its time and its length.
-pub type Stamp = Option<(u64, i64, i64, u64)>;
-pub fn stamp(file: fs::Metadata) -> (u64, i64, i64, u64) {
+pub type Meta = (u64, i64, i64, u64);
+
+/// A file's `Meta` when present, or `None` when absent.
+pub type Stamp = Option<Meta>;
+pub fn stamp(file: fs::Metadata) -> Meta {
     (file.ino(), file.mtime(), file.mtime_nsec(), file.len())
 }
 

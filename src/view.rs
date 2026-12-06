@@ -334,11 +334,7 @@ impl View {
             // One that takes longer than two seconds is left running and the keys go on.
             // (One that has ended is let go, and its folder with it.)
             self.scripts.retain_mut(|script| !matches!(script.child.try_wait(), Ok(Some(_))));
-            let now = Instant::now();
-            for s in self
-                .scripts
-                .iter_mut()
-                .filter(|s| matches!(s.wait, Wait::Until(at) if now.duration_since(at) > SCRIPT_WAIT))
+            for s in self.scripts.iter_mut().filter(|s| matches!(s.wait, Wait::Until(at) if at.elapsed() > SCRIPT_WAIT))
             {
                 (self.message, s.wait) =
                     ("a key script is still running: keys no longer wait for it".into(), Wait::Done);
@@ -351,20 +347,21 @@ impl View {
                     Some(line) => self.command(line),
                 }
             }
-            self.probed(false, now);
+            self.probed(false, Instant::now());
             if self.frame(Instant::now)? || n > 0 {
                 active = Instant::now();
             }
-            let now = Instant::now();
             // Files are looked at often just after something happened and seldom at rest.
-            let timeout = match now.duration_since(active).as_millis() {
+            let timeout = match active.elapsed().as_millis() {
                 _ if self.waiting() => 2,
-                _ if self.keyed.is_some_and(|at| now.duration_since(at) < ECHO_WAIT) => 1,
+                // (A key's echo is a millisecond or two away.)
+                _ if self.keyed.is_some_and(|at| at.elapsed() < ECHO_WAIT) => 1,
                 0..300 => 4,
                 300..3000 => 16,
                 _ => 50,
             };
-            let rest = ESCAPE_WAIT.saturating_sub(now.duration_since(heard));
+            // (The start of an escape sequence is looked at again when its wait is over.)
+            let rest = ESCAPE_WAIT.saturating_sub(heard.elapsed());
             let timeout = if self.carry.is_empty() || rest.is_zero() {
                 timeout
             } else {
@@ -372,12 +369,8 @@ impl View {
             };
             // Typed bytes are not read while 64 KiB of them wait for a script.
             let typing = if self.carry.len() < TYPED_MAX { sys::POLLIN } else { 0 };
-            let fds = [
-                (Some(self.tty.as_fd()), typing),
-                (Some(ctl.as_fd()), sys::POLLIN),
-                (Some(wrote.as_fd()), sys::POLLIN),
-            ];
-            let [typed, _, written] = sys::wait(fds, timeout)?;
+            let wanted = [(Some(self.tty.as_fd()), typing), (Some(ctl.as_fd()), sys::POLLIN)];
+            let [typed, _, written] = sys::wait([wanted[0], wanted[1], (Some(wrote.as_fd()), sys::POLLIN)], timeout)?;
             if typed != 0 {
                 let n = (&self.tty).read(&mut buffer)?;
                 if n == 0 {
@@ -766,9 +759,23 @@ impl View {
 
     /// A mouse report from the terminal (its button, its column and row, whether a release): for the pane shown, in
     /// the form it asked for, if it asked.
-    fn mouse(&mut self, report: (usize, usize, usize, bool), has: Option<&Path>) {
-        if let Some(bytes) = has.and_then(|pane| mouse_bytes(report, asks(pane))) {
-            self.typed.extend_from_slice(&bytes);
+    fn mouse(&mut self, (button, x, y, release): (usize, usize, usize, bool), has: Option<&Path>) {
+        let Some(pane) = has else { return };
+        // A press: not a move (32), not the wheel (64), a button down; Shift, Alt and Ctrl (4, 8, 16) aside.
+        let press = !release && button & 0x60 == 0 && button & 3 != 3;
+        let term = asks(pane);
+        // The oldest kind of report (9) knows only presses of the three buttons.
+        if term.mouse == MouseMode::Off || (term.mouse == MouseMode::X10 && !press) {
+            return;
+        }
+        if term.mouse_sgr {
+            let end = if release { 'm' } else { 'M' };
+            self.typed.extend_from_slice(format!("\x1b[<{button};{x};{y}{end}").as_bytes());
+        } else if let Ok(button) = u8::try_from(button) {
+            // The old form: a release is button 3 with the modifiers, and a place past 223 is sent as 0.
+            let old = |n: usize| u8::try_from(n).ok().and_then(|n| n.checked_add(32)).unwrap_or(0);
+            let button = if release { 3 | (button & 0x1c) } else { button };
+            self.typed.extend_from_slice(&[0x1b, b'[', b'M', button.saturating_add(32), old(x), old(y)]);
         }
     }
 
@@ -951,7 +958,7 @@ impl View {
             }
             for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
                 for (x, slot) in row.iter_mut().enumerate() {
-                    let mut cell = fit_cell(pane.screen.cell_at(y, x), pane.screen.cell_at(y, x + 1), x + 1 == w);
+                    let mut cell = fit_cell(pane.screen.cell_at(y, x), || pane.screen.cell_at(y, x + 1), x + 1 == w);
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
@@ -1021,7 +1028,68 @@ impl View {
         self.tell(wants_focus);
         self.leave(current.as_deref());
         let _ = write!(cursor, "\x1b[={keys}u");
-        diff_cells(&mut self.front, &back, w, &mut out);
+        let mut style = None;
+        let mut at = None;
+        // The cells from here to `again` are sent whether they changed or not: a character before
+        // them may have been drawn over them.
+        let mut again = 0;
+        // What a terminal would join to the character in the cell before it (half a flag to the
+        // other half, anything to U+0600) is kept apart from it by U+200B, as in `screen.styled`:
+        // a move of the cursor to where it is parts nothing. So every cell is its own character.
+        let mut joiner = Joiner::default();
+        // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
+        // ends before a cell of another link or none, at its row's end and at the frame's.
+        let mut link: Option<(&str, usize)> = None;
+        for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
+            let (x, y) = (i % w.max(1), i / w.max(1));
+            (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
+            let apart = joiner.apart(&new.text);
+            let same = new == old;
+            if !same {
+                old.clone_from(new);
+            }
+            if (same && i >= again) || new.width == Width::Tail {
+                continue;
+            }
+            let want = new.link.as_deref();
+            if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
+                out.push_str("\x1b]8;;\x1b\\");
+                link = None;
+            }
+            if let Some(uri) = want.filter(|_| link.is_none()) {
+                let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
+                link = Some((uri, y));
+            }
+            let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+            // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
+            // so is what follows it: your terminal's idea of a character's columns, or of what joins
+            // what, may not be fux's.
+            let ascii = new.text.len() == 1;
+            // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
+            // edge stays on its row: every row starts with its place.)
+            if at != Some(i) || !ascii || x == 0 {
+                place(&mut out);
+            }
+            if style != Some(new.style) {
+                new.style.sgr(&mut out);
+                style = Some(new.style);
+            }
+            if apart {
+                out.push('\u{200b}');
+            }
+            // A wide character that may come out narrower (one of several parts, an emoji) is
+            // drawn over two blanks; the cells one may come out over are sent after it.
+            if new.width == Width::Two && !plain(&new.text) {
+                out.push_str("  ");
+                place(&mut out);
+            }
+            out.push_str(&new.text);
+            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
+            at = ascii.then_some(i + 1);
+        }
+        if link.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         self.back = back;
         self.links.retain(|uri| Rc::strong_count(uri) > 1);
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
@@ -1051,77 +1119,10 @@ impl View {
     }
 }
 
-/// Encodes a mouse report in the format `modes` asked for, or `None` if the pane does not want it.
-fn mouse_bytes((button, x, y, release): (usize, usize, usize, bool), modes: Modes) -> Option<Vec<u8>> {
-    let press = !release && button & 0x60 == 0 && button & 3 != 3;
-    if modes.mouse == MouseMode::Off || (modes.mouse == MouseMode::X10 && !press) {
-        return None;
-    }
-    if modes.mouse_sgr {
-        let end = if release { 'm' } else { 'M' };
-        return Some(format!("\x1b[<{button};{x};{y}{end}").into_bytes());
-    }
-    let button = u8::try_from(button).ok()?;
-    let old = |n: usize| u8::try_from(n).ok().and_then(|n| n.checked_add(32)).unwrap_or(0);
-    let button = if release { 3 | (button & 0x1c) } else { button };
-    Some(vec![0x1b, b'[', b'M', button.saturating_add(32), old(x), old(y)])
-}
-
 /// A cell fitted to a row edge: a missing cell or half of a wide character cut at the last column becomes a blank.
-fn fit_cell<'a>(here: Option<CellRef<'a>>, next: Option<CellRef<'a>>, last: bool) -> CellRef<'a> {
+fn fit_cell<'a>(here: Option<CellRef<'a>>, next: impl FnOnce() -> Option<CellRef<'a>>, last: bool) -> CellRef<'a> {
     let here = here.unwrap_or_else(|| blank(Style::default()));
-    if last && next.is_some_and(|next| next.width == Width::Tail) { blank(here.style) } else { here }
-}
-
-/// Appends the ANSI sequences bringing `front` to `back` (width `w`) into `out`, updating `front` in place.
-fn diff_cells(front: &mut [Drawn], back: &[Drawn], w: usize, out: &mut String) {
-    let (mut style, mut at, mut again, mut joiner, mut link) =
-        (None, None, 0, Joiner::default(), None::<(&str, usize)>);
-    for (i, (new, old)) in back.iter().zip(front.iter_mut()).enumerate() {
-        let (x, y) = (i % w.max(1), i / w.max(1));
-        if x == 0 {
-            (again, joiner) = (0, Joiner::default());
-        }
-        let apart = joiner.apart(&new.text);
-        let same = new == old;
-        if !same {
-            old.clone_from(new);
-        }
-        if (same && i >= again) || new.width == Width::Tail {
-            continue;
-        }
-        let want = new.link.as_deref();
-        if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
-            out.push_str("\x1b]8;;\x1b\\");
-            link = None;
-        }
-        if let Some(uri) = want.filter(|_| link.is_none()) {
-            let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
-            link = Some((uri, y));
-        }
-        let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
-        let ascii = new.text.len() == 1;
-        if at != Some(i) || !ascii || x == 0 {
-            place(out);
-        }
-        if style != Some(new.style) {
-            new.style.sgr(out);
-            style = Some(new.style);
-        }
-        if apart {
-            out.push('\u{200b}');
-        }
-        if new.width == Width::Two && !plain(&new.text) {
-            out.push_str("  ");
-            place(out);
-        }
-        out.push_str(&new.text);
-        again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
-        at = ascii.then_some(i + 1);
-    }
-    if link.is_some() {
-        out.push_str("\x1b]8;;\x1b\\");
-    }
+    if last && next().is_some_and(|next| next.width == Width::Tail) { blank(here.style) } else { here }
 }
 
 /// A blank cell of `style`'s background.
@@ -1184,7 +1185,7 @@ fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
         left.set(blank(left.style));
     }
     for (i, slot) in row.iter_mut().skip(x).take(room).enumerate() {
-        slot.set(fit_cell(cell(i), cell(i + 1), i + 1 == room));
+        slot.set(fit_cell(cell(i), || cell(i + 1), i + 1 == room));
     }
 }
 
@@ -1313,7 +1314,7 @@ fn releases(directory: &Path) -> bool {
 }
 
 /// A pane's `generation` file as last observed: its metadata stamp and whether its number is odd (absent = `None`).
-type Gen = Option<((u64, i64, i64, u64), bool)>;
+type Gen = Option<(crate::Meta, bool)>;
 
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
 /// writing), which is read when the file is another than the one `known`.

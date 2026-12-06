@@ -317,6 +317,19 @@ pub fn read(bytes: &[u8], edge: Edge) -> Read {
 }
 
 /// The terminal's words at the start of `bytes` (an answer to the viewer's questions, or a report cut short), or none.
+///
+/// A colour answer (`OSC 4;N;…`, `OSC 10;…`–`12;…`, `OSC 110`–`112`) is read as the control string it is (ECMA-48):
+/// to BEL or ST (`ESC \`; a lone ESC ends it too, and begins what follows), then judged: `rgb:` and three parts of
+/// 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6, 9 or 12 hex digits is the colour, anything
+/// else is dropped whole. Another control byte (Enter, Ctrl-C, CAN, SUB) breaks it off: what came is dropped, and
+/// that byte and those after it are keys; so is a value past `OSC_MAX` bytes, at that many. The cell's
+/// (`CSI 6 ; H ; W t`) is read as the control sequence it is (ECMA-48), to its last byte, as fux-vt reads one (a 0
+/// before a number allowed; the first ends at `;`, `:` or an intermediate byte), and then judged: one whose first
+/// number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or it is dropped whole; one of another last
+/// byte is a key (Ctrl-PgDn is `ESC [ 6 ; 5 ~`). Begun by `ESC [ 6` (or 0s, which a 6 may follow), it waits as a
+/// colour's does until `Edge::Late`, and a byte that can be in no control sequence (a control) breaks it off as it
+/// does a colour's. So does a report that has not ended (`ESC [ ?` or `ESC [ <`, then parameters): no byte of it is
+/// a key, and no key waits behind it.
 fn words(bytes: &[u8], edge: Edge) -> Option<Read> {
     let (at, waits) = if let Some(text) = bytes.strip_prefix(b"\x1b]") {
         let (start, slot) = match head(text) {
