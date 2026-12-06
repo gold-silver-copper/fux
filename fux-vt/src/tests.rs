@@ -1946,7 +1946,7 @@ fn a_cluster_and_the_clusters_of_a_row_are_bounded_and_what_is_written_over_free
     let mut wraps = term(32, 2, &format!("{}\x1b[1;32H{heart}{m}\u{fe0f}", c.repeat(32)));
     assert_eq!(
         (text(&wraps, 0, 31), text(&wraps, 1, 0)),
-        (Some((c.clone(), Width::One)), Some((format!("{heart}{m}\u{fe0f}"), Width::Two)))
+        (Some((c, Width::One)), Some((format!("{heart}{m}\u{fe0f}"), Width::Two)))
     );
     assert_eq!(text(&wraps, 1, 1).map(|cell| cell.1), Some(Width::Tail));
     assert!(wraps.take(0).refused.is_empty());

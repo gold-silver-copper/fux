@@ -28,16 +28,19 @@ impl Term {
         let (grid, links, (cols, rows)) = (&screen.buffer().grid, &screen.links, size);
         let mut was = sent.0.take().filter(|was| was.size == size && was.height == grid.len());
         let mut style = None;
+        fn reset<'a>(style: &'a mut Option<Style>, out: &mut String) -> &'a mut Style {
+            style.get_or_insert_with(|| {
+                out.push_str("\x1b[m");
+                Style::default()
+            })
+        }
         for (y, row) in grid.iter().enumerate().take(rows) {
             match was.as_mut().and_then(|was| was.rows.get_mut(y)) {
                 Some(old) if same(old, row, links) => continue,
                 Some(old) => *old = Shot::of(row, links),
                 None => {}
             }
-            let style = style.get_or_insert_with(|| {
-                out.push_str("\x1b[m");
-                Style::default()
-            });
+            let style = reset(&mut style, &mut out);
             // (The cells it has room for: not a wide character's first half, its second cut off.)
             let end = used(row.cells()).min(cols);
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
@@ -52,10 +55,7 @@ impl Term {
             }
         }
         for y in (grid.len()..rows).filter(|_| was.is_none()) {
-            let style = style.get_or_insert_with(|| {
-                out.push_str("\x1b[m");
-                Style::default()
-            });
+            let style = reset(&mut style, &mut out);
             pen(style, Style::default(), &mut out);
             let _ = write!(out, "\x1b[{};1H\x1b[K", y + 1);
         }

@@ -593,7 +593,11 @@ enum State {
     Csi,
     /// A string (OSC, DCS, APC, SOS, PM), kept in `bytes` up to its ST (or, for OSC alone, a BEL):
     /// `holed` if a control byte was dropped inside it; `esc` after an ESC seen inside it.
-    Str { bytes: Vec<u8>, holed: bool, esc: bool },
+    Str {
+        bytes: Vec<u8>,
+        holed: bool,
+        esc: bool,
+    },
 }
 
 /// What is shown: the grid, the cursor and the modes. Whoever keeps a terminal reads its own
@@ -1410,16 +1414,19 @@ impl Term {
         }
     }
 
-    fn move_to(&mut self, row: usize, col: usize) {
+    /// The active row and column bounds: the margins in origin mode, else the whole screen.
+    fn bounds(&self) -> ((usize, usize), (usize, usize)) {
         if self.screen.cursor.origin {
-            let ((top, bottom), (left, right)) = (self.margins(), self.h_margins());
-            self.screen.cursor.row = (top + row).min(bottom);
-            self.screen.cursor.col = (left + col).min(right);
+            (self.margins(), self.h_margins())
         } else {
-            self.screen.cursor.row = row.min(self.screen.rows() - 1);
-            self.screen.cursor.col = col.min(self.screen.cols() - 1);
+            ((0, self.screen.rows() - 1), (0, self.screen.cols() - 1))
         }
-        self.screen.cursor.wrap = false;
+    }
+
+    fn move_to(&mut self, row: usize, col: usize) {
+        let ((top, bottom), (left, right)) = self.bounds();
+        (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap) =
+            ((top + row).min(bottom), (left + col).min(right), false);
     }
 
     fn carriage_return(&mut self) {
@@ -1548,6 +1555,20 @@ impl Term {
         }
     }
 
+    /// Blanks a wide character's other half parted on either side of `col..end` (util.c:1571, 2255).
+    fn damage_wide(&mut self, row: usize, col: usize, end: usize, blank: Cell) {
+        let cols = self.screen.cols();
+        let half = |screen: &Screen, c: usize| screen.cell(row, c).is_some_and(Cell::is_tail);
+        let right = half(&self.screen, end);
+        let fill = if end + usize::from(right) < cols { blank.drawn() } else { blank };
+        if col > 0 && half(&self.screen, col) {
+            self.grid().fill(row, col - 1..col, fill);
+        }
+        if right {
+            self.grid().fill(row, end..end + 1, fill);
+        }
+    }
+
     fn place_as<const LR: bool>(&mut self, text: &str, pen: (Style, u16), wide: bool, mut has: usize) {
         let mut wrapped = false;
         let cols = self.screen.cols();
@@ -1596,22 +1617,12 @@ impl Term {
             self.shift(row, col + has, if LR { right + 1 } else { cols }, cells.saturating_sub(has), true, col + 1);
         }
         if row < self.screen.rows() {
-            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
-            // A wide character's other half written over or parted, either side, is a blank: drawn if the span cleared
-            // ends short of the row's end, else not, the lead's too (util.c:1571, 2255).
-            let right = half(&self.screen, col + cells);
-            let damage = || if col + cells + usize::from(right) < cols { blank.drawn() } else { blank };
-            if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, damage());
-            }
             // Written over, a row's first cell still says that the row goes on from the one above (a line
             // editor draws a long line again row by row), and so does one put before it. Erased, it does not.
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
-            if right {
-                self.grid().fill(row, col + cells..col + cells + 1, damage());
-            }
+            self.damage_wide(row, col, col + cells, blank);
             self.grid().put(row, col, text, wide, pen);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
@@ -1819,7 +1830,7 @@ impl Term {
         self.settle();
         let screen = |at: At| match at {
             At::Text(line, bytes) => self.screen_place(line, bytes).map_or(at, |(row, col)| At::Screen(row, col)),
-            screen => screen,
+            screen @ At::Screen(..) => screen,
         };
         let screens: Vec<At> = self.marks.iter().map(|mark| screen(mark.0)).collect();
         self.marks.iter_mut().zip(screens).for_each(|(mark, at)| mark.0 = at);
@@ -1907,18 +1918,9 @@ impl Term {
             let (now, later) = run.split_at_checked(limit.saturating_sub(col).min(run.len())).unwrap_or_default();
             let Some(&last) = now.last() else { return };
             let (end, blank) = (col + now.len(), self.blank());
-            // As `place` leaves the cells around them and the last character's.
-            let half = |screen: &Screen, col: usize| screen.cell(row, col).is_some_and(Cell::is_tail);
-            let right = half(&self.screen, end);
-            let damage = || if end + usize::from(right) < cols { blank.drawn() } else { blank };
-            if col > 0 && half(&self.screen, col) {
-                self.grid().fill(row, col - 1..col, damage());
-            }
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
             let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
-            if right {
-                self.grid().fill(row, end..end + 1, damage());
-            }
+            self.damage_wide(row, col, end, blank);
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
             // (A character of ASCII is told by itself what joins it: whatever came before.)
@@ -2437,29 +2439,23 @@ impl Term {
         match (self.csi.private, self.csi.inter, last) {
             (0, 0, b'A' | b'B') => self.move_rows(n, last == b'B'),
             (0, 0, b'e') => {
-                let high = if self.screen.cursor.origin { self.margins().1 } else { self.screen.rows() - 1 };
-                self.screen.cursor.row = row.saturating_add(n).min(high);
-                self.screen.cursor.wrap = false;
+                (self.screen.cursor.row, self.screen.cursor.wrap) =
+                    (row.saturating_add(n).min(self.bounds().0.1), false);
             }
             (0, 0, b'C' | b'D') => self.move_cols(n, last == b'C'),
-            (0, 0, b'a') => {
-                let limit = if self.screen.cursor.origin { self.h_margins().1 } else { self.screen.cols() - 1 };
-                self.move_to_col(col.saturating_add(n).min(limit));
-            }
+            (0, 0, b'a') => self.move_to_col(col.saturating_add(n).min(self.bounds().1.1)),
             (0, 0, b'E' | b'F') => {
                 self.move_rows(n, last == b'E');
                 self.carriage_return();
             }
             (0, 0, b'G' | b'`') => {
-                let (left, right) =
-                    if self.screen.cursor.origin { self.h_margins() } else { (0, self.screen.cols() - 1) };
+                let (left, right) = self.bounds().1;
                 self.move_to_col((left + n - 1).min(right));
             }
             (0, 0, b'H' | b'f') => self.move_to(n - 1, self.arg(1, 1) - 1),
             (0, 0, b'd') => {
-                let (low, high) = if self.screen.cursor.origin { self.margins() } else { (0, self.screen.rows() - 1) };
-                self.screen.cursor.row = (low + n - 1).min(high);
-                self.screen.cursor.wrap = false;
+                let (low, high) = self.bounds().0;
+                (self.screen.cursor.row, self.screen.cursor.wrap) = ((low + n - 1).min(high), false);
             }
             (0, 0, b'I' | b'Z') => self.tab(n, last == b'Z'),
             (0 | b'?', 0, b'J' | b'K') => {
@@ -2529,8 +2525,7 @@ impl Term {
                 // highest page".)
                 // In origin mode rows count from the scroll region's top; past the screen is its edge.
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                let (off_y, off_x) =
-                    if self.screen.cursor.origin { (self.margins().0, self.h_margins().0) } else { (0, 0) };
+                let ((off_y, _), (off_x, _)) = self.bounds();
                 let (top, bottom) =
                     ((self.arg(2, 1) - 1 + off_y).min(rows - 1), (self.arg(4, rows) - 1 + off_y).min(rows - 1));
                 let (left, right) =
@@ -2580,15 +2575,10 @@ impl Term {
                 _ => {}
             },
             (b'?', 0, b'n') => self.report_status(),
-            (b'?', b'$', b'p') => {
+            (p @ (0 | b'?'), b'$', b'p') => {
                 let mode = self.arg(0, 0);
-                let answer = self.dec_mode(mode) as u8;
-                self.respond(&format!("\x1b[?{mode};{answer}$y"));
-            }
-            (0, b'$', b'p') => {
-                let mode = self.arg(0, 0);
-                let answer = self.ansi_mode(mode) as u8;
-                self.respond(&format!("\x1b[{mode};{answer}$y"));
+                let (prefix, answer) = if p == b'?' { ("?", self.dec_mode(mode)) } else { ("", self.ansi_mode(mode)) };
+                self.respond(&format!("\x1b[{prefix}{mode};{}$y", answer as u8));
             }
             (0, b'!', b'p') => self.soft_reset(),
             (0, b'"', b'p') if (61..=65).contains(&n) => {
@@ -2685,10 +2675,7 @@ impl Term {
     /// column; in origin mode counted from the margins' corner and within them, else within the screen; empty, the
     /// function is ignored. The cursor stays, and every row goes on from the one above as it did.
     fn area(&mut self, last: u8) {
-        let ((top, bottom), (left, right)) = match self.screen.cursor.origin {
-            true => (self.margins(), self.h_margins()),
-            false => ((0, self.screen.rows() - 1), (0, self.screen.cols() - 1)),
-        };
+        let ((top, bottom), (left, right)) = self.bounds();
         let at = usize::from(last == b'x');
         let (t, l) = (self.corner(at, (top, bottom), top), self.corner(at + 1, (left, right), left));
         let (b, r) = (self.corner(at + 2, (top, bottom), bottom), self.corner(at + 3, (left, right), right));
@@ -2758,12 +2745,8 @@ impl Term {
     }
 
     fn report_cursor(&mut self, extended: bool) {
-        let (row, col) = (self.screen.cursor.row, self.screen.cursor.col);
-        let (r, c) = if self.screen.cursor.origin {
-            (row.saturating_sub(self.margins().0), col.saturating_sub(self.h_margins().0))
-        } else {
-            (row, col)
-        };
+        let ((off_y, _), (off_x, _)) = self.bounds();
+        let (r, c) = (self.screen.cursor.row.saturating_sub(off_y), self.screen.cursor.col.saturating_sub(off_x));
         let (p, s) = if extended { ("?", ";1") } else { ("", "") };
         self.respond(&format!("\x1b[{p}{};{}{s}R", r + 1, c + 1));
     }

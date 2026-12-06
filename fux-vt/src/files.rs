@@ -241,8 +241,9 @@ impl FromStr for Ctl {
                 // (The text says `SIZE_MAX`: it is 500.)
                 const _: () = assert!(SIZE_MAX == 500);
                 let wrong = "resize takes COLS ROWS, each 1 to 500, and then CELLW CELLH, each 1 to 65535, or none";
-                let side =
-                    |word: Option<&str>| word.and_then(number).filter(|n| usize::from(n.get()) <= SIZE_MAX).ok_or(wrong);
+                let side = |word: Option<&str>| {
+                    word.and_then(number).filter(|n| usize::from(n.get()) <= SIZE_MAX).ok_or(wrong)
+                };
                 let (cols, rows) = (side(words.next())?, side(words.next())?);
                 let cell = match [(); 3].map(|()| words.next().map(number)) {
                     [None, ..] => None,
