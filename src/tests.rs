@@ -17,36 +17,37 @@ fn key(length: usize, name: &str, event: Option<Event>) -> Read {
 
 #[test]
 fn what_a_terminal_sends_is_read_in_one_order() {
+    use crate::keys::Edge;
     let up = Some(Event { key: (1, b'A'), shifted: None, phase: Phase::Press, alone: false });
-    for (bytes, whole, late, is) in [
+    for (bytes, edge, is) in [
         // The terminal's answer first, whenever it comes; then a report cut short: dropped at a key, else it waits.
-        (&b"\x1b]11;rgb:0/0/0\x07x"[..], false, false, Read::Answer(15, Answer::Colour(Slot::Background, [0; 3]))),
-        (b"\x1b[?62;\r", false, false, Read::Drop(6)),
-        (b"\x1b[?62;", true, false, Read::Wait),
-        (b"\x1b[?62;", true, true, Read::Drop(6)),
+        (&b"\x1b]11;rgb:0/0/0\x07x"[..], Edge::More, Read::Answer(15, Answer::Colour(Slot::Background, [0; 3]))),
+        (b"\x1b[?62;\r", Edge::More, Read::Drop(6)),
+        (b"\x1b[?62;", Edge::Pause, Read::Wait),
+        (b"\x1b[?62;", Edge::Late, Read::Drop(6)),
         // An ESC before the terminal's words is the Escape key; before `ESC [ 6` it waits for the last byte.
-        (b"\x1b\x1b]11;rgb:0/0/0\x07", false, false, key(1, "esc", None)),
-        (b"\x1b\x1b[?62", false, false, key(1, "esc", None)),
-        (b"\x1b\x1b[?62c", false, false, key(1, "esc", None)),
-        (b"\x1b\x1b[6", true, false, Read::Wait),
-        (b"\x1b\x1b[6", true, true, key(1, "esc", None)),
-        (b"\x1b\x1b[6~", false, false, key(5, "M-pgdn", None)),
-        (b"\x1b\x1b[6;20;9t", false, false, key(1, "esc", None)),
+        (b"\x1b\x1b]11;rgb:0/0/0\x07", Edge::More, key(1, "esc", None)),
+        (b"\x1b\x1b[?62", Edge::More, key(1, "esc", None)),
+        (b"\x1b\x1b[?62c", Edge::More, key(1, "esc", None)),
+        (b"\x1b\x1b[6", Edge::Pause, Read::Wait),
+        (b"\x1b\x1b[6", Edge::Late, key(1, "esc", None)),
+        (b"\x1b\x1b[6~", Edge::More, key(5, "M-pgdn", None)),
+        (b"\x1b\x1b[6;20;9t", Edge::More, key(1, "esc", None)),
         // Else a key; a control byte breaks off a key's sequence, and is a key of its own.
-        (b"\x1b[1;5", true, false, Read::Wait),
-        (b"\x1b[1;5\x03A", false, false, key(5, "", None)),
-        (b"\x03A", false, false, key(1, "C-c", None)),
-        (b"\x1b\x1b[1;5\x03A", false, false, key(6, "", None)),
+        (b"\x1b[1;5", Edge::Pause, Read::Wait),
+        (b"\x1b[1;5\x03A", Edge::More, key(5, "", None)),
+        (b"\x03A", Edge::More, key(1, "C-c", None)),
+        (b"\x1b\x1b[1;5\x03A", Edge::More, key(6, "", None)),
         // No other byte does: DEL waits, and what is no part of a sequence (UTF-8, 0x80) is read into it.
-        (b"\x1b[1\x7f", true, false, Read::Wait),
-        (b"\x1b[1;5\xc3\xa9A", false, false, key(8, "up", up)),
-        (b"\x1b[1\x80A", false, false, key(5, "up", up)),
+        (b"\x1b[1\x7f", Edge::Pause, Read::Wait),
+        (b"\x1b[1;5\xc3\xa9A", Edge::More, key(8, "up", up)),
+        (b"\x1b[1\x80A", Edge::More, key(5, "up", up)),
     ] {
-        assert_eq!(read(bytes, whole, late), is, "{:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(read(bytes, edge), is, "{:?}", String::from_utf8_lossy(bytes));
     }
     // Every control byte breaks off a key's sequence, and is not read into it.
     for c0 in 0..0x20 {
-        assert_eq!(read(&[0x1b, b'[', b'1', b';', b'5', c0, b'A'], false, false), key(5, "", None), "{c0:#04x}");
+        assert_eq!(read(&[0x1b, b'[', b'1', b';', b'5', c0, b'A'], Edge::More), key(5, "", None), "{c0:#04x}");
     }
 }
 
@@ -78,7 +79,7 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         colours.palette[1] = palette1;
         colours
     };
-    let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx { w: 9, h: 20 });
+    let (background, cell) = (|rgb| Answer::Colour(Slot::Background, rgb), CellPx::new(9, 20).unwrap());
     let ws = |cols| Winsize { cols, rows: 24, xpixel: 0, ypixel: 0 };
     let got = |p: &Probe| (p.colours(), p.cell());
     let (a, b) = (ws(80), ws(81));
@@ -133,60 +134,61 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     assert!(!probe.ask(t0 + s(11)) && !probe.over(true, t0 + s(11)));
     // An answer is begun by its head, and is then a colour's value, `rgb:` (three parts of 1 to 4 hex digits),
     // `rgba:` (four) or `#` (3, 6, 9 or 12), then BEL or ST.
+    use crate::keys::Edge;
     let answer = b"\x1b]11;rgb:ffff/ffff/ffff";
     let with = |more: &[u8]| [&answer[..], more].concat();
     let rgba = b"\x1b]11;rgba:0000/0000/0000/dddd\x1b\\";
     let taken = |bytes: &[u8], slot, value| {
-        (bytes.to_vec(), false, false, Read::Answer(bytes.len(), Answer::Colour(slot, colour(value).unwrap())))
+        (bytes.to_vec(), Edge::More, Read::Answer(bytes.len(), Answer::Colour(slot, colour(value).unwrap())))
     };
     let white = Answer::Colour(Slot::Background, [255; 3]);
-    for (bytes, whole, late, is) in [
+    for (bytes, edge, is) in [
         taken(b"\x1b]11;rgb:ffff/ffff/ffff\x07", Slot::Background, "rgb:ffff/ffff/ffff"),
         taken(b"\x1b]10;rgb:f/0f/abc\x1b\\", Slot::Foreground, "rgb:f/0f/abc"),
         taken(b"\x1b]10;#fff\x07", Slot::Foreground, "#fff"),
         taken(b"\x1b]10;#ffffff000000\x07", Slot::Foreground, "#ffffff000000"),
         taken(b"\x1b]4;255;rgb:0/0/0\x07", Slot::Indexed(255), "rgb:0/0/0"),
         taken(rgba, Slot::Background, "rgb:0000/0000/0000"),
-        (with(b"\x1b\\q"), false, false, Read::Answer(25, white)),
+        (with(b"\x1b\\q"), Edge::More, Read::Answer(25, white)),
         // Begun, it waits for its end whatever the time between its bytes, to its deadline.
-        (b"\x1b]11;".to_vec(), true, false, Read::Wait),
-        (with(b"\x1b"), true, false, Read::Wait),
-        (with(b"\x1b"), true, true, Read::Drop(23)),
-        (with(b""), true, true, Read::Drop(23)),
+        (b"\x1b]11;".to_vec(), Edge::Pause, Read::Wait),
+        (with(b"\x1b"), Edge::Pause, Read::Wait),
+        (with(b"\x1b"), Edge::Late, Read::Drop(23)),
+        (with(b""), Edge::Late, Read::Drop(23)),
         // It is read to its end, then judged: a value that is none is dropped whole (a 5th digit; a 4th part; a bad
         // alpha; a value not whole; another form), and a lone ESC ends it as ST does (its value judged, the ESC next).
         // A key typed after a reply cut short is its value, and waits with it.
-        (with(b"q"), true, false, Read::Wait),
-        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), true, false, Read::Drop(16)),
-        (with(b"\x1b[A"), true, false, Read::Answer(23, white)),
-        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), false, false, Read::Drop(19)),
-        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), false, false, Read::Drop(17)),
-        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), false, false, Read::Drop(30)),
-        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), false, false, Read::Drop(25)),
-        (b"\x1b]11;#ffff\x07".to_vec(), false, false, Read::Drop(11)),
-        (b"\x1b]11;red\x1b\\".to_vec(), false, false, Read::Drop(10)),
-        (b"\x1b]11;rgbx".to_vec(), false, false, Read::Wait),
+        (with(b"q"), Edge::Pause, Read::Wait),
+        (b"\x1b]11;rgb:ffff/ff\x1b[A".to_vec(), Edge::Pause, Read::Drop(16)),
+        (with(b"\x1b[A"), Edge::Pause, Read::Answer(23, white)),
+        (b"\x1b]11;rgb:fffff/0/0\x07q".to_vec(), Edge::More, Read::Drop(19)),
+        (b"\x1b]11;rgb:0/0/0/0\x07".to_vec(), Edge::More, Read::Drop(17)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff/junk\x07".to_vec(), Edge::More, Read::Drop(30)),
+        (b"\x1b]11;rgba:ffff/ffff/ffff\x07".to_vec(), Edge::More, Read::Drop(25)),
+        (b"\x1b]11;#ffff\x07".to_vec(), Edge::More, Read::Drop(11)),
+        (b"\x1b]11;red\x1b\\".to_vec(), Edge::More, Read::Drop(10)),
+        (b"\x1b]11;rgbx".to_vec(), Edge::More, Read::Wait),
         // Another control byte breaks it off: it and those after it are keys (Enter, Ctrl-A, CAN); so do 64 bytes
         // of value with no end, at the 64th.
-        (with(b"q\r"), false, false, Read::Drop(24)),
-        (with(b"\x01\x07"), false, false, Read::Drop(23)),
-        (with(b"\x18"), false, false, Read::Drop(23)),
-        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), false, false, Read::Wait),
-        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), false, false, Read::Drop(69)),
+        (with(b"q\r"), Edge::More, Read::Drop(24)),
+        (with(b"\x01\x07"), Edge::More, Read::Drop(23)),
+        (with(b"\x18"), Edge::More, Read::Drop(23)),
+        ([&b"\x1b]11;"[..], &[b'f'; 64]].concat(), Edge::More, Read::Wait),
+        ([&b"\x1b]11;"[..], &[b'f'; 65]].concat(), Edge::More, Read::Drop(69)),
         // Before it is begun, what may become one waits only for more at once; else it is keys (Alt-]).
-        (b"\x1b]4;25".to_vec(), false, false, Read::Wait),
-        (b"\x1b]4;25".to_vec(), true, false, key(2, "M-]", None)),
-        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
-        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), false, false, key(2, "M-]", None)),
-        (b"\x1b]xy".to_vec(), false, false, key(2, "M-]", None)),
-        (b"\x1b".to_vec(), false, false, Read::Wait),
-        (b"\x1b".to_vec(), true, false, key(1, "esc", None)),
+        (b"\x1b]4;25".to_vec(), Edge::More, Read::Wait),
+        (b"\x1b]4;25".to_vec(), Edge::Pause, key(2, "M-]", None)),
+        (b"\x1b]4;256;rgb:0/0/0\x07".to_vec(), Edge::More, key(2, "M-]", None)),
+        (b"\x1b]12;rgb:0/0/0\x07".to_vec(), Edge::More, key(2, "M-]", None)),
+        (b"\x1b]xy".to_vec(), Edge::More, key(2, "M-]", None)),
+        (b"\x1b".to_vec(), Edge::More, Read::Wait),
+        (b"\x1b".to_vec(), Edge::Pause, key(1, "esc", None)),
     ] {
-        assert_eq!(read(&bytes, whole, late), is, "{:?}", String::from_utf8_lossy(&bytes));
+        assert_eq!(read(&bytes, edge), is, "{:?}", String::from_utf8_lossy(&bytes));
     }
     // Cut anywhere after its head, a whole one waits for the rest (the kitty protocol's keys: no quiet ends it).
     for cut in 5..rgba.len() {
-        assert_eq!(read(&rgba[..cut], true, false), Read::Wait, "{cut}");
+        assert_eq!(read(&rgba[..cut], Edge::Pause), Read::Wait, "{cut}");
     }
     // The answer about the cell (`CSI 6 ; H ; W t`) is a control sequence, read to its last byte as fux-vt reads one: one
     // whose first number is 6 and last byte `t` is `6 ; H ; W`, H and W 1 to 65535, or dropped whole; one of another
@@ -196,20 +198,20 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
     let whole = b"\x1b[6;20;9t";
     for cut in 2..whole.len() {
         let quiet = if cut < 3 { key(2, "M-[", None) } else { Read::Wait };
-        assert_eq!((read(&whole[..cut], false, false), read(&whole[..cut], true, false)), (Read::Wait, quiet), "{cut}");
+        assert_eq!((read(&whole[..cut], Edge::More), read(&whole[..cut], Edge::Pause)), (Read::Wait, quiet), "{cut}");
     }
     let press = |code, last| Some(Event { key: (code, last), shifted: None, phase: Phase::Press, alone: false });
     let (sized, dropped) = (
-        |length, w, h| Read::Answer(length, Answer::Cell(CellPx { w, h })),
-        |bytes: &'static [u8]| (bytes, false, Read::Drop(bytes.len())),
+        |length, w, h| Read::Answer(length, Answer::Cell(CellPx::new(w, h).unwrap())),
+        |bytes: &'static [u8]| (bytes, Edge::More, Read::Drop(bytes.len())),
     );
-    for (bytes, late, is) in [
-        (&whole[..], false, Read::Answer(9, Answer::Cell(cell))),
-        (b"\x1b[6;65535;1tq", false, sized(12, 1, 65535)),
-        (b"\x1b[6;020;09t", false, Read::Answer(11, Answer::Cell(cell))),
+    for (bytes, edge, is) in [
+        (&whole[..], Edge::More, Read::Answer(9, Answer::Cell(cell))),
+        (b"\x1b[6;65535;1tq", Edge::More, sized(12, 1, 65535)),
+        (b"\x1b[6;020;09t", Edge::More, Read::Answer(11, Answer::Cell(cell))),
         // Broken off by a byte that cannot be in it (it and those after it are keys), or its deadline.
-        (b"\x1b[6;20;\r", false, Read::Drop(7)),
-        (b"\x1b[6;20;9", true, Read::Drop(8)),
+        (b"\x1b[6;20;\r", Edge::More, Read::Drop(7)),
+        (b"\x1b[6;20;9", Edge::Late, Read::Drop(8)),
         // Junk, dropped whole: a number past 65535, a 0, a fourth number, a sign, none.
         dropped(b"\x1b[6;20;65536t"),
         dropped(b"\x1b[6;0;9t"),
@@ -219,17 +221,17 @@ fn a_viewer_asks_its_terminals_colours_one_set_at_a_time_and_tells_their_answers
         // (Read as fux-vt parts them: an intermediate byte, a part after a colon.)
         dropped(b"\x1b[6$t"),
         dropped(b"\x1b[6:0;20;9t"),
-        (b"\x1b[6$tq", false, Read::Drop(5)),
-        (b"\x1b[006;20;9t", false, Read::Answer(11, Answer::Cell(cell))),
-        (b"\x1b[00", false, Read::Wait),
+        (b"\x1b[6$tq", Edge::More, Read::Drop(5)),
+        (b"\x1b[006;20;9t", Edge::More, Read::Answer(11, Answer::Cell(cell))),
+        (b"\x1b[00", Edge::More, Read::Wait),
         // Keys (Ctrl-PgDn, PgDn, Up, a sequence of another last byte), and another first number.
-        (b"\x1b[6;5~", false, key(6, "C-pgdn", press(6, b'~'))),
-        (b"\x1b[6~", false, key(4, "pgdn", press(6, b'~'))),
-        (b"\x1b[A", false, key(3, "up", press(1, b'A'))),
-        (b"\x1b[6;20;9q", false, key(9, "", None)),
-        (b"\x1b[4;20;9t", false, key(9, "", None)),
+        (b"\x1b[6;5~", Edge::More, key(6, "C-pgdn", press(6, b'~'))),
+        (b"\x1b[6~", Edge::More, key(4, "pgdn", press(6, b'~'))),
+        (b"\x1b[A", Edge::More, key(3, "up", press(1, b'A'))),
+        (b"\x1b[6;20;9q", Edge::More, key(9, "", None)),
+        (b"\x1b[4;20;9t", Edge::More, key(9, "", None)),
     ] {
-        assert_eq!(read(bytes, false, late), is, "{:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(read(bytes, edge), is, "{:?}", String::from_utf8_lossy(bytes));
     }
 }
 
@@ -935,7 +937,7 @@ mod input_prop {
             2 => format!("\x1b[{}6;{h};{w}t", "0".repeat(1025)),
             3.. => format!("\x1b[6;{h};{w}t"),
         };
-        (raw.into_bytes(), CellPx { w, h }, 2)
+        (raw.into_bytes(), CellPx::new(w, h).unwrap(), 2)
     }
     fn split_steps(rng: &mut Rng, wire: &[u8], sens: &[bool], kitty: bool, scripts: bool) -> Vec<Step> {
         let (mut steps, mut pos, mut elapsed) = (if kitty { vec![feed(b"\x1b[?1u")] } else { Vec::new() }, 0, 0u64);

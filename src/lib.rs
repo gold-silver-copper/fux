@@ -169,8 +169,11 @@ pub fn plain(text: &str) -> String {
 }
 
 /// What tells one writing of a file from the next: its number, its time and its length.
-pub type Stamp = Option<(u64, i64, i64, u64)>;
-pub fn stamp(file: fs::Metadata) -> (u64, i64, i64, u64) {
+pub type Meta = (u64, i64, i64, u64);
+
+/// A file's `Meta` when present, or `None` when absent.
+pub type Stamp = Option<Meta>;
+pub fn stamp(file: fs::Metadata) -> Meta {
     (file.ino(), file.mtime(), file.mtime_nsec(), file.len())
 }
 
@@ -363,7 +366,7 @@ fn wait(args: &[OsString]) -> Result<(), String> {
 fn run(args: &[OsString]) -> Result<(), Failed> {
     let rest = args.get(1..).unwrap_or(&[]);
     let done = match args.first().and_then(|a| a.to_str()) {
-        Some("dir") => say(session()?.as_os_str().as_bytes()),
+        Some("dir") if rest.is_empty() => say(session()?.as_os_str().as_bytes()),
         Some("start") => return start(rest),
         Some("wait") => wait(rest),
         Some("lib") if rest.is_empty() => lib(),

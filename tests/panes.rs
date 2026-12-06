@@ -1119,6 +1119,7 @@ fn fux_has_no_variable_of_its_own_and_a_command_typed_in_a_pane_means_what_it_me
     let (above, named) = (session.root().parent().unwrap(), session.root().file_name().unwrap());
     let out = session.fux().current_dir(above).env("XDG_RUNTIME_DIR", named).arg("dir").run();
     assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{}\n", session.0.display()));
+    assert!(!session.fux().args(["dir", "extra"]).run().status.success());
     // And a command of a test that was told no session of a test's has none it can make anything in:
     // not the one of whoever runs the tests.
     let none = Command::new(me).arg("dir").run();
@@ -1384,7 +1385,7 @@ until [ -e "$s/.go" ]; do sleep 0.05; done
     send(&view.join("in"), "\x14");
     until("the second script has said what it was told", || inner.0.join(".told.2").exists());
     assert_eq!(read(&inner.0.join(".told.2")), told(2, "b"));
-    assert_eq!((has(&own), fs::read_link(own.join("1/pane")).unwrap()), ("1 2 ctl cwd".to_string(), a.clone()));
+    assert_eq!((has(&own), fs::read_link(own.join("1/pane")).unwrap()), ("1 2 ctl cwd".to_string(), a));
     // A script's folder goes when the script has ended.
     fs::write(inner.0.join(".go"), "").unwrap();
     until("the folders of the two scripts are gone", || has(&own) == "ctl cwd");

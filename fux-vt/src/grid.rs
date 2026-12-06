@@ -578,21 +578,14 @@ impl Grid {
             return;
         }
         let n = n.min(bottom - top + 1);
-        if up {
-            for dst in top..bottom + 1 - n {
-                self.copy_cols(dst + n, dst, cols.clone(), blank);
-            }
-            for dst in bottom + 1 - n..=bottom {
-                self.fill(dst, cols.clone(), blank);
-            }
+        let clear = if up {
+            (top..bottom + 1 - n).for_each(|dst| self.copy_cols(dst + n, dst, cols.clone(), blank));
+            bottom + 1 - n..=bottom
         } else {
-            for dst in (top + n..=bottom).rev() {
-                self.copy_cols(dst - n, dst, cols.clone(), blank);
-            }
-            for dst in top..top + n {
-                self.fill(dst, cols.clone(), blank);
-            }
-        }
+            (top + n..=bottom).rev().for_each(|dst| self.copy_cols(dst - n, dst, cols.clone(), blank));
+            top..=top + n - 1
+        };
+        clear.for_each(|dst| self.fill(dst, cols.clone(), blank));
     }
 
     /// Copies columns `cols` of row `from` onto row `to` (`from != to`), repairing any wide character
@@ -635,9 +628,7 @@ impl Grid {
             }
         }
         row.continues &= cols.start > 0;
-        if !row.gaps.is_empty() {
-            row.gaps.retain(|gap| !cols.contains(gap));
-        }
+        row.gaps.retain(|gap| !cols.contains(gap));
     }
 
     /// Moves the rows `rows` up by `n` (`up`), those at the top coming in at the bottom, or down.

@@ -288,21 +288,29 @@ pub enum Answer {
     Cell(CellPx),
 }
 
-/// What the start of `bytes` is, in this order. `whole`: nothing more came at once (with keys in the kitty protocol's
-/// form never: there what begins with ESC waits for its end); `late`: the bytes were held past their deadline, and are
-/// judged as they stand. First the terminal's own words, whenever they come (`words`). An ESC just before them is the
-/// Escape key by itself; before what may be the cell's answer (`ESC [ 6`) it waits with it for its last byte,
-/// `ESC ESC [ 6 ~` being Alt-PgDn, one key, and at the deadline it is the Escape key and the answer begun is dropped.
-/// Else the key (`next`).
-pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
-    if let Some(read) = words(bytes, whole, late) {
+/// Whether more bytes may still arrive (`More`), a pause ended (`Pause`, so a lone ESC is Escape,
+/// while an in-flight answer still waits), or the deadline elapsed (`Late`, nothing waits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    More,
+    Pause,
+    Late,
+}
+
+/// What the start of `bytes` is, in this order: first the terminal's own words (`words`), then a key (`next`).
+/// An ESC just before the terminal's words is the Escape key by itself; before what may be the cell's answer
+/// (`ESC [ 6`) it waits with it for its last byte (`ESC ESC [ 6 ~` being Alt-PgDn), and at `Edge::Late` it is
+/// the Escape key and the answer begun is dropped.
+pub fn read(bytes: &[u8], edge: Edge) -> Read {
+    if let Some(read) = words(bytes, edge) {
         return read;
     }
     let after = bytes.get(1..).filter(|_| bytes.starts_with(b"\x1b\x1b")).unwrap_or_default();
-    let said = words(after, whole, late);
-    if !late && matches!(after, [0x1b, b'[', b'0'..=b'9', ..]) && said == Some(Read::Wait) {
+    let said = words(after, edge);
+    if edge != Edge::Late && matches!(after, [0x1b, b'[', b'0'..=b'9', ..]) && said == Some(Read::Wait) {
         return Read::Wait;
     }
+    let whole = edge != Edge::More;
     let alone = said.is_some() || matches!(next(after, whole, true), Some((_, Input::Report(_))));
     next(if alone { b"\x1b" } else { bytes }, whole || alone, true)
         .map_or(Read::Wait, |(length, input)| Read::Input(length, input))
@@ -310,8 +318,8 @@ pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
 
 /// The terminal's words at the start of `bytes` (an answer to the viewer's questions, or a report cut short), or none.
 /// A colour's is begun by `ESC ] 10;`, `11;` or `4;N;` (N 0 to 255); before that, what may still become one waits for
-/// more only while the terminal sends more at once (`whole`: it did not), else it is keys (`ESC ]`: Alt-]). Begun, it
-/// waits for its end however its bytes come, to its deadline (`late`: past it, it is dropped, and an ESC after it is a
+/// more only while the terminal sends more at once (`Edge::More`), else it is keys (`ESC ]`: Alt-]). Begun, it waits
+/// for its end however its bytes come, to its deadline (`Edge::Late`: past it, it is dropped, and an ESC after it is a
 /// key), read as the control string it is (ECMA-48): to BEL or ST (`ESC \`; a lone ESC ends it too, and begins what
 /// follows), then judged: `rgb:` and three parts of 1 to 4 hex digits parted by `/`, `rgba:` and four, or `#` and 3, 6,
 /// 9 or 12 hex digits is the colour, anything else is dropped whole. Another control byte (Enter, Ctrl-C, CAN, SUB)
@@ -323,12 +331,11 @@ pub fn read(bytes: &[u8], whole: bool, late: bool) -> Read {
 /// colour's does, however long, and a byte that can be in no control sequence (a control) breaks it off as it does a
 /// colour's. So does a report that has not ended (`ESC [ ?` or `ESC [ <`, then parameters): no byte of it is a key, and
 /// no key waits behind it.
-fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
-    // (How many bytes of it can go on, and whether it waits for more.)
+fn words(bytes: &[u8], edge: Edge) -> Option<Read> {
     let (at, waits) = if let Some(text) = bytes.strip_prefix(b"\x1b]") {
         let (start, slot) = match head(text) {
             Ok(head) => head,
-            Err(maybe) => return (maybe && !whole).then_some(Read::Wait),
+            Err(maybe) => return (maybe && edge == Edge::More).then_some(Read::Wait),
         };
         // (Its value: what comes before BEL, ESC or another control, `OSC_MAX` bytes at most.)
         let body = text.get(start..).unwrap_or_default();
@@ -358,8 +365,8 @@ fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
             Some(b't') if six => {
                 let mut fields = body.split(|b| *b == b';').map(number);
                 return Some(match [(); 4].map(|()| fields.next()) {
-                    [Some(Some(6)), Some(Some(h @ 1..)), Some(Some(w @ 1..)), None] => {
-                        Read::Answer(at + 1, Answer::Cell(CellPx { w, h }))
+                    [Some(Some(6)), Some(Some(h)), Some(Some(w)), None] if let Some(cell) = CellPx::new(w, h) => {
+                        Read::Answer(at + 1, Answer::Cell(cell))
                     }
                     _ => Read::Drop(at + 1),
                 });
@@ -372,7 +379,7 @@ fn words(bytes: &[u8], whole: bool, late: bool) -> Option<Read> {
             _ => return None,
         }
     };
-    Some(if waits && !late { Read::Wait } else { Read::Drop(at) })
+    Some(if waits && edge != Edge::Late { Read::Wait } else { Read::Drop(at) })
 }
 
 /// A colour's value: `colour`'s, or `rgba:` and four parts of 1 to 4 hex digits, the alpha passed over.

@@ -46,9 +46,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// What a frame is drawn from, other than the terminal's size.
 #[derive(PartialEq)]
 struct From {
-    /// The pane shown, and whether there is a tab at all.
+    /// The pane shown.
     pane: Option<PathBuf>,
-    tabless: bool,
     message: String,
     /// Whether the terminal joins characters as fux does, and whether its window has the keys.
     joins: bool,
@@ -69,8 +68,8 @@ struct Pane {
     folder: Option<Folder>,
     /// The pane's `generation` file when its files were last read.
     seen: Seen,
-    /// That file as the last look found it, and whether its number was odd: read again when it is another.
-    looked: (Stamp, bool),
+    /// That file as the last look found it (absent, even, or odd): read again when it is another.
+    looked: Gen,
     screen: Shown,
     state: String,
     /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
@@ -148,14 +147,13 @@ pub(crate) struct View {
     kitty: bool,
     /// The keys that are down, as far as the terminal tells, whose press went to a pane: which
     /// pane, and which folder that was. Any other is the viewer's own to its end.
-    down: Vec<((u32, u8), (PathBuf, Folder))>,
+    down: Vec<(keys::Key, (PathBuf, Folder))>,
     /// Whether the terminal joins characters into clusters as fux does (its mode 2027), and who turned that on.
     joins: Joins,
     /// The pane that was told it has the keys (it asked to be told: mode 1004).
     pub(crate) told_focus: Option<PathBuf>,
-    /// Each tab's `notice` as it was last looked at: the file's stamp, and whether it has one
-    /// this viewer has not shown while that tab was shown yet.
-    notices: HashMap<String, (Stamp, bool)>,
+    /// Each tab's `notice` file stamp as last looked at.
+    notices: HashMap<String, Stamp>,
     cursor: String,
     /// What the terminal was last asked to report (the mouse, its window's focus).
     modes: String,
@@ -189,13 +187,19 @@ enum Joins {
     Ours,
 }
 
-/// A key script that still runs, with its folder (removed when it is let go); when it started while the keys wait for it (two seconds, or
-/// while a pane it showed is shown); and whether it showed a pane: the keys wait for it again when that pane has ended.
+/// How keys wait on a running script: until its deadline, paused while a pane it showed is shown, or done.
+#[derive(Clone, Copy)]
+enum Wait {
+    Until(Instant),
+    Showed,
+    Done,
+}
+
+/// A key script that still runs, with its folder (removed when it is let go) and how keys wait for it.
 struct Script {
     child: Child,
     _own: Own,
-    waits: Option<Instant>,
-    showed: bool,
+    wait: Wait,
 }
 
 /// What puts the terminal back when the viewer leaves, however it leaves short of being killed;
@@ -330,9 +334,10 @@ impl View {
             // One that takes longer than two seconds is left running and the keys go on.
             // (One that has ended is let go, and its folder with it.)
             self.scripts.retain_mut(|script| !matches!(script.child.try_wait(), Ok(Some(_))));
-            for script in self.scripts.iter_mut().filter(|s| s.waits.is_some_and(|at| at.elapsed() > SCRIPT_WAIT)) {
-                self.message = "a key script is still running: keys no longer wait for it".into();
-                script.waits = None;
+            for s in self.scripts.iter_mut().filter(|s| matches!(s.wait, Wait::Until(at) if at.elapsed() > SCRIPT_WAIT))
+            {
+                (self.message, s.wait) =
+                    ("a key script is still running: keys no longer wait for it".into(), Wait::Done);
             }
             let n = (&*ctl).read(&mut buffer).unwrap_or(0);
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
@@ -393,7 +398,7 @@ impl View {
     fn waiting(&self) -> bool {
         #[cfg(test)]
         let false = self.hook.as_ref().is_some_and(|ran| !ran.is_empty()) else { return true };
-        self.scripts.iter().any(|script| script.waits.is_some())
+        self.scripts.iter().any(|script| matches!(script.wait, Wait::Until(_)))
     }
     #[cfg(test)]
     pub(crate) const WAITING: fn(&Self) -> bool = Self::waiting;
@@ -442,10 +447,11 @@ impl View {
         self.listed = Some((folder, unborn, Instant::now()));
         let had = std::mem::replace(&mut self.tabs, tabs);
         if !self.focus.as_ref().is_some_and(|focus| self.tabs.contains(focus)) {
-            let after = had.iter().skip_while(|name| Some(*name) != self.focus.as_ref()).skip(1);
-            let next = after.clone().find(|name| self.tabs.contains(name)).cloned();
-            self.focus = if self.focus.is_some() { next.or_else(|| self.tabs.last().cloned()) } else { None };
-            self.focus = self.focus.take().or_else(|| self.tabs.first().cloned());
+            let after = self.focus.as_ref().and_then(|focus| {
+                had.iter().skip_while(|name| *name != focus).skip(1).find(|name| self.tabs.contains(name))
+            });
+            self.focus =
+                after.or_else(|| self.focus.as_ref().and_then(|_| self.tabs.last())).or(self.tabs.first()).cloned();
         }
         if self.tabs.is_empty() && (first || !had.is_empty()) {
             let empty = self.keys.join(".empty");
@@ -464,10 +470,6 @@ impl View {
 
     /// A line a script printed: a command of the viewer's, or else a message to show.
     fn command(&mut self, line: &str) {
-        let step = |tabs: &[String], focus: &Option<String>, by: usize| {
-            let at = tabs.iter().position(|name| Some(name) == focus.as_ref())?;
-            tabs.get((at + by) % tabs.len()).cloned()
-        };
         match line.split_once(' ').unwrap_or((line, "")) {
             // (A name that has no folder is shown too: an empty workspace.)
             ("workspace", name) if !is_name(name) => self.message = format!("no workspace {name}"),
@@ -487,7 +489,9 @@ impl View {
             }
             (way @ ("next" | "prev"), "") => {
                 let by = if way == "next" { 1 } else { self.tabs.len().saturating_sub(1) };
-                self.focus = step(&self.tabs, &self.focus, by).or(self.focus.take());
+                let at = self.tabs.iter().position(|name| Some(name) == self.focus.as_ref());
+                self.focus =
+                    at.and_then(|at| self.tabs.get((at + by) % self.tabs.len()).cloned()).or(self.focus.take());
             }
             ("show", dir)
                 if let Some(folder) =
@@ -497,8 +501,8 @@ impl View {
                 self.shown.retain(|(_, was)| *was != folder);
                 self.shown.push((dir.into(), folder));
                 // The keys are the shown pane's now: they wait for no script while it is shown.
-                for script in self.scripts.iter_mut().filter(|script| script.waits.is_some()) {
-                    (script.waits, script.showed) = (None, true);
+                for script in self.scripts.iter_mut().filter(|s| matches!(s.wait, Wait::Until(_))) {
+                    script.wait = Wait::Showed;
                 }
             }
             ("show", dir) => self.message = format!("no pane {dir}"),
@@ -550,8 +554,12 @@ impl View {
             // words, and waits for its end however slowly it comes; else only for a moment (`whole`).
             // (Every part of what was held past its deadline is late: an answer begun in it never waits, and an
             // ESC held in it is let go.)
-            let late = old.is_some();
-            let (length, input) = match keys::read(rest, late || (whole && !self.kitty), late) {
+            let edge = match (old.is_some(), whole && !self.kitty) {
+                (true, _) => keys::Edge::Late,
+                (false, true) => keys::Edge::Pause,
+                (false, false) => keys::Edge::More,
+            };
+            let (length, input) = match keys::read(rest, edge) {
                 keys::Read::Input(length, input) => (length, input),
                 keys::Read::Wait if old.take().is_some() => continue,
                 keys::Read::Wait => {
@@ -658,7 +666,7 @@ impl View {
     }
 
     /// Looks at the `notice` of every tab: a new one is passed on to this terminal once (the bell
-    /// as a bell, words as a notice), said in the corner, and remembered until its tab is shown.
+    /// as a bell, words as a notice) and said in the corner.
     /// (At the `first` look at a workspace, what is there is old, and is not rung.)
     fn notices(&mut self, directory: &Path, first: bool) {
         if self.notices.len() > 4000 {
@@ -667,13 +675,13 @@ impl View {
         for name in self.tabs.clone() {
             let file = directory.join(&name).join("notice");
             let named: Stamp = fs::metadata(&file).ok().filter(|m| m.is_file()).map(stamp);
-            if self.notices.get(&name).is_some_and(|(was, _)| *was == named) {
+            if self.notices.get(&name) == Some(&named) {
                 continue;
             }
             // (Which notice it is is asked of the open file its words are read from; of its name where none opens.)
             let file = sys::open(&file, false);
             let stamp = file.as_ref().map_or(named, |f| f.metadata().ok().filter(|m| m.is_file()).map(stamp));
-            self.notices.insert(name.clone(), (stamp, stamp.is_some() && self.focus.as_ref() != Some(&name)));
+            self.notices.insert(name.clone(), stamp);
             if file.is_ok() && stamp.is_some() && !first {
                 let text = String::from_utf8_lossy(&crate::read(file, 1200).0).into_owned();
                 let words = text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, words)| words);
@@ -813,7 +821,7 @@ impl View {
         });
         script.current_dir(&folder.0).stdin(Stdio::null()).stdout(out).stderr(err);
         match told.and_then(|()| script.spawn()) {
-            Ok(child) => self.scripts.push(Script { child, _own: folder, waits: Some(Instant::now()), showed: false }),
+            Ok(child) => self.scripts.push(Script { child, _own: folder, wait: Wait::Until(Instant::now()) }),
             Err(e) => self.message = format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy()),
         }
     }
@@ -851,8 +859,8 @@ impl View {
         }
         if had && self.shown.is_empty() {
             // (A script that showed it and still runs has the keys wait for what it does next, as at its start.)
-            for script in self.scripts.iter_mut().filter(|script| script.showed) {
-                (script.waits, script.showed) = (Some(Instant::now()), false);
+            for script in self.scripts.iter_mut().filter(|s| matches!(s.wait, Wait::Showed)) {
+                script.wait = Wait::Until(Instant::now());
             }
         }
     }
@@ -883,10 +891,6 @@ impl View {
         self.list(false);
         self.end_show();
         let current = self.current();
-        // What the tab shown had to say has been seen.
-        if let Some(seen) = self.focus.as_ref().and_then(|focus| self.notices.get_mut(focus)) {
-            seen.1 = false;
-        }
         // (With no pane to look at, none was looked at last: what it copies meanwhile is old when it is come back to.)
         self.copied = self.copied.take().filter(|_| current.is_some());
         // Another folder under the path, or another path: another pane, of which nothing is known yet.
@@ -910,13 +914,12 @@ impl View {
         let pane = &mut self.pane;
         pane.looked = generation(&directory, pane.looked);
         let seen = match pane.seen {
-            Seen::Read(seen) if pane.looked.1 && held => seen,
-            _ => pane.looked.0,
+            Seen::Read(seen) if pane.looked.is_some_and(|(_, odd)| odd) && held => seen,
+            _ => pane.looked.map(|(s, _)| s),
         };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
-        let (pane, tabless, message, joins) =
-            (current.clone(), self.tabs.is_empty(), self.message.clone(), self.joins != Joins::No);
-        let from = From { pane, tabless, message, joins, window: self.window, seen, held, clipboard, cell };
+        let (pane, message, joins) = (current.clone(), self.message.clone(), self.joins != Joins::No);
+        let from = From { pane, message, joins, window: self.window, seen, held, clipboard, cell };
         if !cleared && self.from.as_ref() == Some(&from) {
             return Ok(false);
         }
@@ -955,10 +958,7 @@ impl View {
             }
             for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
                 for (x, slot) in row.iter_mut().enumerate() {
-                    let here = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
-                    // Half a wide character at the terminal's edge is drawn as a blank.
-                    let cut = x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail);
-                    let mut cell = if cut { blank(here.style) } else { here };
+                    let mut cell = fit_cell(pane.screen.cell_at(y, x), || pane.screen.cell_at(y, x + 1), x + 1 == w);
                     // A character your terminal may draw wider than fux counts it (it may not join what
                     // fux joins) would there reach past the edge: a `?` stands in each of its columns.
                     // (A terminal that says it joins characters as fux does draws it as fux counts it.)
@@ -1119,6 +1119,12 @@ impl View {
     }
 }
 
+/// A cell fitted to a row edge: a missing cell or half of a wide character cut at the last column becomes a blank.
+fn fit_cell<'a>(here: Option<CellRef<'a>>, next: impl FnOnce() -> Option<CellRef<'a>>, last: bool) -> CellRef<'a> {
+    let here = here.unwrap_or_else(|| blank(Style::default()));
+    if last && next().is_some_and(|next| next.width == Width::Tail) { blank(here.style) } else { here }
+}
+
 /// A blank cell of `style`'s background.
 fn blank(style: Style) -> CellRef<'static> {
     CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() }, link: None }
@@ -1179,9 +1185,7 @@ fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
         left.set(blank(left.style));
     }
     for (i, slot) in row.iter_mut().skip(x).take(room).enumerate() {
-        let cut = i + 1 == room && cell(i + 1).is_some_and(|next| next.width == Width::Tail);
-        let here = cell(i).unwrap_or_else(|| blank(Style::default()));
-        slot.set(if cut { blank(here.style) } else { here });
+        slot.set(fit_cell(cell(i), || cell(i + 1), i + 1 == room));
     }
 }
 
@@ -1309,12 +1313,15 @@ fn releases(directory: &Path) -> bool {
     asks(directory).keys & 2 != 0
 }
 
+/// A pane's `generation` file as last observed: its metadata stamp and whether its number is odd (absent = `None`).
+type Gen = Option<(crate::Meta, bool)>;
+
 /// A pane's `generation` as a look finds it: which file, and whether its number is odd (its holder is
 /// writing), which is read when the file is another than the one `known`.
-fn generation(directory: &Path, known: (Stamp, bool)) -> (Stamp, bool) {
-    let stamp = fs::metadata(directory.join("generation")).ok().filter(fs::Metadata::is_file).map(stamp);
-    let odd = || text(&directory.join("generation"), 32).trim().parse::<u64>().is_ok_and(|number| number % 2 == 1);
-    (stamp, if stamp == known.0 { known.1 } else { odd() })
+fn generation(directory: &Path, known: Gen) -> Gen {
+    let meta = fs::metadata(directory.join("generation")).ok().filter(fs::Metadata::is_file).map(stamp)?;
+    let odd = || text(&directory.join("generation"), 32).trim().parse::<u64>().is_ok_and(|n| n % 2 == 1);
+    Some((meta, known.filter(|(was, _)| *was == meta).map_or_else(odd, |(_, odd)| odd)))
 }
 
 /// Whether a pane's files were read, and if so, its `generation` file (a stamp, or none) as it was then.
@@ -1347,7 +1354,7 @@ impl Pane {
         let title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)
         let now = generation(&self.path, self.looked);
-        if now.0 == seen && !(now.1 && held) {
+        if now.map(|(s, _)| s) == seen && !(now.is_some_and(|(_, odd)| odd) && held) {
             (self.seen, self.screen, self.state, self.title) = (Seen::Read(seen), screen, state, title);
         }
     }
@@ -1371,39 +1378,43 @@ mod tests {
         let side = |n| std::num::NonZeroU16::new(n).unwrap();
         let asked = Some(Ctl::Resize { cols: side(80), rows: side(24), cell: None });
         let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
+        let stamp_of = |g: Gen| g.map(|(s, _)| s);
         // Absent generation commits seen = Read(None); bad `size` rows fall back to SIZE_MAX.
         put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
         pane.looked = generation(&dir.0, pane.looked);
-        pane.read(pane.looked.0, false);
+        pane.read(stamp_of(pane.looked), false);
         assert_eq!(snap(&pane, 5), (Seen::Read(None), "done", "hi!", Some("f")));
         // Torn read keeps prior snapshot (including screen cells) and sent controls untouched.
         mark("2\n");
         pane.looked = generation(&dir.0, pane.looked);
         put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
         mark("40\n");
-        pane.read(pane.looked.0, true);
+        pane.read(stamp_of(pane.looked), true);
         assert_eq!((snap(&pane, 5), &pane.asked), ((Seen::Read(None), "done", "hi!", Some("f")), &asked));
         // Matching even generation commits and clips to `size.0`; extra or non-numeric token falls back to SIZE_MAX.
         pane.looked = generation(&dir.0, pane.looked);
-        pane.read(pane.looked.0, true);
+        pane.read(stamp_of(pane.looked), true);
         assert_eq!(
             (snap(&pane, 1), pane.screen.cell_at(0, 2)),
-            ((Seen::Read(pane.looked.0), "new", "new", Some("E")), None)
+            ((Seen::Read(stamp_of(pane.looked)), "new", "new", Some("E")), None)
         );
         for (size, gen_text) in [("2 2 1\n", "600\n"), ("2 bad\n", "6002\n")] {
             put(&[("size", size)]);
             mark(gen_text);
             pane.looked = generation(&dir.0, pane.looked);
-            pane.read(pane.looked.0, true);
-            assert_eq!((pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)), (Seen::Read(pane.looked.0), Some("W")));
+            pane.read(stamp_of(pane.looked), true);
+            assert_eq!(
+                (pane.seen, pane.screen.cell_at(0, 2).map(|c| c.text)),
+                (Seen::Read(stamp_of(pane.looked)), Some("W"))
+            );
         }
         // Odd generation with no snapshot yet: rejected while held, accepted once dead.
         let mut fresh = Pane { path: dir.0.clone(), ..Pane::default() };
         mark("70001\n");
         fresh.looked = generation(&dir.0, fresh.looked);
-        fresh.read(fresh.looked.0, true);
+        fresh.read(stamp_of(fresh.looked), true);
         assert_eq!((fresh.seen, fresh.title.as_str()), (Seen::Never, ""));
-        fresh.read(fresh.looked.0, false);
-        assert_eq!((fresh.seen, fresh.title.as_str()), (Seen::Read(fresh.looked.0), "new"));
+        fresh.read(stamp_of(fresh.looked), false);
+        assert_eq!((fresh.seen, fresh.title.as_str()), (Seen::Read(stamp_of(fresh.looked)), "new"));
     }
 }
