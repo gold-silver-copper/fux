@@ -468,9 +468,8 @@ impl Holder {
             Ctl::Kill(Some(signal)) => return sys::signal_to(-pid, signal).map_err(|e| e.to_string()),
             Ctl::Resize { cols, rows, cell } => {
                 // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
-                let cell = cell.and_then(|c| {
-                    CellPx::new(c.w.get().min(u16::MAX / cols.get()), c.h.get().min(u16::MAX / rows.get()))
-                });
+                let cell =
+                    cell.and_then(|c| CellPx::new(c.w.get().min(u16::MAX / cols), c.h.get().min(u16::MAX / rows)));
                 // What the program has written so far, it wrote for the old size:
                 // it is drawn at that size first (up to 1 MiB of it).
                 self.drain(1 << 20);
