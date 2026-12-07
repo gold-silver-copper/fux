@@ -1,5 +1,6 @@
 //! The terminal emulator: bytes in, a grid of cells out. It answers the
-//! queries programs wait on and keeps the lines that scroll off the top.
+//! queries programs wait on, keeps the lines that scroll off the top, and
+//! takes sixel pictures whole.
 //! It knows nothing of files or processes: it is `no_std`, so it cannot name a clock, a file or a thread.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -10,6 +11,7 @@ mod base64;
 pub mod files;
 mod frame;
 mod grid;
+pub mod sixel;
 #[cfg(test)]
 mod tests;
 pub mod width;
@@ -26,8 +28,12 @@ use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
 use core::num::NonZeroU16;
 
-/// The most bytes one control string may have; a longer one is dropped and noted.
+/// The most bytes one control string (or sixel picture) may have; a longer one is dropped and noted.
 pub const STRING_MAX: usize = 4 << 20;
+/// The most bytes one sixel picture may have.
+pub const PICTURE_MAX: usize = STRING_MAX;
+/// The most pictures a screen keeps; a new one past it drops the oldest.
+const PICTURES_MAX: usize = 8;
 /// The most columns and the most rows a screen may have.
 pub const SIZE_MAX: usize = 500;
 /// The most history kept between two looks by the holder; lines past it are dropped and noted.
@@ -52,8 +58,9 @@ const LINKS_FULL: &str = "a link (OSC 8) was printed as none: 4096 links were on
 pub const KEYS: u8 = 31;
 const KEYS_KEPT: usize = 16;
 pub const TERM: &str = "xterm-256color"; // The terminal a pane claims to be (the README says why).
-/// The primary device attributes (DA), the answer to `CSI c` and to DECID (`ESC Z`).
+/// The primary device attributes (DA), the answer to `CSI c` and to DECID (`ESC Z`), with and without sixel (`4`).
 const DA: &str = "\x1b[?62;22c";
+const DA_SIXEL: &str = "\x1b[?62;4;22c";
 /// What a program is told when it asks for a capability by its terminfo name (XTGETTCAP): what
 /// this emulator does, and no more. A name that is not here is answered "not valid", each by
 /// itself. (The README has the same table; a test holds the two together.)
@@ -624,11 +631,27 @@ pub struct Screen {
     links: Links,
 }
 
-/// What each screen has of its own: its rows, the cursor saved on it (DECSC, or mode 1049 set
+/// A picture the program drew: where what the screen has of it is, in cells, and how many of
+/// its rows have gone off the screen's top (`row` is 0 then); the size in pixels of the cells it
+/// was laid out in; and its bytes, until they are taken.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Picture {
+    pub id: u32,
+    pub row: usize,
+    pub col: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub off: usize,
+    pub cell: (usize, usize),
+    bytes: Option<Vec<u8>>,
+}
+
+/// What each screen has of its own: its rows, its pictures, the cursor saved on it (DECSC, or mode 1049 set
 /// there), and the kitty keyboard protocol's flags its program asked for, with those pushed aside.
 #[derive(Clone)]
 struct Buffer {
     grid: Grid,
+    pictures: Vec<Picture>,
     saved: Cursor,
     keys: (u8, Vec<u8>),
 }
@@ -648,6 +671,8 @@ pub struct Told {
     /// The size of a cell in pixels of the terminal the screen is shown on, as last told to `Term::resize`: a program
     /// is told pixels only from it (none while `None`).
     cell: Option<CellPx>,
+    /// Whether DA1 advertises sixel graphics (`4`).
+    pub sixel: bool,
     /// The outer terminal's colours, as last told (`Term::tell_colours`).
     colours: Colours,
     /// Whether the background was dark or light when last known, kept while none is.
@@ -660,7 +685,7 @@ pub struct Told {
 impl Default for Told {
     fn default() -> Self {
         let (name, cell, colours, theme) = Default::default();
-        Told { name, cell, colours, theme, history_max: HISTORY_PENDING_MAX, keep_rows: false }
+        Told { name, cell, sixel: true, colours, theme, history_max: HISTORY_PENDING_MAX, keep_rows: false }
     }
 }
 
@@ -741,6 +766,7 @@ pub struct Term {
     /// The bytes read so far of a character of more than one.
     utf8: Vec<u8>,
     out: Out,
+    next_picture: u32,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8
     /// (OSC 0 and 2 set it; OSC 1, the icon's name, is not kept).
     title: String,
@@ -839,6 +865,11 @@ impl Screen {
     pub fn autowrap(&self) -> bool {
         self.autowrap
     }
+
+    /// The sixel pictures on the screen shown.
+    pub fn pictures(&self) -> &[Picture] {
+        &self.buffer().pictures
+    }
 }
 
 impl Term {
@@ -856,6 +887,7 @@ impl Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
         let buffer = |rows| Buffer {
             grid: Grid::new(cols, Vec::new(), rows, Cell::blank(Style::default())),
+            pictures: Vec::new(),
             saved: Cursor::default(),
             keys: (0, Vec::new()),
         };
@@ -895,6 +927,7 @@ impl Term {
             csi: Csi::default(),
             utf8: Vec::new(),
             out: Out::default(),
+            next_picture: 1,
             title: String::new(),
             titles: Vec::new(),
             palette: Palette::default(),
@@ -972,6 +1005,35 @@ impl Term {
     /// What the terminal is told of the world outside it: to be read, and to be said anew.
     pub fn told(&mut self) -> &mut Told {
         &mut self.told
+    }
+
+    /// The pictures on either screen whose bytes were not taken yet: the number of each and its bytes.
+    pub fn new_pictures(&mut self) -> Vec<(u32, Vec<u8>)> {
+        let pictures = self.screen.main.pictures.iter_mut().chain(&mut self.screen.alt.pictures);
+        pictures.filter_map(|p| Some((p.id, p.bytes.take()?))).collect()
+    }
+
+    /// Whether either screen has the picture of this number.
+    pub fn has_picture(&self, id: u32) -> bool {
+        self.screen.main.pictures.iter().chain(&self.screen.alt.pictures).any(|p| p.id == id)
+    }
+
+    /// Of the pictures on both screens, those whose number `keep` says to keep stay.
+    pub fn keep_pictures(&mut self, keep: impl Fn(u32) -> bool) {
+        self.screen.main.pictures.retain(|p| keep(p.id));
+        self.screen.alt.pictures.retain(|p| keep(p.id));
+    }
+
+    /// Whether `data` (what is between `ESC P` and `ESC \`) is a sixel picture: optional parameter
+    /// numbers, `q`, printable bytes.
+    pub fn is_sixel(data: &[u8]) -> bool {
+        let numbers = data.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+        matches!(data.get(numbers..), Some([b'q', rest @ ..]) if rest.iter().all(|b| (0x20..=0x7e).contains(b)))
+    }
+
+    /// Primary device attributes answer (advertising sixel `4` when `told.sixel` is set).
+    fn da(&self) -> &'static str {
+        if self.told.sixel { DA_SIXEL } else { DA }
     }
 
     /// Tells the terminal the outer terminal's colours, each kept until told again: a question
@@ -1247,9 +1309,49 @@ impl Term {
         let bound = end + usize::from(end == self.screen.cols());
         self.move_marks(|r, c| (r, if r == row && (marks..bound).contains(&c) { to(c) } else { c }));
         self.grid().shift(row, col..end, n, on, blank);
+        self.uncover(row..row + 1, col, if end == self.screen.cols() { usize::MAX } else { end });
         if col == 0 {
             self.grid().set_continues(row, goes_on);
         }
+    }
+
+    /// The pictures that lie on cells `from` to `to` of the rows `rows` are written over: they go. (A row erased to its
+    /// end is erased past it, and the display erased to its end below it too. Asked first, as in `scroll_pictures`: a flood prints over none.)
+    fn uncover(&mut self, rows: core::ops::Range<usize>, from: usize, to: usize) {
+        let pictures = &mut self.screen.buffer_mut().pictures;
+        let on = |p: &Picture| p.row < rows.end && rows.start < p.row + p.rows && p.col < to && from < p.col + p.cols;
+        if pictures.iter().any(on) {
+            pictures.retain(|p| !on(p));
+        }
+    }
+
+    /// Pictures move with rows `from..=bottom` when those scroll by `n`; one
+    /// that would leave those rows, or lies across their edge, goes. Off the
+    /// screen's top a picture goes row by row: it stays while it has one left.
+    /// Past the screen's last row it is only not shown.
+    fn scroll_pictures(&mut self, from: usize, n: usize, up: bool) {
+        let bottom = self.margins().1;
+        let low = if bottom + 1 == self.screen.rows() { usize::MAX } else { bottom + 1 };
+        let pictures = &mut self.screen.buffer_mut().pictures;
+        if pictures.is_empty() {
+            return;
+        }
+        pictures.retain_mut(|p| {
+            let end = p.row + p.rows;
+            if end <= from || p.row > bottom {
+                return true;
+            }
+            let inside = p.row >= from && end <= low;
+            if up {
+                let gone = if from == 0 { (n - n.min(p.row)).min(p.rows) } else { 0 };
+                let stays = inside && p.row + gone >= from + n && gone < p.rows;
+                (p.row, p.rows, p.off) = (p.row.saturating_sub(n), p.rows - gone, p.off + gone);
+                stays
+            } else {
+                p.row += n;
+                inside && p.off == 0 && end.saturating_add(n) <= low && p.row <= bottom
+            }
+        });
     }
 
     /// Row `row` no longer goes on from the one above it: its neighbour is another now.
@@ -1286,6 +1388,7 @@ impl Term {
             } else {
                 self.grid().fill(row, start..end, if end < cols { blank.drawn() } else { blank });
             }
+            self.uncover(row..row + 1, start, if end == cols { usize::MAX } else { end });
         }
         self.screen.cursor.wrap = false;
         // (The marks on what is erased are, in their order, where the erased part begins: what
@@ -1337,6 +1440,7 @@ impl Term {
         }
         Term::refuse_history(&mut self.out, full);
         self.grid().rotate(from..=bottom, n, true);
+        self.scroll_pictures(from, n, true);
         // The rows have new neighbours at both ends of what moved. (The row now at the top of
         // the main screen may go on from the line that history has the start of.)
         if !kept {
@@ -1361,6 +1465,7 @@ impl Term {
         }
         self.grid().rotate(from..=bottom, n, false);
         (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
+        self.scroll_pictures(from, n, false);
         // Rows have new neighbours at both ends of what moved.
         self.parts(from + n);
         self.parts(self.margins().1 + 1);
@@ -1390,6 +1495,7 @@ impl Term {
             row => (row + n, col),
         });
         self.grid().scroll_cols(from..=bottom, left..end, n, up, blank);
+        self.uncover(from..bottom + 1, left, end);
     }
 
     /// Scrolls `from..=bottom` up (`up`) or down by `n`, narrowed to `h_margins` when set.
@@ -1625,6 +1731,7 @@ impl Term {
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
             self.damage_wide(row, col, col + cells, blank);
             self.grid().put(row, col, text, wide, pen);
+            self.uncover(row..row + 1, col, col + cells);
             if col == 0 {
                 self.grid().set_continues(row, goes_on);
             }
@@ -1712,6 +1819,7 @@ impl Term {
         let cols = self.screen.cols();
         self.forget((0, 0)..(self.screen.rows(), 0));
         (0..self.screen.rows()).for_each(|row| self.grid().fill(row, 0..cols, cell));
+        self.uncover(0..usize::MAX, 0, usize::MAX);
     }
 
     /// Takes a new size (the nearest a terminal may have, as `new`) and its cell in pixels if known (`None` clears
@@ -1721,8 +1829,13 @@ impl Term {
     pub fn resize(&mut self, cols: usize, rows: usize, cell: Option<CellPx>) {
         let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
         let was = self.screen.cols();
-        // (Another cell at the same size is another size in pixels: told in-band, nothing else changes.)
-        let new_cell = core::mem::replace(&mut self.told.cell, cell) != cell;
+        // (Another cell at the same size is another size in pixels: told in-band, and pictures laid out in the old cell size go.)
+        let px = |c: Option<CellPx>| c.map_or((10, 20), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
+        let old_cell = core::mem::replace(&mut self.told.cell, cell);
+        let new_cell = old_cell != cell;
+        if px(old_cell) != px(cell) {
+            self.keep_pictures(|_| false);
+        }
         if (cols, rows) == (was, self.screen.rows()) {
             if new_cell && self.screen.report_size {
                 self.report_size();
@@ -1751,15 +1864,19 @@ impl Term {
         self.screen.main.saved.wrap &= self.screen.main.saved.col + 1 == was;
         let alt_saved = &mut self.screen.alt.saved;
         alt_saved.wrap &= cols == was && alt_saved.col + 1 == was && alt_saved.row < rows;
-        let (main, cut) = (&mut self.screen.main.grid, &mut self.screen.alt.grid);
+        let (main, main_pictures, cut) =
+            (&mut self.screen.main.grid, &mut self.screen.main.pictures, &mut self.screen.alt.grid);
         // Places on the main screen that stay on their character, each with whether it waits to
         // wrap at its row's end. First the cursor, whose line is taken to reach as far as it
         // stands (behind the alternate screen, the saved cursor is the one that will come back);
-        // then the saved cursor and the character printed last.
+        // then the saved cursor, the character printed last, and two corners of each picture.
         let waits = |cursor: Cursor| (cursor.place().0, cursor.place().1, cursor.wrap);
         let (saved, cursor) = (waits(self.screen.main.saved), waits(self.screen.cursor));
         let mut places =
-            [if alt { saved } else { cursor }, saved, last.map_or(cursor, |(row, col, ..)| (row, col, false))];
+            vec![if alt { saved } else { cursor }, saved, last.map_or(cursor, |(row, col, ..)| (row, col, false))];
+        // (A picture's rows below the screen's last are counted on from the last.)
+        let low = |p: &Picture| (p.row + p.rows - 1).min(main.len().saturating_sub(1));
+        places.extend(main_pictures.iter().flat_map(|p| [(p.row, p.col, false), (low(p), p.col, false)]));
         let old = main.iter();
         // While a shell reads a command, the line being typed is cut or padded at a new width,
         // not wrapped anew: the shell draws it again counting rows as it left them. Only where
@@ -1784,9 +1901,10 @@ impl Term {
                 *bytes = bytes.saturating_add_signed(grew.map(|grew| grew.2).sum());
             }
         }
-        // (A cursor beside its line's text is kept inside the row.)
-        let [cursor_at, saved_at, last_at] =
-            places.map(|(row, col, waits)| (row, if waits { col.min(cols - 1) } else { col }));
+        // (A cursor beside its line's text is kept inside the row; a picture keeps its column.)
+        let place = |i: usize| places.get(i).copied().unwrap_or_default();
+        let at = |i: usize| (place(i).0, if place(i).2 { place(i).1.min(cols - 1) } else { place(i).1 });
+        let [cursor_at, saved_at, last_at] = [at(0), at(1), at(2)];
         // Blank rows below the cursor go first; a row with something on it is never dropped:
         // rows go to history from the top, and the cursor with them if text below it needs the room.
         let blank_row =
@@ -1802,6 +1920,22 @@ impl Term {
         }
         Term::refuse_history(&mut self.out, full);
         wrapped.drain(..up);
+        // A picture stays with the cells it was over, if they are still one under the other and
+        // one of its rows is on the screen: the rows above the screen are off it. Past the right
+        // edge and the last row it is only not shown.
+        let mut kept = Vec::new();
+        for (i, picture) in main_pictures.drain(..).enumerate() {
+            let ((row, col, _), (below, under, _)) = (place(3 + 2 * i), place(4 + 2 * i));
+            let below = below + picture.row + picture.rows - 1 - low(&picture);
+            let gone = up.saturating_sub(row);
+            let stacked = under == col && below == row + picture.rows - 1;
+            // (One that has lost rows for good has its next row on the screen's first.)
+            if stacked && below >= up && row < up + rows && (picture.off == 0 || row <= up) {
+                let rows = below + 1 - row - gone;
+                kept.push(Picture { row: row.saturating_sub(up), col, rows, off: picture.off + gone, ..picture });
+            }
+        }
+        *main_pictures = kept;
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
         cut.resize(cols, rows, blank);
         *main = Grid::new(cols, wrapped, rows, blank);
@@ -1926,6 +2060,7 @@ impl Term {
             self.damage_wide(row, col, end, blank);
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
+            self.uncover(row..row + 1, col, end);
             // (A character of ASCII is told by itself what joins it: whatever came before.)
             let mut joiner = Joiner::default();
             joiner.joins(char::from(last));
@@ -1967,7 +2102,7 @@ impl Term {
                             self.refuse(if link {
                                 LINK_REFUSED
                             } else {
-                                "a control string over 4 MiB (a clipboard, a title) was dropped"
+                                "a control string over 4 MiB (a picture, a clipboard, a title) was dropped"
                             });
                         }
                         _ => {}
@@ -2121,16 +2256,18 @@ impl Term {
                 }
             }
             // DECID, a primary DA's older form: answered as one, as xterm does (charproc.c:4068-4098).
-            b'Z' => self.respond(DA),
+            b'Z' => self.respond(self.da()),
             b'=' => self.screen.modes.app_keypad = true,
             b'>' => self.screen.modes.app_keypad = false,
             b'c' => {
-                // A full reset. What was produced stays to be taken.
+                // A full reset. What was produced stays to be taken, and picture
+                // numbers go on, so no file's name is used twice.
                 let (told, out, title) =
                     (core::mem::take(&mut self.told), core::mem::take(&mut self.out), core::mem::take(&mut self.title));
                 *self = Term {
                     told,
                     out,
+                    next_picture: self.next_picture,
                     title,
                     titles: core::mem::take(&mut self.titles),
                     tail: self.tail,
@@ -2188,9 +2325,38 @@ impl Term {
         match string.as_slice() {
             [b'P', b'$', b'q', data @ ..] if !holed => self.report_setting(data),
             [b'P', b'+', b'q', data @ ..] if !holed => self.report_caps(data),
+            [b'P', data @ ..] if Term::is_sixel(data) => self.picture(data),
             [b']', data @ ..] => self.command(&String::from_utf8_lossy(data), holed, end),
             _ => {}
         }
+    }
+
+    /// Places a sixel picture at the cursor and moves the cursor below it.
+    fn picture(&mut self, data: &[u8]) {
+        let cell = self.told.cell.map_or((10, 20), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
+        let (width, height, _) = sixel::size(data);
+        let cols = width.div_ceil(cell.0.max(1)).max(1);
+        let rows = height.div_ceil(cell.1.max(1)).max(1);
+        if cols > SIZE_MAX || rows > SIZE_MAX {
+            return self.refuse("a picture over 500 cells wide or high was dropped");
+        }
+        if self.screen.buffer().pictures.len() >= PICTURES_MAX {
+            self.screen.buffer_mut().pictures.remove(0);
+            self.refuse("a screen keeps 8 pictures: the oldest was dropped for a new one");
+        }
+        let bytes = Some([b"\x1bP", data, b"\x1b\\"].concat());
+        let Cursor { row, col, .. } = self.screen.cursor;
+        let (top, bottom) = self.margins();
+        // The picture scrolls with the text; of one taller than the screen the last rows stay. For one the
+        // scroll region has room for, the room is made first: scrolled there, it lies across the region's end.
+        let room = if (top..=bottom).contains(&row) && rows <= bottom - top { rows } else { 0 };
+        (0..room).for_each(|_| self.index_row(true, false));
+        let row = self.screen.cursor.row.saturating_sub(room);
+        let id = self.next_picture;
+        self.screen.buffer_mut().pictures.push(Picture { id, row, col, cols, rows, off: 0, cell, bytes });
+        self.next_picture = self.next_picture.wrapping_add(1);
+        (room..rows).for_each(|_| self.index_row(true, false));
+        self.move_to_col(0);
     }
 
     /// Report the selector's *current* setting. DECRPSS carries one CSI body.
@@ -2454,6 +2620,9 @@ impl Term {
                     _ => return,
                 };
                 let checked_protection = self.erase(from, to, self.csi.private == b'?');
+                if last == b'J' && to == end {
+                    self.uncover(self.screen.rows()..usize::MAX, 0, usize::MAX);
+                }
                 let whole = last == b'J' && from == first && to == end;
                 let kept = || self.screen.buffer().grid.iter().any(|row| row.cells().iter().any(Cell::is_protected));
                 // (Both screens erased whole, nothing kept, with no link open: `Links::clean`;
@@ -2529,7 +2698,7 @@ impl Term {
                     .fold(0u32, |sum, c| sum.wrapping_add(u32::from(c)));
                 self.respond(&format!("\x1bP{}!~{:04X}\x1b\\", self.arg(0, 0), sum.wrapping_neg() & 0xffff));
             }
-            (0, 0, b'c') => self.respond(DA),
+            (0, 0, b'c') => self.respond(self.da()),
             (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
                 self.respond(&format!("\x1bP>|{}\x1b\\", self.told.name));
             }
@@ -2673,7 +2842,10 @@ impl Term {
         // parameters are not read: there is one page, DEC's "last page" for any other).
         if last == b'v' {
             let to = (self.corner(5, (top, bottom), top), self.corner(6, (left, right), left));
-            return self.grid().copy(t..=b, l..=r, to, (bottom, right));
+            self.grid().copy(t..=b, l..=r, to, (bottom, right));
+            let (dy, dx) = ((b - t + 1).min(bottom + 1 - to.0), (r - l + 1).min(right + 1 - to.1));
+            self.uncover(to.0..to.0 + dy, to.1, to.1 + dx);
+            return;
         }
         // DECCARA and DECRARA (ctlseqs): the looks each parameter from the fifth names (as many as are kept), not the
         // text. In a stream (DECSACE but 2) across rows' ends, a cell never drawn as it was; in a rectangle such a cell
@@ -2728,6 +2900,7 @@ impl Term {
             _ => {}
         };
         (t..=b).for_each(|y| self.grid().each(y, l..r + 1, &mut each));
+        self.uncover(t..b + 1, l, r + 1);
     }
 
     fn report_cursor(&mut self, extended: bool) {

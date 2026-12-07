@@ -6,8 +6,8 @@
 use crate::grid::{Cell, Grid, Row};
 use crate::width::Joiner;
 use crate::{
-    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, SIZE_MAX, Screen,
-    Slot, Style, Term, URI_MAX, Which, colour, with_next,
+    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, Picture, SIZE_MAX,
+    Screen, Slot, Style, Term, URI_MAX, Which, colour, with_next,
 };
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::{self, Write as _};
@@ -18,12 +18,13 @@ use core::str::FromStr;
 const LINKS_ROW_MAX: usize = 8 << 10;
 /// A screen as its files tell it: its rows as plain text (a line each, blanks at the end cut) and with
 /// their looks; `lines`, how many lines are before its first row (the pane's text's, on the main screen;
-/// 0 on the alternate one, which is in no text), then the rows that go on; and its cursor, `ROW COL
-/// shown|hidden SHAPE`.
+/// 0 on the alternate one, which is in no text), then the rows that go on; its `pictures`; and its
+/// cursor, `ROW COL shown|hidden SHAPE`.
 pub struct Files {
     pub screen: String,
     pub styled: String,
     pub lines: String,
+    pub pictures: String,
     pub cursor: String,
 }
 
@@ -38,7 +39,15 @@ pub fn render(term: &Term, which: Which) -> Option<Files> {
     let at = if term.screen.is_alt() && !alt { term.screen.main.saved } else { term.screen.cursor };
     let shown = if term.screen.cursor_shown { "shown" } else { "hidden" };
     let cursor = format!("{} {} {shown} {}\n", at.row, at.col, term.screen.cursor_shape.number());
-    Some(Files { screen, styled, lines: goes_on(format!("{top}\n"), term, grid, !alt), cursor })
+    // (A picture's rows that went off the top are counted still: its first row is then above row 0.
+    // Its last two numbers are its cells, in pixels.)
+    let list = if alt { &term.screen.alt.pictures } else { &term.screen.main.pictures };
+    let placed = |p: &Picture| {
+        let row = if p.off > 0 { format!("-{}", p.off) } else { format!("{}", p.row) };
+        format!("pic-{}.sixel {row} {} {} {} {} {}\n", p.id, p.col, p.cols, p.rows + p.off, p.cell.0, p.cell.1)
+    };
+    let pictures: String = list.iter().filter(|p| p.row < grid.len()).map(placed).collect();
+    Some(Files { screen, styled, lines: goes_on(format!("{top}\n"), term, grid, !alt), pictures, cursor })
 }
 
 /// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or the alternate

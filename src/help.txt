@@ -112,8 +112,8 @@ run     32 hex digits: which run this folder is, written once. A name removed an
         has another: keep it (`read -r run < "$P/run"`) to know later that $P is still that pane
 holder  the holder's number, written once, before `run` (never signal it)
 pid     the program's number, written once it runs (absent: it could not be started)
-main/, alt/, shown   a folder for each screen, the same four names in each (screen,
-        screen.styled, lines, cursor): main always, the
+main/, alt/, shown   a folder for each screen, the same five names in each (screen,
+        screen.styled, lines, pictures, cursor): main always, the
         screen a shell prints on; alt while a full-screen program has the alternate screen (kept
         if the pane ends under it); shown, a link to the one that is drawn. A name never changes
         which screen it means

@@ -480,7 +480,7 @@ fn queries_are_answered_with_nobody_watching() {
     let term = term(80, 24, "\x1b[c\x1b[>c\x1b[5n\x1b[3;7H\x1b[6n\x1b[?2004$p\x1b[18t");
     assert_eq!(
         String::from_utf8_lossy(&term.peek().reply),
-        "\x1b[?62;22c\x1b[>70;0;0c\x1b[0n\x1b[3;7R\x1b[?2004;2$y\x1b[8;24;80t"
+        "\x1b[?62;4;22c\x1b[>70;0;0c\x1b[0n\x1b[3;7R\x1b[?2004;2$y\x1b[8;24;80t"
     );
 }
 
@@ -491,11 +491,14 @@ fn dec_status_reports_and_decid_answer_as_xterm_does_at_each_level() {
     // At level 4: no printer, keys unlocked, the keyboard, no locator, no macros, no errors, no sessions; DECID is
     // a DA; and DEC's own requests asked as ANSI ones are no requests.
     let level4 = "\x1b[?13n\x1b[?20n\x1b[?27;1;0;0n\x1b[?53n\x1b[?57;0n\x1b[0000*{\x1bP7!~0000\x1b\\\x1b[?70n\x1b[?83n";
-    assert_eq!(said(asked), format!("{level4}\x1b[?62;22c"));
+    assert_eq!(said(asked), format!("{level4}\x1b[?62;4;22c"));
     // Each from its level: at 3 the keyboard's type goes; at 2 its state and the locator's; at 1 all of them.
-    assert_eq!(said(&format!("\x1b[63\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1;0n\x1b[?53n\x1b[?57;0n\x1b[?62;22c");
-    assert_eq!(said(&format!("\x1b[62\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1n\x1b[?62;22c");
-    assert_eq!(said(&format!("\x1b[61\"p{asked}")), "\x1b[?62;22c");
+    assert_eq!(
+        said(&format!("\x1b[63\"p{asked}")),
+        "\x1b[?13n\x1b[?20n\x1b[?27;1;0n\x1b[?53n\x1b[?57;0n\x1b[?62;4;22c"
+    );
+    assert_eq!(said(&format!("\x1b[62\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1n\x1b[?62;4;22c");
+    assert_eq!(said(&format!("\x1b[61\"p{asked}")), "\x1b[?62;4;22c");
 }
 
 #[test]
@@ -1655,6 +1658,9 @@ fn in_memory_vt_api_for_external_consumers() {
     // DA1, and set_history_max(0) disables string history buffering.
     let _ = t.take(0);
     t.feed(b"\x1b[c");
+    assert_eq!(t.take(0).reply, b"\x1b[?62;4;22c");
+    t.told().sixel = false;
+    t.feed(b"\x1b[c");
     assert_eq!(t.take(0).reply, b"\x1b[?62;22c");
     let mut no_hist = Term::new(10, 2);
     no_hist.set_history_max(0);
@@ -1702,7 +1708,7 @@ fn a_kitty_graphics_command_is_read_to_its_end_and_is_nothing() {
     // A program asks that question and then what the terminal is, and takes the first answer for
     // both: it is told what the terminal is, and so knows at once that no picture of this kind is drawn.
     term.feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
-    assert_eq!(String::from_utf8(term.take(0).reply).unwrap(), "\x1b[?62;22c");
+    assert_eq!(String::from_utf8(term.take(0).reply).unwrap(), "\x1b[?62;4;22c");
     // 4 MiB of such commands, one after the other, leave the terminal as it was too.
     let all: Vec<u8> = commands.iter().flat_map(|(_, command)| command.iter().copied()).collect();
     term.feed(&all.repeat((4 << 20) / all.len() + 1));
@@ -2834,4 +2840,86 @@ fn deccara_and_decrara_change_a_stream_or_a_rectangle_as_decsace_says() {
     // Either half of a wide character restyles both.
     let wide = term(4, 1, "日x\x1b[1;2;1;2;7$r");
     assert!((0..2).all(|x| wide.shown().cell_at(0, x).unwrap().style.is_reverse()));
+}
+
+#[test]
+fn sixel_size_read_cut_hls_and_bounds() {
+    use crate::sixel::{self, Colour};
+
+    // Raster attributes, painted extent, and pixel aspect squareness.
+    assert_eq!(sixel::size(b"q\"1;1;10;12#0;2;100;0;0!5~"), (10, 12, true));
+    assert_eq!(sixel::size(b"q\"2;1;4;6#0;2;100;0;0!8~"), (8, 6, false));
+
+    // HLS -> RGB (sixel hue: 0=blue, 120=red, 240=green) and register preservation.
+    let data = b"q#1;1;120;50;100#2;1;240;50;100#3;1;0;50;100#1~#2~#3~#9~";
+    let part = sixel::read(data, [0, 0, 4, 6]).unwrap();
+    assert_eq!((part.w, part.h), (4, 6));
+    assert_eq!(
+        part.colours,
+        vec![Colour::Rgb([100, 0, 0]), Colour::Rgb([0, 100, 0]), Colour::Rgb([0, 0, 100]), Colour::Register(9)]
+    );
+
+    // Cutting a sub-rectangle keeps only pixels in that window and round-trips cleanly.
+    let cut = sixel::cut(b"q\"1;1;20;12#1;2;10;20;30!20~-!20~", [0, 6, 10, 6], 4096).unwrap();
+    assert_eq!(sixel::size(cut.as_bytes()), (10, 6, true));
+    let reread = sixel::read(cut.as_bytes(), [0, 0, 10, 6]).unwrap();
+    assert_eq!(reread.colours, vec![Colour::Rgb([10, 20, 30])]);
+    assert!(reread.pixels.iter().all(|&p| p == 1));
+
+    // Bounds: >8M pixels, register >255, and output cap are refused cleanly.
+    assert!(sixel::read(b"q~", [0, 0, 4000, 4000]).is_err());
+    assert!(sixel::read(b"q#256~", [0, 0, 1, 6]).is_err());
+    assert!(sixel::cut(b"q#1;2;10;20;30!20~", [0, 0, 20, 6], 4).is_err());
+}
+
+#[test]
+fn sixel_pictures_scroll_uncover_reflow_and_respect_caps() {
+    let pic = b"\x1bP0;1q\"1;1;20;40#0;2;100;0;0!20~-!20~\x1b\\";
+    // Default cell is 10x20: 20x40 pixels = 2 cols x 2 rows. Cursor moves to row below picture, col 0.
+    let mut t = Term::new(10, 6);
+    t.feed(b"\x1b[2;3H");
+    t.feed(pic);
+    assert_eq!(t.shown().pictures().len(), 1);
+    let p = &t.shown().pictures()[0];
+    assert_eq!((p.id, p.row, p.col, p.cols, p.rows, p.off, p.cell), (1, 1, 2, 2, 2, 0, (10, 20)));
+    assert_eq!((t.shown().cursor().row(), t.shown().cursor().col()), (3, 0));
+    assert_eq!(t.new_pictures().len(), 1);
+    assert!(t.has_picture(1));
+    assert_eq!(files::render(&t, Which::Main).unwrap().pictures, "pic-1.sixel 1 2 2 2 10 20\n");
+
+    // Scrolling up moves the picture off the top row-by-row (`off` increases, negative row in `pictures`).
+    t.feed(b"\x1b[2S");
+    let p = &t.shown().pictures()[0];
+    assert_eq!((p.row, p.rows, p.off), (0, 1, 1));
+    assert_eq!(files::render(&t, Which::Main).unwrap().pictures, "pic-1.sixel -1 2 2 2 10 20\n");
+
+    // Writing over any covered cell (fast ASCII run) uncovers the picture.
+    t.feed(b"\x1b[1;3Hhi");
+    assert!(t.shown().pictures().is_empty());
+
+    // Alternate screen isolates pictures; cell-size resize clears them; RIS keeps next_picture monotonic.
+    t.feed(b"\x1b[H");
+    t.feed(pic);
+    t.feed(b"\x1b[?1049h");
+    assert!(t.shown().pictures().is_empty());
+    t.feed(pic);
+    assert_eq!(t.shown().pictures()[0].id, 3);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.shown().pictures()[0].id, 2);
+    t.resize(10, 6, CellPx::new(8, 16));
+    assert!(t.shown().pictures().is_empty());
+    t.feed(b"\x1bc");
+    t.feed(pic);
+    assert_eq!(t.shown().pictures()[0].id, 4);
+
+    // Over 8 pictures drops the oldest and logs a refusal; >500 cells is dropped.
+    let mut cap = Term::new(20, 20);
+    for _ in 0..9 {
+        cap.feed(b"\x1b[H\x1bP0;1q\"1;1;10;20#0~\x1b\\");
+    }
+    assert_eq!(cap.shown().pictures().len(), 8);
+    assert_eq!(cap.shown().pictures()[0].id, 2);
+    assert!(cap.take(0).refused.iter().any(|r| r.contains("8 pictures")));
+    cap.feed(b"\x1bP0;1q\"1;1;6000;20#0~\x1b\\");
+    assert!(cap.take(0).refused.iter().any(|r| r.contains("500 cells")));
 }

@@ -40,7 +40,7 @@ says the same in the same round, of the program). Whether a pane lives:
 
 Three crates in one workspace; the two beside the program name nothing of it, and only fuxix may write `unsafe`.
 
-- `fux-vt/` emulates the terminal (`lib.rs`, `width.rs`).
+- `fux-vt/` emulates the terminal (`lib.rs`, `width.rs`) and sizes and cuts sixel pictures (`sixel.rs`).
 - `fuxix/` owns the Unix FFI: the pty, `poll`, opens that do not wait, a signal, raw mode that is put back when dropped.
 - `src/` is fux, the program. `holder.rs` owns the pty, emulator and pane files.
 - `view.rs` shows them as tabs and `keys.rs` names keys for the scripts in `keys/`.
@@ -93,7 +93,10 @@ folder made by hand they may still disagree: the viewer takes the rows that
 are there and keeps the cursor inside them). It sets the
 outer terminal's cursor-key and keypad modes to the focused program's, so key
 bytes pass through untouched; mouse reports it asks for in the SGR form, and
-gives the program in its own.
+gives the program in its own. Sixel pictures are files the viewer passes on after
+checking that each is a regular file under its own name (no symlink followed) and
+one sixel string; any picture that does not fit whole or has non-square pixels is
+clipped to the terminal (`fux-vt/src/sixel.rs`).
 
 **Keys.** The viewer names each key and runs the file of that name at the top
 of the keys directory; every other key goes to the pane shown. A script's

@@ -766,7 +766,7 @@ fn each_screen_has_a_folder_of_its_own_and_shown_leads_to_the_one_that_is_drawn(
         marked.starts_with("green and a line of forty characters or so\n") && !marked.contains("full"),
         "{marked:?}"
     );
-    assert_eq!(folder("main"), ["cursor", "lines", "screen", "screen.styled"]);
+    assert_eq!(folder("main"), ["cursor", "lines", "pictures", "screen", "screen.styled"]);
     assert!(!pane.join("screen").exists() && !pane.join("lines").exists() && !pane.join("screen.main").exists());
     // What the program draws meanwhile is not the main screen's: its files are not written again.
     let stamp = |name: &str| stamp_of(&pane, name);
@@ -2249,7 +2249,7 @@ fn a_program_that_asks_for_the_background_is_told_the_one_ctl_said() {
 /// questions a byte at a time (into `r`) until they end with END, shown as `cat -v` shows them with
 /// `show`; `da` is the device attributes' answer. It sets 2031 and says it did on the FIFO `$1`, then
 /// asks the theme (`CSI ? 996 n`) until a viewer told it one, and shows it.
-const COLOURED: &str = r#"stty raw -echo; da=$(printf '\033[?62;22c')
+const COLOURED: &str = r#"stty raw -echo; da=$(printf '\033[?62;4;22c')
 upto() { r=; while :; do c=$(dd bs=1 count=1 2>/dev/null); r=$r$c; [ -z "$2" ] || printf %s "$c" | cat -v
     case $r in *"$1") return;; esac; done; }
 printf '\033[?2031h\033[c'; upto 22c; : > "$1"
@@ -2282,7 +2282,7 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
     fs::write(&go, "\n").unwrap();
     let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
     let mut told =
-        "^[[?997;2n^[[?62;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;22c".to_string();
+        "^[[?997;2n^[[?62;4;22c^[]11;rgb:ffff/ffff/f0f0^[\\^[]4;1;rgb:1010/2020/3030^[\\^[[?62;4;22c".to_string();
     until("the pane is told the colours", || screen().contains(&told));
     // What the terminal sends, each in one write unless parted (300 ms between): answers (whenever they come,
     // however slowly), answers cut short (a control byte, Enter among them, and those after it are keys) or
@@ -2331,7 +2331,7 @@ upto '997;1n' show; printf '\033]4;1;?\033\\\033[c'; upto 22c show; exec cat -v"
     // A real turn: the viewer's terminal turns dark, and knows palette 1 no more, and says so; the pane hears
     // it from the viewer, which asks all its questions again and tells what this set answered, `-` for 1.
     send(&view.join("ctl"), format!("colours #ffffff #000000 - -{palette}\n"));
-    told.push_str("^[[?997;1n^[[?62;22c");
+    told.push_str("^[[?997;1n^[[?62;4;22c");
     until("the pane is told the turn", || screen().contains(&told));
     assert_eq!(screen().trim_end(), told);
 }
@@ -2725,10 +2725,10 @@ printf %s "$r" | cat -v; exec cat -v"#
     until("the colours are told", || fact(&white, "notice") == "1 told");
     fs::write(&go, "\n").unwrap();
     let screen = || read(&inner.0.join("main/one/shown/screen")).replace('\n', "");
-    until("the pane is told light", || screen().contains("^[[?997;2n^[[?62;22c"));
+    until("the pane is told light", || screen().contains("^[[?997;2n^[[?62;4;22c"));
     // The silent viewer shows it: it is told nothing is known (and no turn, from light to none).
     outer.start("silent", &viewer);
-    let both = "^[[?997;2n^[[?62;22c^[[?62;22c";
+    let both = "^[[?997;2n^[[?62;4;22c^[[?62;4;22c";
     until("the background is not answered", || screen().contains(both));
     assert_eq!(screen().trim_end(), both);
 }
@@ -3353,14 +3353,14 @@ fn a_kitty_graphics_command_leaves_a_pane_as_it_was_and_its_program_is_told_only
     let answer = session.0.join(".answer");
     let asks = format!(
         "stty raw -echo; printf '\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\\033\\\\\\033[c'; \
-         dd bs=1 count=9 2>/dev/null > '{}'; \
+         dd bs=1 count=11 2>/dev/null > '{}'; \
          printf '\\033_Ga=T,i=7,f=24,s=1,v=1;AAAA\\033\\\\word'; sleep 600",
         answer.display()
     );
     let pane = session.start("asks", &["sh", "-c", &asks]);
     // It is told what the terminal is, and nothing about graphics before that.
-    until("the program has its answer", || fs::read(&answer).is_ok_and(|answer| answer.len() == 9));
-    assert_eq!(read(&answer), "\x1b[?62;22c");
+    until("the program has its answer", || fs::read(&answer).is_ok_and(|answer| answer.len() == 11));
+    assert_eq!(read(&answer), "\x1b[?62;4;22c");
     // The image is nothing to the pane: no cell taken, the cursor where the word ends, and not a
     // line in the log.
     until("the word is on the screen", || fact(&pane, "shown/screen").contains("word"));
@@ -3953,4 +3953,43 @@ fn a_link_a_pane_prints_is_one_run_in_its_row_and_its_viewer_ends_it_and_a_file_
         assert!(!open.get() || !between.contains("\x1b[?2026l"), "{written:?}");
     }
     assert!(!open.get() && written.rsplit("\x1b]8;;").next().is_some_and(|last| last.starts_with("\x1b\\\x1b[?2031l")));
+}
+
+#[test]
+fn a_sixel_picture_is_kept_as_a_file_and_drawn_only_on_a_sixel_terminal() {
+    let pic = "0;1q\"1;1;20;20#0;2;100;0;0!20~-!20~-!20~-!20B";
+    let prog = format!("stty raw -echo; printf '\\033P{pic}\\033\\\\after'; exec cat");
+
+    // On a terminal that advertises sixel (DA1 `4`) and a cell size (`CSI 16 t`), the viewer draws it.
+    let fake = Fake::new("sixel", &prog, (0, 0));
+    let pane = fake.inner.0.join("main/one");
+    until("the picture file is written", || pane.join("pic-1.sixel").is_file());
+    assert_eq!(read(&pane.join("shown/pictures")), "pic-1.sixel 0 0 2 1 10 20\n");
+    assert_eq!(read(&pane.join("pic-1.sixel")), format!("\x1bP{pic}\x1b\\"));
+    fake.send(&["\x1b[6;20;10t\x1b[?62;4;22c"]);
+    until("the viewer draws the sixel picture", || fake.written().contains(&format!("\x1bP{pic}\x1b\\")));
+    // Erasing the screen removes `pic-1.sixel` and clears `shown/pictures`.
+    send(&pane.join("in"), "\x1b[2J");
+    until("the picture is removed", || {
+        !pane.join("pic-1.sixel").exists() && read(&pane.join("shown/pictures")).is_empty()
+    });
+    // A symlinked `.sixel` file is never followed by the viewer.
+    let secret = fake.inner.root().join("secret.sixel");
+    fs::write(&secret, format!("\x1bP{pic}\x1b\\")).unwrap();
+    std::os::unix::fs::symlink(&secret, pane.join("pic-9.sixel")).unwrap();
+    fs::write(pane.join("main/pictures"), "pic-9.sixel 0 0 2 1 10 20\n").unwrap();
+    fs::write(pane.join("main/screen.styled"), "linked-check\n").unwrap();
+    fs::write(pane.join("generation"), "1000000\n").unwrap();
+    until("the viewer draws the updated screen", || fake.written().contains("linked-check"));
+    assert_eq!(fake.written().matches(&format!("\x1bP{pic}\x1b\\")).count(), 1);
+    fake.quit();
+
+    // On a terminal whose DA1 does not advertise sixel, the viewer draws the text and no sixel.
+    let plain = Fake::new("nosixel", &prog, (0, 0));
+    let pane2 = plain.inner.0.join("main/one");
+    until("the picture file is written", || pane2.join("pic-1.sixel").is_file());
+    plain.send(&["\x1b[6;20;10t\x1b[?62;22c"]);
+    until("the text below the picture is drawn", || plain.written().contains("after"));
+    assert!(!plain.written().contains("\x1bP0;1q"), "{:?}", plain.written());
+    plain.quit();
 }

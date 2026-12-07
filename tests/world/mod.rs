@@ -60,6 +60,13 @@ fn made(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|six| six.len() == 6 && six.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// Whether a name is a sixel picture file `pic-N.sixel` (`N` decimal digits).
+fn is_pic(name: &str) -> bool {
+    name.strip_prefix("pic-")
+        .and_then(|rest| rest.strip_suffix(".sixel"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The name a `.F.new` is being written for.
 fn staged(name: &str) -> Option<&str> {
     name.strip_prefix('.').and_then(|name| name.strip_suffix(".new"))
@@ -125,6 +132,11 @@ impl World {
         }
     }
 
+    /// Whether `name` is a pane-level name from §2's tree (including `pic-N.sixel`).
+    fn is_pane_name(&self, name: &str) -> bool {
+        self.pane.iter().any(|row| row == name || (row == "pic-N.sixel" && is_pic(name)))
+    }
+
     /// A pane: its rows, and those being written; and a test's scratch, unless `strict`.
     fn pane(&mut self, dir: &Path, strict: bool) {
         if not_a(dir, fs::Metadata::is_dir) {
@@ -132,17 +144,17 @@ impl World {
         }
         for (name, path) in entries(dir) {
             match staged(&name) {
-                Some(staged) if !self.pane.iter().any(|row| row == staged) => self.stranger(&path, "a staging name"),
+                Some(staged) if !self.is_pane_name(staged) => self.stranger(&path, "a staging name"),
                 Some(_) => {}
                 None if name.starts_with('.') && !strict => {}
-                None if !self.pane.contains(&name) => self.stranger(&path, "a name in a pane"),
+                None if !self.is_pane_name(&name) => self.stranger(&path, "a name in a pane"),
                 None if name == "main" || name == "alt" => self.screen(&path),
                 None => {}
             }
         }
     }
 
-    /// `main/` or `alt/`: its four files, and those being written.
+    /// `main/` or `alt/`: its five files, and those being written.
     fn screen(&mut self, dir: &Path) {
         for (name, path) in entries(dir) {
             if !self.screen.iter().any(|row| row == staged(&name).unwrap_or(&name)) {
