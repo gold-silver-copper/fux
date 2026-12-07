@@ -1,6 +1,6 @@
 # The C-b picker's test bench
 
-`tools/picker/run` tests the default keys (`keys/`: the C-b picker, `.picker`, `.picker.awk`,
+`tools/picker/run` tests the default keys (`keys/`: the C-b picker, `.picker`,
 `.go`, and the scripts of `keys/C-b.d/` it runs) against a real `fux view` of the release build,
 in podman containers, under several shells and awks. It changes nothing of yours: fux and the keys
 are lent read-only, and each run has a session of its own. It is not run by CI (it takes minutes,
@@ -29,7 +29,7 @@ given size, sends keys to it, and reads every screen the viewer publishes (each 
 
 - **frames**: every screen is a tab's or a whole picker frame. Not blank, not torn (a frame without
   its head or foot), not drawn at another size than the terminal's; below 24×8, the fallback, and
-  `.picker.awk` run alone at 20×6 exits 0 and draws the fallback ("bigger window"), no more than
+  `.picker --frame` run alone at 20×6 exits 0 and draws the fallback ("bigger window"), no more than
   6 lines, none over 20 columns.
 - **errors**: nothing in the picker's error log (`~/.cache/fux-keys/picker.log`, where `.picker`
   sends what goes wrong instead of over its frame), and no error text in what the picker draws itself

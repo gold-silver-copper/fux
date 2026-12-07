@@ -3794,7 +3794,6 @@ fn every_key_goes_to_a_pane_a_script_shows_and_the_panes_shown_are_a_stack() {
     for (name, text) in [
         ("C-b", include_str!("../keys/C-b")),
         (".picker", include_str!("../keys/.picker")),
-        (".picker.awk", include_str!("../keys/.picker.awk")),
         (".go", include_str!("../keys/.go")),
         ("C-b.d/C-b", include_str!("../keys/C-b.d/C-b")),
     ] {
