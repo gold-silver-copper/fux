@@ -56,8 +56,9 @@ struct From {
     seen: Stamp,
     held: bool,
     clipboard: Stamp,
-    /// The terminal's cell in pixels (the pane is told it with its size).
+    /// The terminal's cell in pixels and colours (the pane is told them).
     cell: Option<CellPx>,
+    colours: Option<Colours>,
 }
 
 /// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
@@ -884,10 +885,6 @@ impl View {
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
         let cleared = size != self.size || self.front.len() != w * h;
-        if cleared {
-            self.size = size;
-            self.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
-        }
         self.list(false);
         self.end_show();
         let current = self.current();
@@ -903,14 +900,6 @@ impl View {
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
         // writing, a pane is as it was last read.)
         let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
-        // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
-        // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
-        if held
-            && let Some(colours) = self.asking.colours().filter(|c| self.pane.colours != Some(*c))
-            && order(&directory, &Ctl::Colours(colours))
-        {
-            self.pane.colours = Some(colours);
-        }
         let pane = &mut self.pane;
         pane.looked = generation(&directory, pane.looked);
         let seen = match pane.seen {
@@ -918,10 +907,23 @@ impl View {
             _ => pane.looked.map(|(s, _)| s),
         };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
+        let colours = self.asking.colours();
         let (pane, message, joins) = (current.clone(), self.message.clone(), self.joins != Joins::No);
-        let from = From { pane, message, joins, window: self.window, seen, held, clipboard, cell };
+        let from = From { pane, message, joins, window: self.window, seen, held, clipboard, cell, colours };
         if !cleared && self.from.as_ref() == Some(&from) {
             return Ok(false);
+        }
+        if current.is_some() {
+            self.pane.read(seen, held);
+            // A freshly shown pane whose holder was mid-round has no snapshot yet: keep the
+            // previous frame on screen rather than flash a blank one, and try again on the next tick.
+            if self.pane.seen == Seen::Never {
+                return Ok(true);
+            }
+        }
+        if cleared {
+            self.size = size;
+            self.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
         }
         // (All of it in one synchronized update, the cursor hidden meanwhile.)
         const BEGIN: &str = "\x1b[?2026h\x1b[?25l";
@@ -932,20 +934,28 @@ impl View {
         let mut back = std::mem::take(&mut self.back);
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-        let (mut cursor, title, wants_focus, keys, resize_pending) = if current.is_some() {
+        let (mut cursor, title, wants_focus, keys, pending) = if current.is_some() {
             let pane = &mut self.pane;
-            pane.read(seen, held);
+            let mut pending = false;
+            // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
+            // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
+            if held && let Some(colours) = colours.filter(|c| pane.colours != Some(*c)) {
+                if order(&directory, &Ctl::Colours(colours)) {
+                    pane.colours = Some(colours);
+                } else {
+                    pending = true;
+                }
+            }
             // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
             // may have another's, of the same size: it is asked all the same), once each time that is another.
             // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
             let side = std::num::NonZeroU16::new;
             let resize = side(size.cols).zip(side(size.rows)).map(|(cols, rows)| Ctl::Resize { cols, rows, cell });
-            let mut resize_pending = false;
             if let Some(resize) = resize.filter(|resize| pane.asked.as_ref() != Some(resize)) {
                 if order(&directory, &resize) {
                     pane.asked = Some(resize);
                 } else if held {
-                    resize_pending = true;
+                    pending = true;
                 }
             }
             for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
@@ -1012,13 +1022,13 @@ impl View {
             } else {
                 (None, 0)
             };
-            (cursor, title, wants_focus, keys, resize_pending)
+            (cursor, title, wants_focus, keys, pending)
         } else {
             // (With a pane, every cell is written above; with none, they are blanks.)
             back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
             (String::new(), None, None, 0, false)
         };
-        self.from = (!resize_pending).then_some(from);
+        self.from = (!pending && (current.is_none() || self.pane.seen == Seen::Read(seen))).then_some(from);
         // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
         let hint = (current.is_none() && self.message.is_empty())
             .then(|| format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display()));

@@ -578,21 +578,22 @@ corner if that is found once the picker has gone, just before the script would r
 So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
 another. A folder is a question of its own keys, its entries' captions in the bottom line, and
 any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
-picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn, Home End choose; Enter goes to the tab
-chosen; `/` filters (the letters typed, in their order: `wb` finds `web-build`; a name that no
-tab has is a row of its own, which starts a tab of that name with your shell in it; Escape ends
-the filter); `,` renames the tab chosen; space goes to the next tab that wants you (one with a
-notice, else an idle one); Tab and S-Tab go round three views, which `w`, `g` and `s` choose
-directly: the tabs, a grid of every tab's screen, and the session's workspaces. The workspaces
-are those with a notice not seen first, then those where a pane runs, then those where none does
-(left out until you filter), each group by when one of its screens was last drawn, the latest
-first: Enter goes to one, → shows its tabs and ← comes back, `,` renames one except the one
-shown, and a name none has starts one. `x` closes one except the one shown: each of its panes as
-`C-b x y` closes one, then its folder; the corner says whether that worked. C-d asks to remove every
-one in which no pane's lock is held (`"$(fux lib)"/held`), except the one shown, with a notice not
-seen or not; `y` removes those it named whose locks are still free, and no other. Escape
-leaves. The bottom lines are the keys of `C-b.d/` by their captions (a script's second line
-after `# `, a folder's `.about`), then the picker's own.
+picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn, Home End choose across the tree of live
+workspaces and their tabs (the current workspace at the top, expanded by default, with other live
+workspaces expanded beneath it—those with an unseen notice first, then newest drawn first—and ended
+workspaces hidden until you filter); ← jumps to a tab's workspace or folds an expanded workspace,
+→ unfolds a folded workspace or steps into its first tab; Enter goes to the tab or workspace
+chosen; `W` creates a new workspace (prompting for a name, or Enter on blank to auto-pick the first
+free number `1`, `2`, …) with your shell in it and goes there; `/` filters across all workspaces
+and tabs, ended ones included (the letters typed, in their order: `wb` finds `web-build`; an unused
+name offers `+ new tab` and `+ new workspace` rows; Escape ends the filter); `,` renames the tab or
+workspace chosen (except the workspace shown); space goes to the next tab that wants you (one with
+a notice, else an idle one); `x` closes a tab (`C-b.d/x`) or another workspace (each of its panes
+as `C-b x y` closes one, then its folder); `C-d` asks to remove every workspace in which no pane's
+lock is held (`"$(fux lib)"/held`), except the one shown, with a notice not seen or not (`y` removes
+those it named whose locks are still free, and no other). Escape leaves. The bottom lines are the
+keys of `C-b.d/` by their captions (a script's second line after `# `, a folder's `.about`), then
+the picker's own.
 
 The picker writes what goes wrong to `picker.log` in `$XDG_CACHE_HOME/fux-keys` (else
 `~/.cache/fux-keys`), not over its frame; that folder also keeps which notices you have seen and
@@ -602,9 +603,8 @@ bash 3.2 (macOS's sh), dash and busybox sh with gawk, mawk, nawk (macOS's awk) a
 
 Keys that moved, from the menu before the picker (a keys folder an older fux wrote keeps them
 until you remove it, below): `C-b S-c` is `C-b o`, `C-b k` is `C-b x k`, `C-b S-p` is `C-b [`
-(which now opens at the last command's prompt), and the `C-b w` workspaces menu is gone: `C-b s`
-lists them (was `w g`), the latest first (for `w h` and `w l`), and a name typed there that
-none has starts one (was `w n`).
+(which now opens at the last command's prompt), and the `C-b w` workspaces menu is gone: `C-b`
+shows every live workspace and its tabs in one tree, and `C-b W` starts a new workspace (was `w n`).
 
 **The menu is a script too.** `"$(fux lib)"/menu FOLDER` is a plainer prefix, for a keys
 folder of your own: put `exec "$(fux lib)/menu" "$(readlink keys)/C-b.d"` in `keys/C-b`. The
@@ -732,7 +732,7 @@ Differences are left as they are:
 attaches to one and `C-b d` detaches; a workspace with no pane gets a shell
 when a viewer comes to show it, and when its last pane ends (`keys/.empty` does that, and is
 yours to change). Tabs are tmux's windows, and there are no splits: a pane is shown whole.
-`C-b` shows the tabs (tmux's choose-tree) and `C-b s` the workspaces (choose-session);
+`C-b` shows the workspaces and tabs as a tree (tmux's choose-tree) and `C-b W` starts a new workspace;
 `C-b l` is the tab shown before, `C-b 1`…`9` a tab by its place, `C-b ,` renames one.
 
 ## Whose rules it follows

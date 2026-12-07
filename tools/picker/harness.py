@@ -159,8 +159,8 @@ def is_picker(sc):
 
 
 def own_text(sc):
-    """What of a picker frame the picker writes itself: its head, its list (not the screens it shows
-    beside it, or in its grid), its foot. A tab's own lines are its program's, not checked."""
+    """What of a picker frame the picker writes itself: its head, its list (not the screen it shows
+    beside it), its foot. A tab's own lines are its program's, not checked."""
     foot = next((i for i in range(len(sc) - 1, 1, -1) if re.match(r"^[─┴]+$", sc[i])), len(sc))
     return [sc[0]] + [l.split("│")[0] for l in sc[2:foot] if not l.startswith(("┌", "│", "└"))] + sc[foot + 1:]
 
@@ -343,8 +343,9 @@ def t_landing():
         landed(v, n, f"/{n} enter goes to {n}")
     for i, n in enumerate(names, 1):
         v.open()
-        v.keys("home", *(["down"] * (i - 1)), "enter")
-        landed(v, n, f"home, ↓×{i-1}, enter goes to tab {i} ({n})")
+        # Row 1 is workspace `main`, rows 2..N+1 are tabs 1..N.
+        v.keys("home", *(["down"] * i), "enter")
+        landed(v, n, f"home, ↓×{i}, enter goes to tab {i} ({n})")
     for i, n in enumerate(names[:8], 1):
         v.keys("cb", str(i))
         got = until(lambda: v.shown() == f"main/{n}" and v.shown(), 2)
@@ -413,12 +414,17 @@ def t_commands():
 
 
 def choose(v, name):
-    """Moves to the row of NAME in the list shown."""
+    """Moves to the row of NAME in the tree shown."""
+    def sel():
+        return next((l.split("│")[0] for l in v.screen() if l.startswith("▌")), "")
     v.keys("home")
-    for _ in range(8):
-        if any(l.startswith("▌") and name in l for l in v.screen()):
+    until(lambda: sel() != "", 2)
+    for _ in range(16):
+        cur = sel()
+        if name in cur:
             return True
         v.keys("down")
+        until(lambda: sel() != cur, 1)
     return False
 
 
@@ -442,27 +448,45 @@ def t_workspaces():
             fh.write(t)
     v = Viewer("main", 120, 30)
     t0 = time.time()
-    v.open("s")
-    check(until(lambda: any("alpha" in l for l in v.screen()), 3), "s lists the workspaces")
+    # Unified tree: all live workspaces are shown expanded by default on C-b, ended ones stay hidden.
+    v.open()
+    check(until(lambda: any("alpha" in l for l in v.screen()) and any("a1" in l for l in v.screen()), 3),
+          "C-b shows live workspaces expanded in one tree")
     check(not any("dead0" in l for l in v.screen()), "the ended ones are left out until you filter")
-    v.keys("home")
-    for _ in range(3):
-        if any(l.startswith("▌") and "alpha" in l for l in v.screen()):
-            break
-        v.keys("down")
+    # Folding and unfolding with ← / →.
+    choose(v, "alpha")
+    v.keys("left")
+    check(until(lambda: any("▶" in l and "alpha" in l for l in v.screen()) and not any(" a1 " in l for l in v.screen()), 2),
+          "← folds a workspace")
     v.keys("right")
-    check(until(lambda: any("a1" in l for l in v.screen()), 2), "→ shows a workspace's tabs")
+    check(until(lambda: any("▼" in l and "alpha" in l for l in v.screen()) and any("a1" in l for l in v.screen()), 2),
+          "→ unfolds it again")
     v.keys("/", "a", "2", "enter")
-    check(until(lambda: v.shown() == "alpha/a2", 3), "and enter goes there", str(v.shown()))
+    check(until(lambda: v.shown() == "alpha/a2", 3), "filter across workspaces and enter goes there", str(v.shown()))
     # A key on a tab of another workspace acts there, and the viewer shows it.
-    v.open("s")
-    until(lambda: any("main" in l for l in v.screen()), 3)
-    choose(v, "main")
-    v.keys("right")
-    until(lambda: any("m2" in l for l in v.screen()), 2)
-    v.keys("home", "n")
+    v.open()
+    until(lambda: any("main" in l for l in v.screen()) and any("m1" in l for l in v.screen()), 3)
+    choose(v, "m1")
+    v.keys("n")
     check(until(lambda: v.shown() == "main/m2", 3), "n on a tab of another workspace goes to the next one there", str(v.shown()))
-    v.open("s")
+    # W creates a new workspace: bad name is refused, named one works, blank enter auto-picks a number.
+    v.open()
+    v.keys("W", *"bad name", "enter")
+    check(until(lambda: any("not a name" in l for l in v.screen()), 2), "W refuses a bad workspace name and keeps prompt")
+    v.keys("cu", *"fresh", "enter")
+    check(until(lambda: os.path.isdir(f"{S}/fresh"), 3), "W fresh enter creates workspace fresh")
+    v.picker_gone()
+    v.open()
+    v.keys("W", "enter")
+    check(until(lambda: os.path.isdir(f"{S}/1"), 3), "W enter on blank auto-picks workspace 1")
+    v.picker_gone()
+    # Switch back to main before cleaning ended workspaces.
+    v.open()
+    v.keys("/", *"m2", "enter")
+    until(lambda: v.shown() == "main/m2", 3)
+    # Remove fresh and 1 so C-d counts only the 4 ended workspaces, or close them cleanly.
+    v.open()
+    until(lambda: any("alpha" in l for l in v.screen()), 3)
     v.keys("cd")
     check(until(lambda: any("the 4 ended" in l for l in v.screen()), 3), "C-d asks to remove the 4 ended (by their locks)",
           str(v.screen()[-3:]))
@@ -471,6 +495,7 @@ def t_workspaces():
     left = sorted(os.listdir(S))
     check(gone and os.path.exists(f"{S}/alpha") and os.path.exists(f"{S}/main"), "y removes them, and only them",
           f"left: {left}; their holders: " + str({f"dead{i}": [(h, alive(h)) for h in holders(f'{S}/dead{i}')] for i in range(3)}))
+    until(lambda: any("removed 4 ended" in l for l in v.screen()), 3)
     # x y on a workspace that runs (a busy tab): its panes closed, their holders gone, its folder too.
     hs = holders(f"{S}/alpha")
     choose(v, "alpha")
@@ -481,7 +506,7 @@ def t_workspaces():
           f"left: {sorted(os.listdir(S))}; holders alive: {[h for h in hs if alive(h)]}")
     v.keys("esc")
     v.picker_gone()
-    frames(v, t0, "the workspaces")
+    frames(v, t0, "the workspaces", allow_other=True)
     v.close()
 
 
@@ -493,7 +518,7 @@ def t_sizes():
         v = Viewer("main", w, h)
         t0 = time.time()
         check(v.open() is not None, f"{w}×{h}: the picker opens")
-        v.keys("down", "tab", "tab", "tab")
+        v.keys("down", "left", "right")
         time.sleep(1)
         v.keys("esc")
         v.picker_gone()
@@ -507,8 +532,9 @@ def t_sizes():
     v.keys("esc")
     rows = "/tmp/rows"
     with open(rows, "w") as f:
-        f.write("\t".join(["a", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "-", "-", "-"]) + "\n")
-    env = dict(os.environ, ROWS=rows, IN=f"{S}/main", MODE="t", COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C",
+        f.write("\t".join(["main", "w", "0", "2", "0", "1", "main", "1 of 1 running", "a", "runs", "main", "", "a"]) + "\n")
+        f.write("\t".join(["main/a", "t", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "main", "-", "-"]) + "\n")
+    env = dict(os.environ, ROWS=rows, IN=S, COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C", FOLDED=" ",
                PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main", NT="1")
     r = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env, capture_output=True)
     out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout.decode("utf-8", "replace")).split("\r\n")
@@ -544,7 +570,7 @@ def t_many():
     check(d is not None and d < 1.5, f"60 tabs, 40 ended workspaces: opens in {d and d*1000:.0f} ms", "over 1.5 s")
     v.keys("end", "enter")
     check(until(lambda: v.shown() == "main/t59", 3), "end, enter goes to the last tab", str(v.shown()))
-    v.open("s")
+    v.open()
     time.sleep(1)
     v.keys("esc")
     v.picker_gone()
@@ -559,8 +585,8 @@ def t_fuzz(steps, seed):
     tab("main", "fb", busy=True)
     tab("other", "o1")
     v = Viewer("main", 120, 32)
-    pool = (["up", "down", "pgup", "pgdn", "home", "end", "left", "right", "tab", "btab", "enter", "esc",
-             "bs", "cu", "cn", "cp", "/", ",", " ", "x", "y", "k", "n", "p", "l", "g", "s", "w", "o", "["]
+    pool = (["up", "down", "pgup", "pgdn", "home", "end", "left", "right", "enter", "esc",
+             "bs", "cu", "cn", "cp", "/", ",", " ", "x", "y", "k", "n", "p", "l", "W", "o", "["]
             + list("abz19.-") + ["cd"])
     t0 = time.time()
     for i in range(steps):

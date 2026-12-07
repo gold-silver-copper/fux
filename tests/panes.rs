@@ -3601,18 +3601,20 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     };
     until("the first tab is shown", || screen().starts_with("i-am-3"));
     send(&view.join("in"), "\x02");
-    until_or("the picker is drawn", screen, || screen().contains("w tabs 3") && screen().contains("│i-am-3"));
+    until_or("the picker is drawn", screen, || screen().contains("main · 1/3") && screen().contains("│i-am-3"));
     assert!(scratch().iter().any(|name| name.starts_with(".ui.")), "{:?}", scratch());
     send(&view.join("in"), "/1\r");
     until_or("the tab named 1 is shown", seen, || screen().starts_with("i-am-1"));
     // One write: the prefix, down (to `two`), x and y. `two` is closed, the tab shown stays.
     send(&view.join("in"), "\x02\x1b[Bxy");
     until_or("the row chosen is closed", seen, || !inner.0.join("main/two").exists());
-    until_or("the tab shown is shown again", screen, || screen().starts_with("i-am-1") && !screen().contains("w tabs"));
+    until_or("the tab shown is shown again", screen, || {
+        screen().starts_with("i-am-1") && !screen().contains("/ filter")
+    });
     assert!(inner.0.join("main/1").exists() && inner.0.join("main/3").exists());
     // Esc leaves; no key of the picker's reached the tab.
     send(&view.join("in"), "\x02");
-    until_or("the picker is drawn again", screen, || screen().contains("w tabs 2"));
+    until_or("the picker is drawn again", screen, || screen().contains("main · 2/2"));
     send(&view.join("in"), "\x1b");
     until_or(
         "the picker is gone, and its scratch",
