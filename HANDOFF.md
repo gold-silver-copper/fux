@@ -1,6 +1,6 @@
 # Handoff: continuing work on fux
 
-Written 2026-11-21, at `fux` 0.40.0 / `fux-vt` 0.18.0 / `fuxix` 0.11.0 (tag `v0.40.0`, all three on
+Updated 2026-12-07, at `fux` 0.48.0 / `fux-vt` 0.24.0 / `fuxix` 0.13.2 (tag `v0.48.0`, all three on
 crates.io). Read this first, then `README.md` (the contract: commands, the pane folder's files, keys,
 bounds), `DESIGN.md` (one page: the model and the parts). The old design log, `DECISIONS.md`, is in git history.
 
@@ -201,37 +201,33 @@ about two minutes.
 - No code-generation hints: no `#[cold]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[optimize]` or
   any attribute like them, anywhere. Speed comes from what the code does, not from steering the compiler; a
   benchmark that moves with code layout alone is noise to understand, not a reason to add one.
-- No pictures: neither Kitty graphics (D119) nor sixel. A sixel string and a Kitty graphics command
-  are read to their end and ignored. The kitty keyboard protocol stays.
+- Sixel pictures are supported (bounded `#![no_std]` decoder/cutter in `fux-vt/src/sixel.rs`, viewer
+  passes regular `.sixel` files on and clips non-square/oversized images); Kitty graphics remains out
+  (read to its end and ignored). The kitty keyboard protocol stays.
+- The `C-b` picker (`keys/.picker`) is a single persistent Perl script (zero forks per keypress or idle
+  tick) showing live workspaces and tabs as a tree (current workspace expanded, other workspaces folded
+  by default; `W` creates a new workspace).
 
 ## Open work, roughly in order
 
 1. **Daily use.** The owner is to use this fux daily beside fux 1; what annoys or surprises in use
    decides the next changes better than another audit (the last line-by-line audits found almost
    nothing left to cut).
-2. **Small known items:** `tools/help-agents.sh` failed once in CI on Linux at the page's last command (`rm -r` of the demo workspace: `agent-demo/broad/main: Directory not empty`; PR #483, 1 of 11 runs there, 0 of 160 by hand on that branch and on master): the README's "one failed `rm -r` of a busy pane", after the page typed into that pane five commands before, and not explained further; `C-b c`'s menu caption still says "history in the editor" (it opens history
-   and screen); `keys/.edit` passes no line number to an `$EDITOR` it does not know by name, such as a
+2. **Small known items:** `tools/help-agents.sh` failed once in CI on Linux at the page's last command (`rm -r` of the demo workspace: `agent-demo/broad/main: Directory not empty`; PR #483, 1 of 11 runs there, 0 of 160 by hand on that branch and on master): the README's "one failed `rm -r` of a busy pane", after the page typed into that pane five commands before, and not explained further; `keys/.edit` passes no line number to an `$EDITOR` it does not know by name, such as a
    wrapper script around a known editor (the file opens where that editor starts; an executable `.editor` in the keys folder is given
-   the line); a pane kept by a holder from an older build writes the old file layout and nothing says so; in the pane picker the first Enter
-   can be lost (seen by a blind tester; the record is in the owner's notes); two role-named items in the code (`term.screen()`, `Holder.facts`); the word `shown` is both the link and a word of `cursor`.
+   the line); a pane kept by a holder from an older build writes the old file layout and rejects newer `ctl` forms (`resize COLS ROWS CELLW CELLH`, `colours`) without a notice in the viewer; the word `shown` is both the link and a word of `cursor`.
    Known since the two reviews of PR #483, and left (a line each):
    - (Closed by D127: the viewer holds no folder open, so a key held before a `mv` and one pressed after it are no two descriptors; and a folder removed while its tab is not shown, with another made under its name that gets the same inode, is another pane by its `run`. Left of the second: two folders with neither a `run` nor a `generation`, which no holder makes. The README says what the viewer does with them.)
    - A pane renamed and its old name taken by another folder, both inside one frame of a viewer, with a key down in it: the key is let go in the renamed pane at once (a release it did not have yet), not held (read from the code, not run).
    - `a_history_that_cannot_be_put_aside_begins_anew_and_the_other_keeps_its_lines` failed for a reviewer alone, 6 of 10 on the base and 9 of 10 on the branch (`55977 lines, 0 put aside`, dash as `sh`); 0 of 20 alone and 0 of 48 sixteen at a time where the branch was built. It asserts that `history` was put aside once when the screen says `done`, which depends on how the output was cut into writes; not looked into further.
-   - (Closed by D133 for `a_shell_that_ends_with_127_closes_its_pane_…`, whose shell ended at once and whose `.shell` removed the pane's folder before the holder's first screen, failing `fux start` with `the holder ended without a word`: the holder now logs a failed first round and says the pane is up. Left on this branch until PR A lands: `a_menu_shades_its_group_headings` under 24-way load.)
    Known since the review of PR #484, and left (a line each; what it found and had fixed is in D123):
-   - `keys/.edit` takes a link called `workspace` in its working directory for the sign that a key's script runs it: run by hand in a directory that has such a link, it looks for `../cwd` from there, finds none, and starts the editor's pane at home.
    - A folder whose own name ends in a line end is not for the default keys (as a session, as the keys' directory, to start a viewer in): sh drops the line ends that end a `$( )`. One with a line end inside its name is served, and tested.
    - `keys/.here` given the session by a path from where it stands that begins with `-`: found now that perl is given the folders after `--` (it was `grep` that took the path for an option); `keys/.shell` hands what `.here` printed to `ls` and `rm` as it is, and every script passes a whole path.
    - A path given to `fux view` that is mistyped still makes every folder on the way to it where there is a terminal, as `fux start PATH/` does; a path that is no workspace's name leaves its empty folder, which the error names and no test asserts.
    - The viewer's folder goes on every way out but a kill, and a panic is one more: the release build aborts on a panic (none was found that can be reached), and the folder stays as after a kill.
    - Two calls of `fux::view` at once in one process (a library's user: koh makes one) would have the one folder `.view.PID`.
-   - `fux dir` passes over any further argument; `fux start --help -- true` starts a pane called `--help` (only `--` is read as a separator); `fux wait` takes a directory from where it stands as it is.
+   - `fux start --help -- true` starts a pane called `--help` (only `--` is read as a separator); `fux wait` takes a directory from where it stands as it is.
    - A key script's "is still running: keys no longer wait for it" takes the place of a newer message in the viewer's corner when the script's two seconds are over (on master too); the test of the 33rd script sleeps 2.5 s for it.
    - The tests' stand-in for the viewer (`Session::key`) differs from it in two things: it sets no `COLUMNS` and `LINES` (the viewer does), and it uses the first free number for a script's folder (the viewer uses none twice). A script tested only through it is not tested for either.
-   - `tools/perf.py` was changed for D123 (`XDG_RUNTIME_DIR` where `FUX_DIR` was; its viewer writes the default keys into its scratch config directory) and has not been run since.
-   - koh, when it moves to this fux: D123's list, with what its own fallback for the session must become.
-3. **Retire fux 1:** take the plain names (above), delete nothing of `old-main` (it is the record),
-   release.
-4. **koh:** whether koh (a remote shell over QUIC, a separate project) can carry pane folders between
+3. **koh:** whether koh (a remote shell over QUIC, a separate project, already built on `fux-vt` `Term::frame` and `fuxix`) can carry pane folders between
    machines instead of needing its own emulator. A spike once the folder format has stopped changing.
