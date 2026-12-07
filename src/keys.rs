@@ -112,7 +112,7 @@ pub fn next(bytes: &[u8], whole: bool, breaks: bool) -> Option<(usize, Input)> {
         (0x01..=0x1a, _) => format!("C-{}", char::from(first + 0x60)),
         (0x1c..=0x1f, _) => format!("C-{}", char::from(first + 0x40)),
         // (A capital is Shift and the small letter, of any alphabet, as in the kitty protocol's form.)
-        _ => character.map(|c| format!("{}{}", if c.is_uppercase() { "S-" } else { "" }, small(c))).unwrap_or_default(),
+        _ => character.map_or_default(|c| format!("{}{}", if c.is_uppercase() { "S-" } else { "" }, small(c))),
     };
     // A character by itself is a press of its key.
     let press = |c| Event { key: (u32::from(small(c)), b'u'), shifted: None, phase: Phase::Press, alone: false };
