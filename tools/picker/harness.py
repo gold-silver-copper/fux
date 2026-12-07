@@ -448,24 +448,28 @@ def t_workspaces():
             fh.write(t)
     v = Viewer("main", 120, 30)
     t0 = time.time()
-    # Unified tree: all live workspaces are shown expanded by default on C-b, ended ones stay hidden.
+    # Unified tree: current workspace opens expanded, other live workspaces open folded, ended ones stay hidden.
     v.open()
-    check(until(lambda: any("alpha" in l for l in v.screen()) and any("a1" in l for l in v.screen()), 3),
-          "C-b shows live workspaces expanded in one tree")
+    check(until(lambda: any("▼" in l and "main" in l for l in v.screen()) and any("m1" in l for l in v.screen())
+                and any("▶" in l and "alpha" in l for l in v.screen()) and not any(" a1 " in l for l in v.screen()), 3),
+          "C-b opens current workspace expanded and other live workspaces folded")
     check(not any("dead0" in l for l in v.screen()), "the ended ones are left out until you filter")
-    # Folding and unfolding with ← / →.
+    # Unfolding and folding with → / ←.
     choose(v, "alpha")
-    v.keys("left")
-    check(until(lambda: any("▶" in l and "alpha" in l for l in v.screen()) and not any(" a1 " in l for l in v.screen()), 2),
-          "← folds a workspace")
     v.keys("right")
     check(until(lambda: any("▼" in l and "alpha" in l for l in v.screen()) and any("a1" in l for l in v.screen()), 2),
-          "→ unfolds it again")
+          "→ unfolds a folded workspace")
+    v.keys("left")
+    check(until(lambda: any("▶" in l and "alpha" in l for l in v.screen()) and not any(" a1 " in l for l in v.screen()), 2),
+          "← folds it again")
     v.keys("/", "a", "2", "enter")
-    check(until(lambda: v.shown() == "alpha/a2", 3), "filter across workspaces and enter goes there", str(v.shown()))
-    # A key on a tab of another workspace acts there, and the viewer shows it.
+    check(until(lambda: v.shown() == "alpha/a2", 3), "filter across folded workspaces and enter goes there", str(v.shown()))
+    # A key on a tab of another workspace acts there (unfold it first), and the viewer shows it.
     v.open()
-    until(lambda: any("main" in l for l in v.screen()) and any("m1" in l for l in v.screen()), 3)
+    until(lambda: any("▶" in l and "main" in l for l in v.screen()), 3)
+    choose(v, "main")
+    v.keys("right")
+    until(lambda: any("m1" in l for l in v.screen()), 2)
     choose(v, "m1")
     v.keys("n")
     check(until(lambda: v.shown() == "main/m2", 3), "n on a tab of another workspace goes to the next one there", str(v.shown()))
@@ -534,7 +538,7 @@ def t_sizes():
     with open(rows, "w") as f:
         f.write("\t".join(["main", "w", "0", "2", "0", "1", "main", "1 of 1 running", "a", "runs", "main", "", "a"]) + "\n")
         f.write("\t".join(["main/a", "t", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "main", "-", "-"]) + "\n")
-    env = dict(os.environ, ROWS=rows, IN=S, COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C", FOLDED=" ",
+    env = dict(os.environ, ROWS=rows, IN=S, COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C", OPEN=" main ",
                PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main")
     r = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env, capture_output=True)
     out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout.decode("utf-8", "replace")).split("\r\n")

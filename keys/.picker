@@ -1,6 +1,7 @@
 #!/bin/sh
-# .picker: what C-b shows: every live workspace and its tabs as a tree (expanded by default), with
-# the chosen row's screen beside it, live. Run by a key's script, in its folder (C-b).
+# .picker: what C-b shows: every live workspace and its tabs as a tree (current workspace expanded,
+# other workspaces folded by default), with the chosen row's screen beside it, live. Run by a key's
+# script, in its folder (C-b).
 # The current workspace is at the top, its tabs in the viewer's order (numbered as C-b 1-9 has
 # them), the one shown chosen (*); other live workspaces follow, those with an unseen notice (●)
 # first, then those that run, latest drawn first (ended workspaces stay hidden until you filter).
@@ -181,7 +182,7 @@ if [ "$1" = --draw ]; then
   render() {
     set -- $(stty size 2>/dev/null)
     def=; [ -z "$filter" ] && [ -n "$focus" ] && def=$wname/$focus
-    ROWS=$ui/.rows IN=$s SEL=$selkey DEF=$def OP=$op FOLDED=$folded FILTERING=$filtering F=$filter COLS=${2:-80} LINES=${1:-24} \
+    ROWS=$ui/.rows IN=$s SEL=$selkey DEF=$def OP=$op OPEN=$open FILTERING=$filtering F=$filter COLS=${2:-80} LINES=${1:-24} \
       WSNAME=$wname POS=$pos NWL=$nwl NWA=$nwa KEYS=$keys PROMPT=$prompt MSG=$msg STATE=$ui/.state LC_ALL=C \
       awk -f "$k/.picker.awk" > "$ui/.new"
     op=
@@ -312,7 +313,7 @@ if [ "$1" = --draw ]; then
           msg="renamed $pkey to $ptext" done=1
           if [ "$pkind" = w ]; then
             selkey=$ptext
-            case $folded in *" $pkey "*) folded="${folded%%" $pkey "*} $ptext ${folded#*" $pkey "}" ;; esac
+            case $open in *" $pkey "*) open="${open%%" $pkey "*} $ptext ${open#*" $pkey "}" ;; esac
           else
             selkey=$pws/$ptext
             # (The viewer's tab is gone under its old name: it is told the new one when this ends.)
@@ -334,7 +335,7 @@ if [ "$1" = --draw ]; then
   trap 'exit 1' HUP INT TERM
   stty raw -echo min 0 time 2
   printf '%s[?25l' "$e"
-  op= filter= filtering= selkey= selkind= selws= folded=' ' prompt= pact= ptext= pdir= pkey= pkind= pws= pnames= msg= tick=0 seldir= count=0 refocus= done= sub= sdir= skey= srun= skind= sws= pend= lib=
+  op= filter= filtering= selkey= selkind= selws= open=" $wname " prompt= pact= ptext= pdir= pkey= pkind= pws= pnames= msg= tick=0 seldir= count=0 refocus= done= sub= sdir= skey= srun= skind= sws= pend= lib=
   # (Current workspace first, at once; all other workspaces on the first idle tick or when needed.)
   build_current
   while :; do
@@ -383,14 +384,14 @@ if [ "$1" = --draw ]; then
       left)
         if [ "$selkind" = t ]; then selkey=$selws
         elif [ "$selkind" = w ]; then
-          case $folded in *" $selws "*) ;; *) folded="$folded$selws " ;; esac
+          case $open in *" $selws "*) open="${open%%" $selws "*} ${open#*" $selws "}" ;; esac
         fi
         continue ;;
       right)
         if [ "$selkind" = w ]; then
-          case $folded in
-            *" $selws "*) folded="${folded%%" $selws "*} ${folded#*" $selws "}" ;;
-            *) op=right ;;
+          case $open in
+            *" $selws "*) op=right ;;
+            *) open="$open$selws " ;;
           esac
         fi
         continue ;;

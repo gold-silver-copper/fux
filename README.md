@@ -581,7 +581,7 @@ another. A folder is a question of its own keys, its entries' captions in the bo
 any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
 picker's own keys come first: ↑ ↓ (C-p C-n), PgUp PgDn, Home End choose across the tree of live
 workspaces and their tabs (the current workspace at the top, expanded by default, with other live
-workspaces expanded beneath it—those with an unseen notice first, then newest drawn first—and ended
+workspaces folded beneath it—those with an unseen notice first, then newest drawn first—and ended
 workspaces hidden until you filter); ← jumps to a tab's workspace or folds an expanded workspace,
 → unfolds a folded workspace or steps into its first tab; Enter goes to the tab or workspace
 chosen; `W` creates a new workspace (prompting for a name, or Enter on blank to auto-pick the first
