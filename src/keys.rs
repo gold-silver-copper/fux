@@ -34,13 +34,14 @@ impl Input {
     }
 }
 
-/// The terminal's own words: its device attributes (`CSI ? … c`, the answer the viewer asks for last); whether the
-/// kitty protocol's flag 1 is in force (`CSI ? FLAGS u`: the one flag the viewer puts in force or takes away); its window gained (true) or lost the keys (`CSI I`, `CSI O`,
-/// mode 1004); its theme turned dark or light (`CSI ? 997 ; 1 n`, `2 n`, mode 2031); whether a mode is set
-/// (`CSI ? MODE ; STATE $ y`); the mouse (`CSI < BUTTON ; X ; Y M`, `m` a release); or any other `CSI ?` or `CSI <`.
+/// The terminal's own words: its device attributes (`CSI ? … c`, the answer the viewer asks for last; whether it
+/// advertises sixel `4`); whether the kitty protocol's flag 1 is in force (`CSI ? FLAGS u`: the one flag the viewer
+/// puts in force or takes away); its window gained (true) or lost the keys (`CSI I`, `CSI O`, mode 1004); its theme
+/// turned dark or light (`CSI ? 997 ; 1 n`, `2 n`, mode 2031); whether a mode is set (`CSI ? MODE ; STATE $ y`);
+/// the mouse (`CSI < BUTTON ; X ; Y M`, `m` a release); or any other `CSI ?` or `CSI <`.
 #[derive(Debug, PartialEq)]
 pub enum Report {
-    Attributes,
+    Attributes(bool),
     Keys(bool),
     Focus(bool),
     Theme,
@@ -172,7 +173,7 @@ fn sequence(parameters: &str, last: u8) -> Input {
             Some(Report::Mode(mode.parse().ok()?, state.parse().ok()?))
         };
         return Input::Report(match (last, words) {
-            (b'c', _) => Report::Attributes,
+            (b'c', _) => Report::Attributes(words.split([';', ':']).any(|n| n == "4")),
             (b'u', _) => Report::Keys(words.parse().is_ok_and(|flags: u8| flags & 1 != 0)),
             (b'n', "997;1" | "997;2") => Report::Theme,
             (b'y', _) => mode().unwrap_or(Report::Other),

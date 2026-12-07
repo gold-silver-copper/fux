@@ -8,7 +8,7 @@ use crate::sys::{self, Winsize};
 use crate::term::files::{self, Ctl};
 use crate::term::{CellPx, Out, SIZE_MAX, TERM, Term, Which};
 use crate::{Failed, plain, replace};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
@@ -44,8 +44,8 @@ pub(crate) const DRAWING_MAX: Duration = Duration::from_millis(500);
 /// A holder looks this often whether its directory is still there.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A screen's folder, then its files in it, in the order they are written: the facts, then the text.
-const MAIN: [&str; 5] = ["main", "main/lines", "main/screen", "main/screen.styled", "main/cursor"];
-pub(crate) const ALT: [&str; 5] = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor"];
+const MAIN: [&str; 6] = ["main", "main/lines", "main/pictures", "main/screen", "main/screen.styled", "main/cursor"];
+pub(crate) const ALT: [&str; 6] = ["alt", "alt/lines", "alt/pictures", "alt/screen", "alt/screen.styled", "alt/cursor"];
 
 pub(crate) struct Holder {
     pub(crate) term: Term,
@@ -62,6 +62,8 @@ pub(crate) struct Holder {
     /// How many rounds of writing had a notice: the number in the `notice` file.
     noticed: u32,
     ctl_line: Vec<u8>,
+    /// The numbers of the picture files written and not yet removed.
+    pictures: BTreeSet<u32>,
     logged: usize,
     /// History taken from the emulator and not yet in `history`, in order: while there is any, no
     /// more is taken and no round ends well.
@@ -219,6 +221,7 @@ impl Holder {
             generation: 0,
             noticed: 0,
             ctl_line: Vec::new(),
+            pictures: BTreeSet::new(),
             logged: 0,
             owed: Vec::new(),
         }
@@ -607,6 +610,14 @@ impl Holder {
         // now), and the round fails once every other write has been tried.
         let owed = self.history();
         let out = self.collect(if self.owed.is_empty() { 0 } else { usize::MAX });
+        for (id, data) in self.term.new_pictures() {
+            // (One that cannot be written is not on the screen: it goes, its file below, and the log says why.)
+            self.pictures.insert(id);
+            if let Err(e) = self.put(&format!("pic-{id}.sixel"), Some(&data)) {
+                self.term.keep_pictures(|kept| kept != id);
+                self.log(&format!("a picture was dropped, as its file could not be written: {e}"));
+            }
+        }
         // (One file that cannot be written fails the round: it is written in a later one, the newest of each.)
         let wrote = self.plan(out).into_iter().try_for_each(|step| match step {
             Step::Sync(name, bytes) => {
@@ -640,6 +651,12 @@ impl Holder {
             }
         });
         let wrote = wrote.and(owed).and_then(|()| self.history());
+        // A picture neither screen has any more has no reader left, after a round that failed too.
+        let gone: Vec<u32> = self.pictures.iter().copied().filter(|id| !self.term.has_picture(*id)).collect();
+        for id in gone {
+            let _ = self.put(&format!("pic-{id}.sixel"), None);
+            self.pictures.remove(&id);
+        }
         let state = ended.or(self.pty.is_none().then_some("hungup")).map(|state| format!("{state}\n").into_bytes());
         if let Some(bytes) = state.as_deref().filter(|_| self.written.get("state") != Some(&state)) {
             // (When both fail, both are said.)
@@ -672,11 +689,11 @@ impl Holder {
             ("size", Some(format!("{} {}\n", screen.cols(), screen.rows()))),
             ("modes", Some(files::modes(term) + "\n")),
         ];
-        // Each screen has a folder, the same four names in each: `main` always, `alt` while a program
+        // Each screen has a folder, the same five names in each: `main` always, `alt` while a program
         // has that screen. (`lines`: how many lines are before the first row, then the rows that go on.)
-        let folder = |names: [&'static str; 5], which| {
+        let folder = |names: [&'static str; 6], which| {
             let files = files::render(term, which)?;
-            let texts = [String::new(), files.lines, files.screen, files.styled, files.cursor];
+            let texts = [String::new(), files.lines, files.pictures, files.screen, files.styled, files.cursor];
             Some(names.into_iter().zip(texts.map(Some)))
         };
         let (main, alt) = (folder(MAIN, Which::Main), folder(ALT, Which::Alt));

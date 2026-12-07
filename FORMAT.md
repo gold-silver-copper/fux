@@ -26,8 +26,8 @@ SESSION = $XDG_RUNTIME_DIR/fux (else ~/.cache/fux), or any folder
   .text.XXXXXX   .ui.XXXXXX/   .closed.XXXXXX/pane/
   WORKSPACE/                 `main` by default; it holds panes and nothing else of fux's
     PANE/  log generation holder run pid in| ctl| state size modes title cwd notice clipboard
-           marks marks.dropped history history.1 shown->main|alt main/ alt/ .F.new
-      main/, alt/: lines screen screen.styled cursor (and their .F.new)
+           marks marks.dropped history history.1 pic-N.sixel shown->main|alt main/ alt/ .F.new
+      main/, alt/: lines pictures screen screen.styled cursor (and their .F.new)
 ```
 
 T is the type: d folder, f file, p FIFO, l link. The "When" column lists names in birth or round order. In the last column, "No:" says what the name's absence means.
@@ -63,8 +63,9 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 | `marks`, `marks.dropped` | f | holder, in a round | When changed | Folder | `LINE BYTE prompt\|command\|output\|end[ CODE]`, where LINE counts from the pane's first line ever · decimal | Line n of `marks` is mark number `marks.dropped` + n |
 | `history` | f, stream | holder, while odd | Rows that scroll off are appended; a resize never takes rows back | Folder | Text lines; a line longer than 8 MiB is ended there, and `log` says so | The text above `history.1`'s lines and above the screen |
 | `history.1` | f | holder: `history` is renamed to it, while odd | When `history` passes 4 MiB | Until the next rotation | The same | The older text |
-| `main/{lines,screen,screen.styled,cursor}` | f | holder, in a round | When changed | Folder | `TOP\n` then the rows that continue the row above · rows as text, trailing blanks cut · rows with SGR codes and links only: `ESC ] 8 ; ; URI ESC \` before a linked run, `ESC ] 8 ; ; ESC \` after it, no row ending in a link (URI: 1 to 2083 bytes of 0x21–0x7e, `http`, `https` or `file`); at most 8 KiB of links a row, a link past that written as none · `ROW COL shown\|hidden SHAPE` | TOP is how many text lines are before row 0. Each screen has its own cursor. A row of `screen.styled` whose link does not end in it, or whose links are over 8 KiB, is read with none |
-| `alt/` and its four files | d | holder | Filled before `shown` turns to it; removed after `shown` turns back | While a program has the alternate screen | As in `main/`; TOP is 0 | No `alt/`: no alternate screen |
+| `pic-N.sixel` | f | holder, while odd | When a sixel picture is placed (at most 4 MiB, 8 per screen, 500×500 cells) | While either screen has it | One sixel string `ESC P … q … ESC \` | Sixel bytes for `pictures`; removed once neither screen references it |
+| `main/{lines,pictures,screen,screen.styled,cursor}` | f | holder, in a round | When changed | Folder | `TOP\n` then the rows that continue the row above · `pic-N.sixel ROW COL COLS ROWS CELLW CELLH` (negative ROW: rows off the top) · rows as text, trailing blanks cut · rows with SGR codes and links only: `ESC ] 8 ; ; URI ESC \` before a linked run, `ESC ] 8 ; ; ESC \` after it, no row ending in a link (URI: 1 to 2083 bytes of 0x21–0x7e, `http`, `https` or `file`); at most 8 KiB of links a row, a link past that written as none · `ROW COL shown\|hidden SHAPE` | TOP is how many text lines are before row 0. Each screen has its own cursor and pictures. A row of `screen.styled` whose link does not end in it, or whose links are over 8 KiB, is read with none |
+| `alt/` and its five files | d | holder | Filled before `shown` turns to it; removed after `shown` turns back | While a program has the alternate screen | As in `main/`; TOP is 0 | No `alt/`: no alternate screen |
 | `shown` | l | holder, in a round | When the screen changes | Folder | `main` or `alt` | The screen that is drawn. No: no round yet |
 | `.F.new` (any depth) | f, l | holder | During a write | Renamed at once; a crash may leave one | – | Nobody's |
 
@@ -147,7 +148,7 @@ T is the type: d folder, f file, p FIFO, l link. The "When" column lists names i
 - **`--out` jobs:** `out`, the job kind and the kind test. Every pane is a terminal.
 - **Telling programs about the outer terminal:** the `colours` and `keyboard` files, their staging, `told()` and the `../..` trust check. The colours came back as a `ctl` line instead (§2): the viewer asks its terminal (OSC 10, 11, 4 for 0 to 15, DA1 last) at its start and again when it reports a theme turn (2031), one set out at a time (the next only after this one's DA1), and sends `colours …` to the pane it shows once a set is over (its DA1, or 10 s; then it asks no more, and answers that come with no set out are not used) and when a set gives others: that set's answers, `-` for each it did not get (all `-` when none came), the last viewer winning (§4); the holder keeps them in memory, for questions about colours the program did not set and for 996/997.
 - **Cell size in pixels** on `resize` (it existed for pictures only; it came back in FORMAT 3 as the terminal's real cell or none, below), and the **cursor colour** a program sets.
-- **Pictures** (`main|alt/pictures`, `pic-N.sixel`, the sixel attribute in DA1) and **styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument). **Links** (`main|alt/links`, the OSC 8 closer) went too, and came back in FORMAT 3 inside `screen.styled` (§2), with no file of their own.
+- **Styled history** (`history.styled[.1]`, `C-b M-c`, `text`'s `styled` argument). **Links** (`main|alt/links`, the OSC 8 closer) came back in FORMAT 3 inside `screen.styled` (§2), with no file of their own, and **sixel pictures** (`main|alt/pictures`, `pic-N.sixel`, DA1 `4`) came back in FORMAT 3 as well.
 - **The viewer's chords and drawn menus:** the menu box, its entries and its key handling. The viewer only runs `keys/KEY` files; the prefix is `keys/.picker` and menus `lib/menu`, scripts that show a pane (§3.7).
 - **Scripts:**
   - restore: `.restore`, `command`, `.before`, `.restore.X/`, the session lock;

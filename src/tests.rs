@@ -401,7 +401,8 @@ fn keys_have_the_names_of_their_files() {
     ] {
         assert_eq!(name(bytes), Some((bytes.len(), expected.to_string())));
     }
-    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true, false), Some((8, Input::Report(Report::Attributes))));
+    assert_eq!(crate::keys::next(b"\x1b[?62;4c", true, false), Some((8, Input::Report(Report::Attributes(true)))));
+    assert_eq!(crate::keys::next(b"\x1b[?62;22c", true, false), Some((9, Input::Report(Report::Attributes(false)))));
     assert_eq!(next(b"\x1b[20", true), None, "half a sequence waits for the rest, however long");
     // Alt with a character of several bytes, of which not all have come yet, waits for the rest
     // as the character by itself does.
@@ -578,12 +579,22 @@ fn a_round_writes_history_first_fills_alt_before_shown_turns_to_it_and_state_and
         assert_eq!(ops, names);
     };
     let pane = ["generation", "title", "marks", "marks.dropped", "size", "modes", "history"];
-    let main = ["main/lines", "main/screen", "main/screen.styled", "main/cursor"];
-    let alt = ["alt", "alt/lines", "alt/screen", "alt/screen.styled", "alt/cursor", "shown", "clipboard", "state"];
+    let main = ["main/lines", "main/pictures", "main/screen", "main/screen.styled", "main/cursor"];
+    let alt = [
+        "alt",
+        "alt/lines",
+        "alt/pictures",
+        "alt/screen",
+        "alt/screen.styled",
+        "alt/cursor",
+        "shown",
+        "clipboard",
+        "state",
+    ];
     let first = [&pane[..], &main, &alt, &["generation"]].concat();
     round(b"\x1b[?1049h\x1b[Hthere\x1b]52;c;aGk=\x07", None, &first);
     let last = ["shown", "alt", "cwd", "notice", "state", "in", "ctl", "generation"];
-    let last = [&["generation", "history+"][..], &main, &last].concat();
+    let last = [&["generation", "history+"][..], &main[..1], &main[2..], &last].concat();
     round(b"\x1b[?1049l1\r\n2\r\n3\r\n4\r\n\x1b]7;file:///tmp\x07\x1b]9;hi\x07", Some("exited 3"), &last);
 }
 
