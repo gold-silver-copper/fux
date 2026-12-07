@@ -535,7 +535,7 @@ def t_sizes():
         f.write("\t".join(["main", "w", "0", "2", "0", "1", "main", "1 of 1 running", "a", "runs", "main", "", "a"]) + "\n")
         f.write("\t".join(["main/a", "t", "1", "2", "0", "1", "a", "日本語のタイトル ünïcödé " * 3, "~", "runs", "main", "-", "-"]) + "\n")
     env = dict(os.environ, ROWS=rows, IN=S, COLS="20", LINES="6", STATE="/tmp/state", LC_ALL="C", FOLDED=" ",
-               PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main", NT="1")
+               PROMPT="y closes workspace alpha (3 of 4 running); any other key does not", WSNAME="main")
     r = subprocess.run(["awk", "-f", os.path.expanduser("~/.config/fux/keys/.picker.awk")], env=env, capture_output=True)
     out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout.decode("utf-8", "replace")).split("\r\n")
     cols = [sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in l) for l in out]

@@ -5,8 +5,8 @@
 #   9 where (tab names or cwd), 10 state, 11 ws, 12 extra (ws tabs summary), 13 recent (ws newest tab).
 # Paths are never taken from ROWS: built from IN (session dir) / ws [/ name].
 # Environment: IN, SEL, DEF, OP, FOLDED (space-padded folded workspace names), FILTERING, F, COLS,
-# LINES, WSNAME, POS, NT, NWL, NWA, KEYS, PROMPT, MSG, STATE.
-# Writes 9 lines to STATE: key, dir, count, title, now, pr, wants, kind, ws.
+# LINES, WSNAME, POS, NWL, NWA, KEYS, PROMPT, MSG, STATE.
+# Writes 8 lines to STATE: key, dir, count, title, now, wants, kind, ws.
 # Run with LC_ALL=C: text is measured and cut by its UTF-8 characters, portable across gawk/mawk/nawk/busybox.
 function clean(s) { gsub(/[\001-\037\177]/, " ", s); return s }
 function same(a, b) { return ("" a) == ("" b) }
@@ -174,13 +174,11 @@ BEGIN {
     }
     if (valid(typed)) {
       if (!taken_tab) {
-        nr++; for (i = 1; i <= 15; i++) R[nr, i] = ""
-        R[nr, 1] = typed; R[nr, 2] = "newtab"; R[nr, 4] = "newtab"; R[nr, 7] = typed; R[nr, 11] = WSNAME
+        nr++; R[nr, 1] = typed; R[nr, 2] = "newtab"; R[nr, 7] = typed; R[nr, 11] = WSNAME
         O[++n] = nr; SC_O[n] = 98
       }
       if (!taken_ws) {
-        nr++; for (i = 1; i <= 15; i++) R[nr, i] = ""
-        R[nr, 1] = typed; R[nr, 2] = "newws"; R[nr, 4] = "newws"; R[nr, 7] = typed; R[nr, 11] = typed
+        nr++; R[nr, 1] = typed; R[nr, 2] = "newws"; R[nr, 7] = typed; R[nr, 11] = typed
         O[++n] = nr; SC_O[n] = 99
       }
     }
@@ -242,10 +240,10 @@ BEGIN {
   if (n) {
     r = O[sel]
     print R[r, 1] > st; print R[r, 14] > st; print n > st; print clean(R[r, 8]) > st
-    print R[r, 6] > st; print R[r, 4] > st; print nx > st; print R[r, 2] > st; print R[r, 11] > st
+    print R[r, 6] > st; print nx > st; print R[r, 2] > st; print R[r, 11] > st
   } else {
     print "" > st; print "" > st; print 0 > st; print "" > st
-    print 0 > st; print 3 > st; print "" > st; print "" > st; print WSNAME > st
+    print 0 > st; print "" > st; print "" > st; print WSNAME > st
   }
   close(st)
 

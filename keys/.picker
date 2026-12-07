@@ -27,6 +27,7 @@ went() {
 # link, not another pane under its name.
 runof() { r=; [ ! -f "$1/run" ] || IFS= read -r r < "$1/run"; }
 still() { [ -n "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] && runof "$1" && [ "$r" = "$2" ]; }
+ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
 if [ "$1" = --draw ]; then
   s=$2 w=$3 focus=$4 ans=$5 ui=$6 vctl=$7
   wname=${w##*/}
@@ -35,7 +36,7 @@ if [ "$1" = --draw ]; then
   # begun again.)
   mkdir -p "$c" && { [ ! -f "$c/picker.log" ] || [ "$(wc -c < "$c/picker.log")" -le 65536 ] || : > "$c/picker.log"; } && exec 2>> "$c/picker.log"
   T=$(printf '\t') e=$(printf '\033') GS=$(printf '\035') RS=$(printf '\034')
-  nt=0 nwl= nwa= pos= built=
+  nwl= nwa= pos= built=
   # flat VAR...: each variable with its control characters (tab, line end, escape...) made blanks:
   # the rows are lines of tab-separated fields, and a program's title or directory is any text.
   flat() {
@@ -44,7 +45,6 @@ if [ "$1" = --draw ]; then
       case $fx in *[[:cntrl:]]*) fx=$(printf '%s' "$fx" | LC_ALL=C tr '\001-\037\177' ' '); eval "$fv=\$fx" ;; esac
     done
   }
-  ok() { case $1 in '' | -* | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
   # facts DIR: of a pane, its title t, its state st (runs, hungup, lost, or how it ended), live (1 or
   # empty: its holder lives, and it has not ended), mark (1: a notice newer than the last seen), pid
   # p, and pr, whether it wants you (0 to 3, above).
@@ -53,14 +53,11 @@ if [ "$1" = --draw ]; then
     [ -f "$1/title" ] && IFS= read -r t < "$1/title"
     [ -f "$1/state" ] && IFS= read -r st < "$1/state"
     flat t st
-    if [ -f "$1/holder" ]; then
-      read -r h < "$1/holder"; [ -f "$1/pid" ] && read -r p < "$1/pid"
-    elif [ -f "$1/status" ]; then
-      while read -r a b; do case $a in holder) h=$b ;; pid) p=$b ;; esac; done < "$1/status"
-    fi
+    [ -f "$1/holder" ] && read -r h < "$1/holder"
+    [ -f "$1/pid" ] && read -r p < "$1/pid"
     # (As FORMAT has it: held and no state, it runs; held and hungup, it runs, hung up; not held and
     # either, lost. Here "held" is that the holder lives; what removes a workspace asks the lock.)
-    case $st in '' | running | hungup)
+    case $st in '' | hungup)
       if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then live=1; [ "$st" = hungup ] || st=runs; else st=lost; fi ;;
     esac
     [ -f "$1/notice" ] && read -r nn _ < "$1/notice"
@@ -71,6 +68,13 @@ if [ "$1" = --draw ]; then
       case $t in *[Ii]dle* | *[Ww]aiting* | *[Rr]eady* | *[Dd]one*) pr=1 ;; *) pr=2 ;; esac
     fi
   }
+  # emit_tab NAME TNOW WHERE: appends one tab row to $ui/.wt and updates workspace totals.
+  emit_tab() {
+    tot=$((tot + 1)); [ -n "$live" ] && run=$((run + 1)); [ "$mark" = 1 ] && marks=$((marks + 1))
+    names="$names $1" extra="$extra$1$GS$t$GS$st$GS$mark$RS"
+    [ -n "$erec" ] || erec=$1
+    printf '%s/%s\tt\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t-\n' "$en" "$1" "$tot" "$pr" "$mark" "$2" "$1" "$t" "$3" "$st" "$en" >> "$ui/.wt"
+  }
   # emit_ws DIR NAME RANK RECENT IS_NOW: emits workspace row followed by its tab rows to stdout.
   emit_ws() {
     ed=$1 en=$2 erank=$3 erec=$4 enow=$5
@@ -80,37 +84,29 @@ if [ "$1" = --draw ]; then
     # notice, scan `*/run` in-shell without spawning `.go --tabs` or `/proc` lookups.
     fast=
     if [ "$enow" != 1 ]; then
-      i=0
       for f in "$ed"/*/run; do
         [ -f "$f" ] || continue
         q=${f%/run} qn=${q##*/}; ok "$qn" || continue
-        i=$((i + 1)); facts "$q"
+        facts "$q"
         if [ -n "$live" ] || [ "$mark" = 1 ]; then fast=no; break; fi
-        tot=$((tot + 1))
-        names="$names $qn" extra="$extra$qn$GS$t$GS$st$GS$mark$RS"
-        [ -n "$erec" ] || erec=$qn
-        printf '%s/%s\tt\t%s\t%s\t%s\t0\t%s\t%s\t\t%s\t%s\t-\t-\n' "$en" "$qn" "$i" "$pr" "$mark" "$qn" "$t" "$st" "$en" >> "$ui/.wt"
+        emit_tab "$qn" 0 ""
       done
       [ "$fast" = no ] || fast=yes
     fi
     if [ "$fast" != yes ]; then
       tot=0 run=0 marks=0 names= extra=
       : > "$ui/.wt"
-      i=0
       "$k/.go" --tabs "$ed" > "$ui/.wl"
       while IFS= read -r qn; do
         q=$ed/$qn
-        i=$((i + 1)); facts "$q"
-        tot=$((tot + 1)); [ -n "$live" ] && run=$((run + 1)); [ "$mark" = 1 ] && marks=$((marks + 1))
-        names="$names $qn" extra="$extra$qn$GS$t$GS$st$GS$mark$RS"
-        [ -n "$erec" ] || erec=$qn
+        facts "$q"
         where=
         if [ -f "$q/cwd" ]; then IFS= read -r where < "$q/cwd"
         elif [ -n "$p" ] && [ -d "/proc/$p" ]; then where=$(readlink "/proc/$p/cwd" 2>/dev/null); fi
         case $where in "$HOME" | "$HOME"/*) where="~${where#"$HOME"}" ;; esac
         flat where
-        tnow=0; [ "$enow" = 1 ] && [ "$qn" = "$focus" ] && tnow=1 fpos="$i/$qn"
-        printf '%s/%s\tt\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t-\n' "$en" "$qn" "$i" "$pr" "$mark" "$tnow" "$qn" "$t" "$where" "$st" "$en" >> "$ui/.wt"
+        tnow=0; [ "$enow" = 1 ] && [ "$qn" = "$focus" ] && tnow=1 fpos="$((tot + 1))/$qn"
+        emit_tab "$qn" "$tnow" "$where"
       done < "$ui/.wl"
     fi
     if [ $marks -gt 0 ]; then wpr=0; elif [ $run -gt 0 ]; then wpr=2; else wpr=3; fi
@@ -120,8 +116,7 @@ if [ "$1" = --draw ]; then
     printf '%s\tw\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$en" "$erank" "$wpr" "$((marks > 0))" "$enow" "$en" "$wti" "$names" "$wstate" "$en" "$extra" "$erec"
     cat "$ui/.wt"
     if [ "$enow" = 1 ]; then
-      nt=$tot
-      pos=; [ -n "$fpos" ] && pos="${fpos%%/*}/$nt ${fpos#*/}"
+      pos=; [ -n "$fpos" ] && pos="${fpos%%/*}/$tot ${fpos#*/}"
     fi
   }
   # build_current: fast first frame with just the current workspace and its tabs.
@@ -187,12 +182,12 @@ if [ "$1" = --draw ]; then
     set -- $(stty size 2>/dev/null)
     def=; [ -z "$filter" ] && [ -n "$focus" ] && def=$wname/$focus
     ROWS=$ui/.rows IN=$s SEL=$selkey DEF=$def OP=$op FOLDED=$folded FILTERING=$filtering F=$filter COLS=${2:-80} LINES=${1:-24} \
-      WSNAME=$wname POS=$pos NT=$nt NWL=$nwl NWA=$nwa KEYS=$keys PROMPT=$prompt MSG=$msg STATE=$ui/.state LC_ALL=C \
+      WSNAME=$wname POS=$pos NWL=$nwl NWA=$nwa KEYS=$keys PROMPT=$prompt MSG=$msg STATE=$ui/.state LC_ALL=C \
       awk -f "$k/.picker.awk" > "$ui/.new"
     op=
     # (Drawn only when it changed: the frame is made again five times a second, for the live screens.)
     cmp -s "$ui/.new" "$ui/.frame" || { cat "$ui/.new"; mv "$ui/.new" "$ui/.frame"; }
-    { IFS= read -r selkey; IFS= read -r seldir; read -r count; IFS= read -r seltitle; read -r selnow; read -r selpr; IFS= read -r wants; IFS= read -r selkind; IFS= read -r selws; } < "$ui/.state"
+    { IFS= read -r selkey; IFS= read -r seldir; read -r count; IFS= read -r seltitle; read -r selnow; IFS= read -r wants; IFS= read -r selkind; IFS= read -r selws; } < "$ui/.state"
   }
   # (A byte read too far, after an esc that began no sequence, is the next key's: pend.)
   byte() {
@@ -349,8 +344,7 @@ if [ "$1" = --draw ]; then
       # (A viewer that has gone shows this no more.)
       [ -z "$vctl" ] || [ -p "$vctl" ] || exit 0
       tick=$((tick + 1))
-      if [ -z "$built" ]; then build_all
-      elif [ $((tick % 5)) -eq 0 ]; then build_all; fi
+      [ -n "$built" ] && [ $((tick % 5)) -ne 0 ] || build_all
       continue
     fi
     key "$b"; msg=
@@ -501,7 +495,7 @@ case $what in
     # it is another: what the script tells it (`pane N`) is of that workspace.
     run=$(mktemp -d "${PWD%/*}/.pick.XXXXXX") || exit 1
     # (The shown tab renamed with , : the viewer is told its new name, and it is the one shown.)
-    case $rf in '' | -* | .* | *[!A-Za-z0-9._-]*) ;; *) [ -d "$w/$rf" ] && focus=$rf && printf 'pane %s\n' "$rf" ;; esac
+    ! ok "$rf" || ! [ -d "$w/$rf" ] || { focus=$rf; printf 'pane %s\n' "$rf"; }
     for l in session keys ctl; do ln -s "$(readlink "$l")" "$run/$l"; done
     [ -z "$focus" ] || ln -s "$w/$focus" "$run/shown"
     if [ -n "$b" ]; then

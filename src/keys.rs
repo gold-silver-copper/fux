@@ -112,7 +112,7 @@ pub fn next(bytes: &[u8], whole: bool, breaks: bool) -> Option<(usize, Input)> {
         (0x01..=0x1a, _) => format!("C-{}", char::from(first + 0x60)),
         (0x1c..=0x1f, _) => format!("C-{}", char::from(first + 0x40)),
         // (A capital is Shift and the small letter, of any alphabet, as in the kitty protocol's form.)
-        _ => character.map(|c| format!("{}{}", if c.is_uppercase() { "S-" } else { "" }, small(c))).unwrap_or_default(),
+        _ => character.map_or_default(|c| format!("{}{}", if c.is_uppercase() { "S-" } else { "" }, small(c))),
     };
     // A character by itself is a press of its key.
     let press = |c| Event { key: (u32::from(small(c)), b'u'), shifted: None, phase: Phase::Press, alone: false };
@@ -236,10 +236,9 @@ fn sequence(parameters: &str, last: u8) -> Input {
                 _ => return Input::Key(String::new(), event),
             }
         }
-        (b'A', _) => "up".into(),
-        (b'B', _) => "down".into(),
-        (b'C', _) => "right".into(),
-        (b'D', _) => "left".into(),
+        (b'A'..=b'D', _) => {
+            ["up", "down", "right", "left"].get(usize::from(last - b'A')).copied().unwrap_or_default().into()
+        }
         (b'H', _) | (b'~', Some(1 | 7)) => "home".into(),
         (b'F', _) | (b'~', Some(4 | 8)) => "end".into(),
         (b'Z', _) => {

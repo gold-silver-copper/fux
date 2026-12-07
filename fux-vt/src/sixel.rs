@@ -112,10 +112,8 @@ fn scan(data: &[u8], [left, top, width, height]: [usize; 4]) -> Result<(Part, (u
                         colours.push(colour);
                         colours.len() - 1
                     });
-                    if place >= COLOURS_MAX {
-                        return Err("its part in the tile has more than 256 colours");
-                    }
-                    *pen = u16::try_from(place + 1).map_err(|_| "its part in the tile has more than 256 colours")?;
+                    let pen_id = (place < COLOURS_MAX).then(|| u16::try_from(place + 1).ok()).flatten();
+                    *pen = pen_id.ok_or("its part in the tile has more than 256 colours")?;
                 }
                 for start in rows.map(|row| (row - top) * width) {
                     let cells = pixels.get_mut(start + (from - left)..start + (to - left));
@@ -149,7 +147,7 @@ fn hls([h, l, s]: [usize; 3]) -> [u8; 3] {
 
 /// One colour's row of a band while it is written: its text, how many columns that and the run
 /// not yet written cover, and that run (its six pixels, how many columns).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Row {
     text: String,
     end: usize,
@@ -185,7 +183,7 @@ impl Part {
         let mut out = format!("0;1q\"1;1;{};{}", self.w, self.h);
         // A register the picture gave no colour keeps its number; the colours take the other numbers.
         let mut free = (0..=u8::MAX).filter(|n| !self.colours.contains(&Colour::Register(*n)));
-        let mut names = Vec::new();
+        let mut names = Vec::with_capacity(self.colours.len());
         for colour in &self.colours {
             names.push(match colour {
                 Colour::Register(n) => *n,
@@ -196,7 +194,7 @@ impl Part {
                 }
             });
         }
-        let mut rows: Vec<Row> = self.colours.iter().map(|_| Row::default()).collect();
+        let mut rows = vec![Row::default(); self.colours.len()];
         // The rows, each from its first pixel on (nothing, if it is not there): a band takes the next six.
         let mut line = (0..self.h).map(|y| self.pixels.get(y.saturating_mul(self.stride)..).unwrap_or_default());
         for band in 0..self.h.div_ceil(6) {

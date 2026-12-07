@@ -12,10 +12,10 @@ impl Term {
     /// For tests: of the screen shown, its text plain and with its looks, the rows that go on,
     /// and the lines before it.
     pub fn plain(&self) -> String {
-        files::render(self, self.screen.which).map(|files| files.screen).unwrap_or_default()
+        files::render(self, self.screen.which).map_or_default(|files| files.screen)
     }
     pub fn styled(&self) -> String {
-        files::render(self, self.screen.which).map(|files| files.styled).unwrap_or_default()
+        files::render(self, self.screen.which).map_or_default(|files| files.styled)
     }
     pub fn wraps(&self) -> String {
         files::render(self, self.screen.which)
