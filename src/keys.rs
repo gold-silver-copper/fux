@@ -236,10 +236,9 @@ fn sequence(parameters: &str, last: u8) -> Input {
                 _ => return Input::Key(String::new(), event),
             }
         }
-        (b'A', _) => "up".into(),
-        (b'B', _) => "down".into(),
-        (b'C', _) => "right".into(),
-        (b'D', _) => "left".into(),
+        (b'A'..=b'D', _) => {
+            ["up", "down", "right", "left"].get(usize::from(last - b'A')).copied().unwrap_or_default().into()
+        }
         (b'H', _) | (b'~', Some(1 | 7)) => "home".into(),
         (b'F', _) | (b'~', Some(4 | 8)) => "end".into(),
         (b'Z', _) => {

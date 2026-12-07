@@ -2081,15 +2081,15 @@ impl Term {
                 return;
             };
             match (esc, byte) {
-                (true, b'\\') => self.end_string(bytes, holed, Some("\x1b\\")),
+                (true, b'\\') => self.end_string(&bytes, holed, Some("\x1b\\")),
                 (true, _) => {
-                    self.end_string(bytes, holed, None);
+                    self.end_string(&bytes, holed, None);
                     self.state = State::Escape;
                     self.byte(byte);
                 }
                 (false, 0x1b) => self.state = State::Str { bytes, holed, esc: true },
-                (false, 0x07) if bytes.first() == Some(&b']') => self.end_string(bytes, holed, Some("\x07")),
-                (false, 0x18 | 0x1a) => self.end_string(bytes, holed, None),
+                (false, 0x07) if bytes.first() == Some(&b']') => self.end_string(&bytes, holed, Some("\x07")),
+                (false, 0x18 | 0x1a) => self.end_string(&bytes, holed, None),
                 (false, byte) => {
                     match byte {
                         0x00..=0x1f | 0x7f => holed = true,
@@ -2310,7 +2310,7 @@ impl Term {
     }
 
     /// The end of a string: the BEL or ST it reached (an answer to it ends the same way), or none: it was broken off.
-    fn end_string(&mut self, string: Vec<u8>, holed: bool, end: Option<&str>) {
+    fn end_string(&mut self, string: &[u8], holed: bool, end: Option<&str>) {
         let over = string.len() > STRING_MAX + 1;
         let Some(end) = end.filter(|_| !over) else {
             // A link broken off or past its bound (refused as it passed it) ends the one open, its target unread.
@@ -2322,7 +2322,7 @@ impl Term {
             }
             return;
         };
-        match string.as_slice() {
+        match string {
             [b'P', b'$', b'q', data @ ..] if !holed => self.report_setting(data),
             [b'P', b'+', b'q', data @ ..] if !holed => self.report_caps(data),
             [b'P', data @ ..] if Term::is_sixel(data) => self.picture(data),
@@ -3107,13 +3107,13 @@ impl Term {
                         style.flags = if on && code != reset { style.flags | bit } else { style.flags & !bit };
                     }
                 }
-                59 => style.ul = Color::Default,
-                30..=37 => style.fg = Color::Indexed(byte(code - 30)),
+                30..=37 | 40..=47 | 90..=97 | 100..=107 => {
+                    let target = if matches!(code, 30..=37 | 90..=97) { &mut style.fg } else { &mut style.bg };
+                    *target = Color::Indexed(byte(code % 10 + 8 * u16::from(code >= 90)));
+                }
                 39 => style.fg = Color::Default,
-                40..=47 => style.bg = Color::Indexed(byte(code - 40)),
                 49 => style.bg = Color::Default,
-                90..=97 => style.fg = Color::Indexed(byte(code - 82)),
-                100..=107 => style.bg = Color::Indexed(byte(code - 92)),
+                59 => style.ul = Color::Default,
                 38 | 48 | 58 => {
                     let (color, used) = self.long_color(i);
                     i += used;

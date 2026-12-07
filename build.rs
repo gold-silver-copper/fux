@@ -14,19 +14,19 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         match std::fs::metadata(&path) {
             Ok(file) if file.is_file() => {}
-            Ok(_) => fail(format!("{}: not a file, and `fux lib` installs it", path.display())),
-            Err(e) => fail(format!("{}: {e}, and `fux lib` installs it", path.display())),
+            Ok(_) => fail(&format!("{}: not a file, and `fux lib` installs it", path.display())),
+            Err(e) => fail(&format!("{}: {e}, and `fux lib` installs it", path.display())),
         }
         let _ = writeln!(list, "    ({name:?}, include_bytes!({:?})),", path.display().to_string());
     }
     list.push(']');
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("lib.rs");
     if let Err(e) = std::fs::write(&out, list) {
-        fail(format!("cannot write {}: {e}", out.display()));
+        fail(&format!("cannot write {}: {e}", out.display()));
     }
 }
 
-fn fail(why: String) -> ! {
+fn fail(why: &str) -> ! {
     println!("cargo:warning={why}");
     eprintln!("{why}");
     std::process::exit(1)

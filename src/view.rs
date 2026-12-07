@@ -56,14 +56,14 @@ type PartKey = (PathBuf, Stamp, [usize; 3]);
 /// What is drawn of a picture: the sixel, and how many pixels wide and high it is; or nothing.
 type Sixel = Option<(String, usize, usize)>;
 
-/// A picture on the terminal: its part, and the column, row, columns and rows of what is drawn of it.
+/// A picture on the terminal: its part, its column and row, and how many columns and rows of cells it covers.
 type DrawnPic = (PartKey, usize, usize, usize, usize);
 
 /// What is drawn of a picture in the pixels the terminal has for it, and how many pixels wide and
 /// high that is: the picture as it is, unread, if its pixels are square and all of them are in
 /// the terminal, and else the part of it that is, cut out of it. Nothing, if the file is not one
 /// whole sixel picture or none of it is in the terminal; or why it is not drawn, in a few words.
-pub fn part((path, _, [top, wide, high]): &PartKey) -> Result<Sixel, &'static str> {
+fn part((path, _, [top, wide, high]): &PartKey) -> Result<Sixel, &'static str> {
     if *wide == 0 || *high == 0 {
         return Err("the terminal does not say how many pixels a cell has");
     }
@@ -87,7 +87,7 @@ pub fn part((path, _, [top, wide, high]): &PartKey) -> Result<Sixel, &'static st
 
 /// When a picture's file was written, to draw it anew when it is another: of the file that has the
 /// name, and of nothing a link of that name leads to (which is no picture: `sys::open_regular`).
-pub fn written(file: &Path) -> Stamp {
+fn written(file: &Path) -> Stamp {
     fs::symlink_metadata(file).ok().filter(fs::Metadata::is_file).map(stamp)
 }
 
@@ -107,7 +107,6 @@ struct From {
     clipboard: Stamp,
     /// The terminal's cell in pixels and colours (the pane is told them), and each picture's file stamp.
     cell: Option<CellPx>,
-    cell_px: Option<CellPx>,
     colours: Option<Colours>,
     pictures: Vec<Stamp>,
 }
@@ -406,9 +405,9 @@ impl View {
             let n = (&*ctl).read(&mut buffer).unwrap_or(0);
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
                 match line.as_deref().map(str::trim) {
-                    Some("quit") => return Ok(()),
                     None => self.message = format!("a line over {LINE_MAX} bytes from a key script was dropped"),
-                    Some(line) => self.command(line),
+                    Some(line) if self.command(line) => return Ok(()),
+                    Some(_) => {}
                 }
             }
             self.probed(false, Instant::now());
@@ -526,21 +525,17 @@ impl View {
         self.notices(&directory, first);
     }
 
-    /// Another workspace is shown: what was read of its tabs is forgotten.
-    fn forget(&mut self) {
-        (self.tabs, self.listed, self.focus, self.from) = (Vec::new(), None, None, None);
-        self.notices.clear();
-    }
-
-    /// A line a script printed: a command of the viewer's, or else a message to show.
-    fn command(&mut self, line: &str) {
+    /// A line a script printed: a command of the viewer's (returns `true` on `quit`), or else a message to show.
+    fn command(&mut self, line: &str) -> bool {
         match line.split_once(' ').unwrap_or((line, "")) {
+            ("quit", "") => return true,
             // (A name that has no folder is shown too: an empty workspace.)
             ("workspace", name) if !is_name(name) => self.message = format!("no workspace {name}"),
             ("workspace", name) if name == self.workspace => {}
             ("workspace", name) => {
-                self.workspace = name.into();
-                self.forget();
+                (self.workspace, self.tabs, self.listed, self.focus, self.from) =
+                    (name.into(), Vec::new(), None, None, None);
+                self.notices.clear();
             }
             ("pane", name) => {
                 self.list(true);
@@ -572,6 +567,7 @@ impl View {
             ("show", dir) => self.message = format!("no pane {dir}"),
             _ => self.message = line.chars().filter(|c| !c.is_control()).take(200).collect(),
         }
+        false
     }
 
     // ---- keys ------------------------------------------------------------
@@ -975,22 +971,19 @@ impl View {
         };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
         let colours = self.asking.colours();
-        let pic_stamps: Vec<Stamp> =
-            self.pane.pictures.iter().map(|(file, _)| written(&directory.join(file))).collect();
-        let (pane, message, joins) = (current.clone(), self.message.clone(), self.joins != Joins::No);
+        let stamps = |pics: &[(String, [usize; 3])]| pics.iter().map(|(f, _)| written(&directory.join(f))).collect();
         let mut from = From {
-            pane,
-            message,
+            pane: current.clone(),
+            message: self.message.clone(),
             sixel: self.sixel,
-            joins,
+            joins: self.joins != Joins::No,
             window: self.window,
             seen,
             held,
             clipboard,
             cell,
-            cell_px,
             colours,
-            pictures: pic_stamps,
+            pictures: stamps(&self.pane.pictures),
         };
         if !cleared && self.from.as_ref() == Some(&from) {
             return Ok(false);
@@ -1002,7 +995,7 @@ impl View {
             if self.pane.seen == Seen::Never {
                 return Ok(true);
             }
-            from.pictures = self.pane.pictures.iter().map(|(file, _)| written(&directory.join(file))).collect();
+            from.pictures = stamps(&self.pane.pictures);
         }
         if cleared {
             self.size = size;
@@ -1109,16 +1102,14 @@ impl View {
                 (None, 0)
             };
             let px = cell_px.map_or((0, 0), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
-            for (file, [row, col, above]) in &pane.pictures {
+            for ((file, [row, col, above]), &pic_stamp) in pane.pictures.iter().zip(&from.pictures) {
                 // None is drawn on the terminal's last row: a terminal may put the cursor under a
                 // picture, and scroll everything to do so.
-                let below = h.saturating_sub(1).saturating_sub(*row);
-                let beside = w.saturating_sub(*col);
-                if !self.sixel || !file.ends_with(".sixel") || beside == 0 || below == 0 {
+                let (below, beside) = (h.saturating_sub(1).saturating_sub(*row), w.saturating_sub(*col));
+                if !self.sixel || beside == 0 || below == 0 {
                     continue;
                 }
-                let path = directory.join(file);
-                let key: PartKey = (path.clone(), written(&path), [*above, beside * px.0, below * px.1]);
+                let key: PartKey = (directory.join(file), pic_stamp, [*above, beside * px.0, below * px.1]);
                 // A part of this file made before is drawn again as it was made then, and one
                 // refused is not looked at again. What is refused is said in the corner, each once.
                 let known = self.parts.iter().position(|(known, _)| *known == key);
@@ -1506,18 +1497,16 @@ impl Pane {
         // A picture is kept only if it lies on a screen of the largest size there is. A first row
         // below 0 says how many of its rows are above the screen, each as high as the line's last
         // number says (the cells it was laid out in, not this terminal's: a line that does not say is none).
-        let mut pictures = Vec::new();
-        for line in fact("shown/pictures", 4096).lines() {
+        let parse_pic = |line: &str| {
             let mut words = line.split_whitespace();
-            let Some(name) = words.next().filter(|name| is_name(name)) else { continue };
+            let name = words.next().filter(|n| is_name(n) && n.ends_with(".sixel"))?;
             let mut num = || words.next()?.parse::<i16>().ok().filter(|n| usize::from(n.unsigned_abs()) <= SIZE_MAX);
-            let (Some(row), Some(col @ 0..)) = (num(), num()) else { continue };
-            let high = words.nth(3).and_then(|high| high.parse::<usize>().ok()).filter(|high| (1..=200).contains(high));
-            let Some(high) = high.or((row >= 0).then_some(0)) else { continue };
-            let above = usize::from(row.min(0).unsigned_abs()) * high;
-            let (row, col) = (usize::try_from(row.max(0)).unwrap_or(0), usize::try_from(col).unwrap_or(0));
-            pictures.push((name.into(), [row, col, above]));
-        }
+            let (row, col @ 0..) = (num()?, num()?) else { return None };
+            let high = words.nth(3).and_then(|h| h.parse::<usize>().ok()).filter(|h| (1..=200).contains(h));
+            let above = usize::from(row.min(0).unsigned_abs()) * high.or((row >= 0).then_some(0))?;
+            Some((name.into(), [usize::try_from(row.max(0)).unwrap_or(0), usize::try_from(col).unwrap_or(0), above]))
+        };
+        let pictures = fact("shown/pictures", 4096).lines().filter_map(parse_pic).collect();
         // (Nor is a first read kept that was taken while a living holder was writing.)
         let now = generation(&self.path, self.looked);
         if now.map(|(s, _)| s) == seen && !(now.is_some_and(|(_, odd)| odd) && held) {
