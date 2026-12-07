@@ -4,7 +4,7 @@
 #   2 runs, 3 ended), 5 mark (1 unseen notice), 6 now (1 current ws/tab), 7 name, 8 title/summary,
 #   9 where (tab names or cwd), 10 state, 11 ws, 12 extra (ws tabs summary), 13 recent (ws newest tab).
 # Paths are never taken from ROWS: built from IN (session dir) / ws [/ name].
-# Environment: IN, SEL, DEF, OP, FOLDED (space-padded folded workspace names), FILTERING, F, COLS,
+# Environment: IN, SEL, DEF, OP, OPEN (space-padded expanded workspace names), FILTERING, F, COLS,
 # LINES, WSNAME, POS, NWL, NWA, KEYS, PROMPT, MSG, STATE.
 # Writes 8 lines to STATE: key, dir, count, title, now, wants, kind, ws.
 # Run with LC_ALL=C: text is measured and cut by its UTF-8 characters, portable across gawk/mawk/nawk/busybox.
@@ -83,7 +83,7 @@ function ttl(r,   t) {
   if (R[r, 2] == "t" && R[r, 10] != "runs" && R[r, 10] != "") t = (t == "" ? "" : t " · ") R[r, 10]
   return t
 }
-function is_folded(ws) { return index(FOLDED, " " ws " ") > 0 }
+function is_open(ws) { return index(OPEN, " " ws " ") > 0 }
 function strip(m, it,   i, k, p, s, l, used, nl) {
   nl = 1; FT[1] = ""; used = 0
   for (i = 1; i <= m; i++) {
@@ -104,7 +104,7 @@ BEGIN {
   RW = W; RH = H
   if (W < 24) W = 24; if (W > 400) W = 400; if (H < 8) H = 8
   typed = ENVIRON["F"]; F = tolower(typed); want = ENVIRON["SEL"]; op = ENVIRON["OP"]
-  filtering = ENVIRON["FILTERING"] == 1; FOLDED = ENVIRON["FOLDED"]; WSNAME = ENVIRON["WSNAME"]
+  filtering = ENVIRON["FILTERING"] == 1; OPEN = ENVIRON["OPEN"]; WSNAME = ENVIRON["WSNAME"]
   rows = ENVIRON["ROWS"]; nr = 0; nw = 0; hid = 0; taken_tab = 0; taken_ws = 0
   while ((getline line < rows) > 0) {
     if (split(line, x, "\t") != 13) continue
@@ -131,7 +131,7 @@ BEGIN {
       wr = WROW[wi]
       if (R[wr, 4] == 3 && R[wr, 6] != 1) { hid++; continue }
       O[++n] = wr; SC_O[n] = 0
-      if (!is_folded(R[wr, 11])) {
+      if (is_open(R[wr, 11])) {
         for (ti = 1; ti <= WTC[wi]; ti++) { O[++n] = WTAB[wi, ti]; SC_O[n] = 0 }
       }
     }
@@ -228,12 +228,23 @@ BEGIN {
   else if (op == "right" && sel >= 1 && sel < n && R[O[sel], 2] == "w" && R[O[sel + 1], 2] == "t" && same(R[O[sel + 1], 11], R[O[sel], 11])) sel++
   if (sel > n) sel = n; if (sel < 1) sel = 1
 
-  # Next tab wanting attention across all visible tabs (unseen notice first, then idle).
+  # Next tab wanting attention (unseen notice first, then idle): across all live workspaces
+  # when unfiltered (including folded ones), or matching rows when filtering.
   nx = ""
-  for (pass = 0; pass <= 1 && nx == ""; pass++) {
-    for (i = 1; i <= n && nx == ""; i++) {
-      r = O[(sel - 1 + i) % n + 1]
-      if (R[r, 2] == "t" && R[r, 4] == pass && R[r, 6] != 1) nx = R[r, 1]
+  if (n > 0) {
+    for (pass = 0; pass <= 1 && nx == ""; pass++) {
+      if (F == "") {
+        base = O[sel]
+        for (i = 1; i <= nr && nx == ""; i++) {
+          r = (base - 1 + i) % nr + 1
+          if (R[r, 2] == "t" && R[r, 4] == pass && R[r, 6] != 1) nx = R[r, 1]
+        }
+      } else {
+        for (i = 1; i <= n && nx == ""; i++) {
+          r = O[(sel - 1 + i) % n + 1]
+          if (R[r, 2] == "t" && R[r, 4] == pass && R[r, 6] != 1) nx = R[r, 1]
+        }
+      }
     }
   }
   st = ENVIRON["STATE"]
@@ -281,7 +292,7 @@ BEGIN {
       }
       m1 = R[r, 5] == 1 ? "●" : " "; m2 = R[r, 6] == 1 ? "*" : " "
       if (k == "w") {
-        ic = R[r, 8] == "empty" ? "·" : (F == "" && is_folded(R[r, 11])) ? "▶" : "▼"
+        ic = R[r, 8] == "empty" ? "·" : (F != "" || is_open(R[r, 11])) ? "▼" : "▶"
         wsum = clean(R[r, 8])
         wrem = LW - 6
         wname_s = clean(R[r, 7])
