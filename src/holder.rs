@@ -354,10 +354,16 @@ impl Holder {
                             self.log(&format!("ctl: a line over {CTL_LINE_MAX} bytes was dropped"));
                         }
                         Some(line) if line.trim().is_empty() => {}
-                        Some(line) => {
-                            pace.dirty.get_or_insert_with(Instant::now);
-                            self.command(pid, &line).unwrap_or_else(|e| self.log(&format!("ctl: {line}: {e}")));
-                        }
+                        Some(line) => match self.command(pid, &line) {
+                            Ok(true) => {
+                                pace.dirty.get_or_insert_with(Instant::now);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                pace.dirty.get_or_insert_with(Instant::now);
+                                self.log(&format!("ctl: {line}: {e}"));
+                            }
+                        },
                     }
                 }
             }
@@ -453,7 +459,8 @@ impl Holder {
         out
     }
 
-    fn command(&mut self, pid: i32, line: &str) -> Result<(), String> {
+    fn command(&mut self, pid: i32, line: &str) -> Result<bool, String> {
+        let mut dirty = true;
         match line.parse::<Ctl>()? {
             // Anyone may have something noticed, as a program's own notice.
             Ctl::Notify(text) => self.term.notice(&text),
@@ -461,11 +468,11 @@ impl Holder {
             // children do about it is theirs to decide.
             Ctl::Kill(None) => {
                 self.pty = None;
-                return Ok(());
+                return Ok(true);
             }
             // A signal goes to the group the program leads. (The holder has not seen it end: while any
             // member of the group lives its number is not given out again.)
-            Ctl::Kill(Some(signal)) => return sys::signal_to(-pid, signal).map_err(|e| e.to_string()),
+            Ctl::Kill(Some(signal)) => return sys::signal_to(-pid, signal).map(|()| true).map_err(|e| e.to_string()),
             Ctl::Resize { cols, rows, cell } => {
                 // (A cell is cut to what the pty's size in pixels holds, so that what a program is told agrees everywhere.)
                 let cell =
@@ -480,11 +487,15 @@ impl Holder {
                 // (The size reported in-band, mode 2048, goes to the program below, whether it printed or not.)
                 self.term.resize(usize::from(cols.get()), usize::from(rows.get()), cell);
             }
-            // The colours of the terminal a viewer shows the pane on, for a program that asks about one.
-            Ctl::Colours(colours) => self.term.tell_colours(colours),
+            // The colours of the terminal a viewer shows the pane on, for a program that asks about one
+            // (memory only: changes no pane file on its own).
+            Ctl::Colours(colours) => {
+                self.term.tell_colours(colours);
+                dirty = false;
+            }
         }
         let _ = self.collect(READ_BUDGET);
-        Ok(())
+        Ok(dirty)
     }
 
     /// Appends the lines that scrolled off (`owed`): history only grows. When it has passed 4 MiB it
