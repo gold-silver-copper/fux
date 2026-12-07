@@ -555,8 +555,8 @@ viewer was started): the script's folder is removed when the script has ended. U
 scripts run at once: one more is refused, and the corner says so. When the viewer leaves, its
 folder goes, with the folders of scripts that still run. A viewer that is killed leaves it.
 
-**The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, plain sh,
-awk, stty, stat and sort. It makes a dot-named workspace of its own in the session,
+**The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, a single
+perl script. It makes a dot-named workspace of its own in the session,
 `.ui.XXXXXX`, starts there a pane of the terminal's size, and prints `show` with that pane's
 path once its first frame is drawn; when the pane has ended, it does what was chosen there. The
 pane lists the workspace's tabs in the viewer's order, numbered as `C-b 1`…`9` reach them, with
