@@ -13,7 +13,7 @@ macro_rules! scripts {
 pub const DEFAULT: &[(&str, &str)] = scripts!(
     ".new-shell" ".shell" ".empty" ".edit" ".go" ".picker" "C-b" "C-b.d/[" "C-b.d/c" "C-b.d/C-b"
     "C-b.d/d" "C-b.d/l" "C-b.d/n" "C-b.d/o" "C-b.d/p" "C-b.d/1" "C-b.d/2" "C-b.d/3" "C-b.d/4" "C-b.d/5" "C-b.d/6"
-    "C-b.d/7" "C-b.d/8" "C-b.d/9" "C-b.d/r" "C-b.d/x/.about" "C-b.d/x/k" "C-b.d/x/y"
+    "C-b.d/7" "C-b.d/8" "C-b.d/9" "C-b.d/x/.about" "C-b.d/x/k" "C-b.d/x/y"
 );
 
 /// What a terminal sends where a key could be: a key, with its name (empty for a sequence that is no key we know:

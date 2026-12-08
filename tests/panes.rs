@@ -3581,6 +3581,10 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     // picker leaves nothing behind.
     let (outer, inner) = (Session::new("pickouter"), Session::new("pickinner"));
     let keys = inner.0.join(".keys");
+    fs::create_dir_all(&inner.0).unwrap();
+    assert!(
+        Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/keys")).arg(&keys).ended().success()
+    );
     // (Born in this order: the viewer's order, the picker's numbers.)
     for name in ["3", "1", "two"] {
         inner.start(name, &["sh", "-c", &format!("echo i-am-{name}; exec cat")]);
@@ -3601,14 +3605,6 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     assert!(scratch().iter().any(|name| name.starts_with(".ui.")), "{:?}", scratch());
     send(&view.join("in"), "/1\r");
     until_or("the tab named 1 is shown", seen, || screen().starts_with("i-am-1"));
-    // Resize the hidden tab to the viewer's size without switching to it.
-    let two = inner.0.join("main/two");
-    send(&two.join("ctl"), "resize 40 12\n");
-    until("the hidden tab has a different size", || fact(&two, "size") == "40 12");
-    let size = fact(&view, "size");
-    send(&view.join("in"), "\x02\x1b[Br");
-    until_or("the hidden tab took the viewer's size", seen, || fact(&two, "size") == size);
-    until_or("resize leaves the previous tab shown", seen, || scratch().is_empty() && screen().starts_with("i-am-1"));
     // One write: the prefix, down (to `two`), x and y. `two` is closed, the tab shown stays.
     send(&view.join("in"), "\x02\x1b[Bxy");
     until_or("the row chosen is closed", seen, || !inner.0.join("main/two").exists());
