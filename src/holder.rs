@@ -351,22 +351,19 @@ impl Holder {
                 let n = (&*ctl).read(&mut buffer).unwrap_or(0);
                 let lines = crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), CTL_LINE_MAX);
                 for line in lines {
-                    match line {
+                    let dirty = match line {
                         None => {
-                            pace.dirty.get_or_insert_with(Instant::now);
                             self.log(&format!("ctl: a line over {CTL_LINE_MAX} bytes was dropped"));
+                            true
                         }
-                        Some(line) if line.trim().is_empty() => {}
-                        Some(line) => match self.command(pid, &line) {
-                            Ok(true) => {
-                                pace.dirty.get_or_insert_with(Instant::now);
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                pace.dirty.get_or_insert_with(Instant::now);
-                                self.log(&format!("ctl: {line}: {e}"));
-                            }
-                        },
+                        Some(line) if line.trim().is_empty() => false,
+                        Some(line) => self.command(pid, &line).unwrap_or_else(|e| {
+                            self.log(&format!("ctl: {line}: {e}"));
+                            true
+                        }),
+                    };
+                    if dirty {
+                        pace.dirty.get_or_insert_with(Instant::now);
                     }
                 }
             }

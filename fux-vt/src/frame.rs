@@ -42,7 +42,7 @@ impl Term {
             let end = used(row.cells()).min(cols);
             let end = end.saturating_sub(usize::from(row.cells().get(end).is_some_and(Cell::is_tail)));
             let _ = write!(out, "\x1b[{};1H", y + 1);
-            let odd = print(row, end, cols.min(row.cells().len()), style, links, &mut out);
+            let odd = print(row, end, cols.min(row.len()), style, links, &mut out);
             if end < cols {
                 pen(style, Style::default(), &mut out);
                 if odd {
@@ -145,8 +145,9 @@ fn same(Shot(old, was): &Shot, row: &Row, links: &Links) -> bool {
     let target = |id: u16| was.iter().find(|(kept, _)| *kept == id).map(|(_, uri)| &**uri);
     let (cells, olds) = (row.cells(), old.cells());
     // (A cell of one character and no link is the same as an equal one, wherever its row keeps clusters.)
-    cells.len() == olds.len()
-        && cells.iter().zip(olds).enumerate().all(|(x, (cell, was))| {
+    row.len() == old.len()
+        && (0..cells.len().max(olds.len())).all(|x| {
+            let (cell, was) = (cells.get(x).unwrap_or(&Cell::DEFAULT), olds.get(x).unwrap_or(&Cell::DEFAULT));
             (cell == was && cell.link == 0 && !cell.is_cluster())
                 || (row.cell(x) == old.cell(x) && links.get(cell.link) == target(was.link))
         })
@@ -155,7 +156,10 @@ fn same(Shot(old, was): &Shot, row: &Row, links: &Links) -> bool {
 /// How many of `cells` are up to the last but one that looks a blank of the default pen (drawn, protected or not).
 fn used(cells: &[Cell]) -> usize {
     let blank = Cell::space(Style::default());
-    cells.iter().rposition(|cell| cell.with_style(cell.style.visual()) != blank).map_or(0, |last| last + 1)
+    cells
+        .iter()
+        .rposition(|c| (if c.is_gap() { Cell::space(c.style) } else { *c }).with_style(c.style.visual()) != blank)
+        .map_or(0, |last| last + 1)
 }
 
 /// The pen's looks `to`, if `style` does not have them already.

@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -160,9 +160,33 @@ impl Drop for Own {
     }
 }
 
+/// Rendering buffers and cached terminal output state owned exclusively by `View::frame`.
+#[derive(Default)]
+struct Render {
+    front: Vec<Drawn>,
+    back: Vec<Drawn>,
+    links: HashSet<Rc<str>>,
+    from: Option<From>,
+    drawn: Vec<DrawnPic>,
+    parts: Vec<(PartKey, Sixel)>,
+    cursor: String,
+    modes: String,
+    title: Option<String>,
+}
+
+/// Workspace and tab list state: switching workspaces replaces the whole value so nothing stale survives.
+#[derive(Default)]
+struct Workspace {
+    name: String,
+    tabs: Vec<String>,
+    listed: Option<(Stamp, bool, Instant)>,
+    focus: Option<String>,
+    notices: HashMap<String, Stamp>,
+}
+
 pub(crate) struct View {
     session: PathBuf,
-    workspace: String,
+    ws: Workspace,
     keys: PathBuf,
     tty: File,
     /// What goes to the terminal is written by a thread of its own, so that a terminal that
@@ -171,19 +195,7 @@ pub(crate) struct View {
     out: mpsc::Sender<String>,
     pub(crate) unwritten: usize,
     size: Winsize,
-    /// What the terminal shows now, to send only what changes; and what it is to show (kept, so
-    /// that its cells' text is written over and not made again every frame).
-    front: Vec<Drawn>,
-    back: Vec<Drawn>,
-    /// The targets of the links (OSC 8) their cells have, each kept once however many cells have it.
-    links: HashSet<Rc<str>>,
-    /// What the last frame was drawn from.
-    from: Option<From>,
-    /// The workspace's panes, in birth order, as last looked at; the stamp of its folder then and
-    /// whether it had a folder not born yet (looked at again until it is); and when that was.
-    tabs: Vec<String>,
-    listed: Option<(Stamp, bool, Instant)>,
-    focus: Option<String>,
+    render: Render,
     /// The panes scripts asked to be shown, each with which folder it was, the last on top: it is
     /// shown until it ends, and then the one beneath it if that still lives.
     shown: Vec<(PathBuf, Folder)>,
@@ -192,11 +204,6 @@ pub(crate) struct View {
     message: String,
     /// Whether the terminal said it draws sixel pictures (DA1 `4`).
     sixel: bool,
-    /// The pictures on the terminal now.
-    drawn: Vec<DrawnPic>,
-    /// What the last frame had of each picture, by its part: the sixel to draw (the picture's own
-    /// if all of it fits, else what was cut out of it) and its pixel size; or nothing.
-    parts: Vec<(PartKey, Sixel)>,
     /// The questions about the terminal's colours and cell, asked one set at a time, and what they last found.
     pub(crate) asking: Probe,
     /// Since when the bytes at the start of `carry` wait for more (an answer begun, a sequence not whole), and how many.
@@ -212,17 +219,10 @@ pub(crate) struct View {
     joins: Joins,
     /// The pane that was told it has the keys (it asked to be told: mode 1004).
     pub(crate) told_focus: Option<PathBuf>,
-    /// Each tab's `notice` file stamp as last looked at.
-    notices: HashMap<String, Stamp>,
-    cursor: String,
-    /// What the terminal was last asked to report (the mouse, its window's focus).
-    modes: String,
     /// Whether the terminal's window has the keys, as far as it told.
     window: bool,
     /// The pane shown at the last look, and its `clipboard` file as it was then.
     copied: Option<(PathBuf, Stamp)>,
-    /// The title this viewer gave its own terminal, if any.
-    title: Option<String>,
     pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
     /// When a key last went to a pane: its echo is looked for often for a moment after.
@@ -240,8 +240,9 @@ pub(crate) struct View {
 }
 
 /// Whether the terminal joins characters as fux does: no (or it has not said), it did already, or this viewer turned it on.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Joins {
+    #[default]
     No,
     Theirs,
     Ours,
@@ -279,14 +280,10 @@ pub fn view(session: PathBuf, workspace: String, keys: PathBuf) -> Result<(), St
     if !keys.exists() {
         for (name, script) in keys::DEFAULT {
             let (path, mode) = (keys.join(name), if name.contains("/.") { 0o644 } else { 0o755 });
-            // (Each is put together under a dot-name beside it, with its mode, and given its name.)
-            let new = crate::staging(&path);
-            let made = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| {
-                crate::write_new(&new, script.as_bytes())
-                    .and_then(|()| fs::set_permissions(&new, fs::Permissions::from_mode(mode)))
-                    .and_then(|()| fs::rename(&new, &path))
-                    .inspect_err(|_| _ = fs::remove_file(&new))
-            });
+            let made = path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| crate::replace_mode(&path, script.as_bytes(), mode));
             made.map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
@@ -336,10 +333,8 @@ impl View {
     pub(crate) fn new(d: (PathBuf, String, PathBuf, Own), tty: File, out: mpsc::Sender<String>, size: Winsize) -> Self {
         Self {
             session: d.0,
-            workspace: d.1,
+            ws: Workspace { name: d.1, ..Workspace::default() },
             sixel: false,
-            drawn: Vec::new(),
-            parts: Vec::new(),
             asking: Probe::new(size),
             held: None,
             flags: 0,
@@ -349,24 +344,14 @@ impl View {
             out,
             unwritten: 0,
             size: Winsize { cols: size.cols.min(LARGEST), rows: size.rows.min(LARGEST), ..size },
-            front: Vec::new(),
-            back: Vec::new(),
-            links: HashSet::new(),
-            from: None,
-            tabs: Vec::new(),
-            listed: None,
-            focus: None,
+            render: Render::default(),
             shown: Vec::new(),
             pane: Pane::default(),
             message: String::new(),
             down: Vec::new(),
-            joins: Joins::No,
+            joins: Joins::default(),
             told_focus: None,
-            notices: HashMap::new(),
-            cursor: String::new(),
-            modes: String::new(),
             window: true,
-            title: None,
             copied: None,
             carry: Vec::new(),
             typed: Vec::new(),
@@ -432,8 +417,14 @@ impl View {
             };
             // Typed bytes are not read while 64 KiB of them wait for a script.
             let typing = if self.carry.len() < TYPED_MAX { sys::POLLIN } else { 0 };
-            let wanted = [(Some(self.tty.as_fd()), typing), (Some(ctl.as_fd()), sys::POLLIN)];
-            let [typed, _, written] = sys::wait([wanted[0], wanted[1], (Some(wrote.as_fd()), sys::POLLIN)], timeout)?;
+            let [typed, _, written] = sys::wait(
+                [
+                    (Some(self.tty.as_fd()), typing),
+                    (Some(ctl.as_fd()), sys::POLLIN),
+                    (Some(wrote.as_fd()), sys::POLLIN),
+                ],
+                timeout,
+            )?;
             if typed != 0 {
                 let n = (&self.tty).read(&mut buffer)?;
                 if n == 0 {
@@ -450,7 +441,7 @@ impl View {
                 active = Instant::now();
             }
             // (Keys wait for the first look at a workspace: one with no pane gets its shell there, and they are its.)
-            if !self.waiting() && !self.carry.is_empty() && self.listed.is_some() {
+            if !self.waiting() && !self.carry.is_empty() && self.ws.listed.is_some() {
                 // When the terminal sent nothing more for a moment, a lone ESC is the Escape key.
                 self.keys(heard.elapsed() >= ESCAPE_WAIT, Instant::now);
             }
@@ -468,7 +459,7 @@ impl View {
 
     /// The pane the keys go to and the terminal shows: the one a script showed, else the focused tab.
     fn current(&self) -> Option<PathBuf> {
-        let tab = || Some(self.session.join(&self.workspace).join(self.focus.as_ref()?));
+        let tab = || Some(self.session.join(&self.ws.name).join(self.ws.focus.as_ref()?));
         self.shown.last().map(|(dir, _)| dir.clone()).or_else(tab)
     }
 
@@ -478,10 +469,10 @@ impl View {
     /// is the next tab, else the last; with no focus, the first. A workspace found with no tab, at
     /// the first look or when its last tab has gone, runs `keys/.empty`.
     fn list(&mut self, now: bool) {
-        let directory = self.session.join(&self.workspace);
+        let directory = self.session.join(&self.ws.name);
         let folder: Stamp = fs::metadata(&directory).ok().map(stamp);
-        let first = self.listed.is_none();
-        if let Some((was, unborn, at)) = self.listed
+        let first = self.ws.listed.is_none();
+        if let Some((was, unborn, at)) = self.ws.listed
             && !now
             && was == folder
             && !unborn
@@ -507,16 +498,18 @@ impl View {
             .collect();
         tabs.sort();
         let tabs: Vec<String> = tabs.into_iter().map(|(_, name)| name).collect();
-        self.listed = Some((folder, unborn, Instant::now()));
-        let had = std::mem::replace(&mut self.tabs, tabs);
-        if !self.focus.as_ref().is_some_and(|focus| self.tabs.contains(focus)) {
-            let after = self.focus.as_ref().and_then(|focus| {
-                had.iter().skip_while(|name| *name != focus).skip(1).find(|name| self.tabs.contains(name))
+        self.ws.listed = Some((folder, unborn, Instant::now()));
+        let had = std::mem::replace(&mut self.ws.tabs, tabs);
+        if !self.ws.focus.as_ref().is_some_and(|focus| self.ws.tabs.contains(focus)) {
+            let after = self.ws.focus.as_ref().and_then(|focus| {
+                had.iter().skip_while(|name| *name != focus).skip(1).find(|name| self.ws.tabs.contains(name))
             });
-            self.focus =
-                after.or_else(|| self.focus.as_ref().and_then(|_| self.tabs.last())).or(self.tabs.first()).cloned();
+            self.ws.focus = after
+                .or_else(|| self.ws.focus.as_ref().and_then(|_| self.ws.tabs.last()))
+                .or(self.ws.tabs.first())
+                .cloned();
         }
-        if self.tabs.is_empty() && (first || !had.is_empty()) {
+        if self.ws.tabs.is_empty() && (first || !had.is_empty()) {
             let empty = self.keys.join(".empty");
             if empty.is_file() {
                 self.script(&empty);
@@ -531,26 +524,25 @@ impl View {
             ("quit", "") => return true,
             // (A name that has no folder is shown too: an empty workspace.)
             ("workspace", name) if !is_name(name) => self.message = format!("no workspace {name}"),
-            ("workspace", name) if name == self.workspace => {}
+            ("workspace", name) if name == self.ws.name => {}
             ("workspace", name) => {
-                (self.workspace, self.tabs, self.listed, self.focus, self.from) =
-                    (name.into(), Vec::new(), None, None, None);
-                self.notices.clear();
+                (self.ws, self.render.from) = (Workspace { name: name.into(), ..Workspace::default() }, None);
             }
             ("pane", name) => {
                 self.list(true);
-                if self.tabs.iter().any(|tab| tab == name) {
-                    self.focus = Some(name.into());
+                if self.ws.tabs.iter().any(|tab| tab == name) {
+                    self.ws.focus = Some(name.into());
                     self.shown.clear();
                 } else {
                     self.message = format!("no tab {name}");
                 }
             }
             (way @ ("next" | "prev"), "") => {
-                let by = if way == "next" { 1 } else { self.tabs.len().saturating_sub(1) };
-                let at = self.tabs.iter().position(|name| Some(name) == self.focus.as_ref());
-                self.focus =
-                    at.and_then(|at| self.tabs.get((at + by) % self.tabs.len()).cloned()).or(self.focus.take());
+                let by = if way == "next" { 1 } else { self.ws.tabs.len().saturating_sub(1) };
+                let at = self.ws.tabs.iter().position(|name| Some(name) == self.ws.focus.as_ref());
+                self.ws.focus = at
+                    .and_then(|at| self.ws.tabs.get((at + by) % self.ws.tabs.len()).cloned())
+                    .or(self.ws.focus.take());
             }
             ("show", dir)
                 if let Some(folder) =
@@ -565,7 +557,7 @@ impl View {
                 }
             }
             ("show", dir) => self.message = format!("no pane {dir}"),
-            _ => self.message = line.chars().filter(|c| !c.is_control()).take(200).collect(),
+            _ => self.message = crate::clean(line, 200),
         }
         false
     }
@@ -732,23 +724,23 @@ impl View {
     /// as a bell, words as a notice) and said in the corner.
     /// (At the `first` look at a workspace, what is there is old, and is not rung.)
     fn notices(&mut self, directory: &Path, first: bool) {
-        if self.notices.len() > 4000 {
-            self.notices.clear();
+        if self.ws.notices.len() > 4000 {
+            self.ws.notices.clear();
         }
-        for name in self.tabs.clone() {
+        for name in self.ws.tabs.clone() {
             let file = directory.join(&name).join("notice");
             let named: Stamp = fs::metadata(&file).ok().filter(|m| m.is_file()).map(stamp);
-            if self.notices.get(&name) == Some(&named) {
+            if self.ws.notices.get(&name) == Some(&named) {
                 continue;
             }
             // (Which notice it is is asked of the open file its words are read from; of its name where none opens.)
             let file = sys::open(&file, false);
             let stamp = file.as_ref().map_or(named, |f| f.metadata().ok().filter(|m| m.is_file()).map(stamp));
-            self.notices.insert(name.clone(), stamp);
+            self.ws.notices.insert(name.clone(), stamp);
             if file.is_ok() && stamp.is_some() && !first {
                 let text = String::from_utf8_lossy(&crate::read(file, 1200).0).into_owned();
                 let words = text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, words)| words);
-                let words: String = words.chars().filter(|c| !c.is_control()).take(200).collect();
+                let words = crate::clean(words, 200);
                 // (With the pane's name before them, the words cannot be taken for one of the
                 // numbered commands some terminals read after `9;`.)
                 let rung = if words.is_empty() { "\x07".to_string() } else { format!("\x1b]9;{name}: {words}\x1b\\") };
@@ -852,8 +844,8 @@ impl View {
             self.message = format!("{SCRIPTS_MAX} key scripts are still running: {} was not started", file.display());
             return;
         }
-        let workspace = self.session.join(&self.workspace);
-        let pane = self.focus.as_ref().map(|focus| workspace.join(focus));
+        let workspace = self.session.join(&self.ws.name);
+        let pane = self.ws.focus.as_ref().map(|focus| workspace.join(focus));
         let mut path =
             std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.as_os_str().to_owned())).unwrap_or_default();
         path.push(":");
@@ -947,7 +939,7 @@ impl View {
         (size.cols, size.rows) = (size.cols.min(LARGEST), size.rows.min(LARGEST));
         let (w, h) = (usize::from(size.cols), usize::from(size.rows));
         // (The first frame has nothing drawn before it, and draws everything as at a new size.)
-        let cleared = size != self.size || self.front.len() != w * h;
+        let cleared = size != self.size || self.render.front.len() != w * h;
         self.list(false);
         self.end_show();
         let current = self.current();
@@ -957,7 +949,7 @@ impl View {
         let folder = current.as_deref().and_then(Folder::of);
         if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
             self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
-            self.from = None;
+            self.render.from = None;
         }
         let directory = self.pane.path.clone();
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
@@ -985,7 +977,7 @@ impl View {
             colours,
             pictures: stamps(&self.pane.pictures),
         };
-        if !cleared && self.from.as_ref() == Some(&from) {
+        if !cleared && self.render.from.as_ref() == Some(&from) {
             return Ok(false);
         }
         if current.is_some() {
@@ -999,8 +991,8 @@ impl View {
         }
         if cleared {
             self.size = size;
-            self.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
-            self.drawn.clear();
+            self.render.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
+            self.render.drawn.clear();
         }
         // (All of it in one synchronized update, the cursor hidden meanwhile.)
         const BEGIN: &str = "\x1b[?2026h\x1b[?25l";
@@ -1008,7 +1000,7 @@ impl View {
         if cleared {
             out.push_str("\x1b[m\x1b[2J");
         }
-        let mut back = std::mem::take(&mut self.back);
+        let mut back = std::mem::take(&mut self.render.back);
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         let mut pictures: Vec<DrawnPic> = Vec::new();
@@ -1016,26 +1008,25 @@ impl View {
         let (mut cursor, title, wants_focus, keys, pending) = if current.is_some() {
             let pane = &mut self.pane;
             let mut pending = false;
-            // The pane shown is told this terminal's colours (all `-` when it answered none) once its first set of
-            // questions is over, and again when another set gives others: as with its size, the last viewer to show a pane is the one it hears.
-            if held && let Some(colours) = colours.filter(|c| pane.colours != Some(*c)) {
-                if order(&directory, &Ctl::Colours(colours)) {
-                    pane.colours = Some(colours);
-                } else {
-                    pending = true;
+            // Send a control command to `directory` when its value changed; mark `pending` if delivery failed while held.
+            let mut tell = |ctl: &Ctl| {
+                order(&directory, ctl) || {
+                    pending |= held;
+                    false
                 }
+            };
+            if held
+                && let Some(colours) = colours.filter(|c| pane.colours != Some(*c))
+                && tell(&Ctl::Colours(colours))
+            {
+                pane.colours = Some(colours);
             }
-            // The pane shown is asked to take the whole terminal's size, and its cell in pixels or none (the pane
-            // may have another's, of the same size: it is asked all the same), once each time that is another.
-            // (A terminal of no rows or no columns has no size a pane can take: it is asked none.)
             let side = std::num::NonZeroU16::new;
             let resize = side(size.cols).zip(side(size.rows)).map(|(cols, rows)| Ctl::Resize { cols, rows, cell });
-            if let Some(resize) = resize.filter(|resize| pane.asked.as_ref() != Some(resize)) {
-                if order(&directory, &resize) {
-                    pane.asked = Some(resize);
-                } else if held {
-                    pending = true;
-                }
+            if let Some(resize) = resize.filter(|r| pane.asked.as_ref() != Some(r))
+                && tell(&resize)
+            {
+                pane.asked = Some(resize);
             }
             for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
                 for (x, slot) in row.iter_mut().enumerate() {
@@ -1053,9 +1044,9 @@ impl View {
                     }
                     slot.set(cell);
                     slot.link = cell.link.map(|uri| {
-                        self.links.get(uri).cloned().unwrap_or_else(|| {
+                        self.render.links.get(uri).cloned().unwrap_or_else(|| {
                             let target: Rc<str> = uri.into();
-                            self.links.insert(target.clone());
+                            self.render.links.insert(target.clone());
                             target
                         })
                     });
@@ -1112,8 +1103,8 @@ impl View {
                 let key: PartKey = (directory.join(file), pic_stamp, [*above, beside * px.0, below * px.1]);
                 // A part of this file made before is drawn again as it was made then, and one
                 // refused is not looked at again. What is refused is said in the corner, each once.
-                let known = self.parts.iter().position(|(known, _)| *known == key);
-                let mut got = known.map_or_else(|| part(&key), |known| Ok(self.parts.swap_remove(known).1));
+                let known = self.render.parts.iter().position(|(known, _)| *known == key);
+                let mut got = known.map_or_else(|| part(&key), |known| Ok(self.render.parts.swap_remove(known).1));
                 pic_bytes += got.as_ref().ok().and_then(Option::as_ref).map_or(0, |(sixel, ..)| sixel.len());
                 if pic_bytes > FRAME_PICTURES_MAX && got.as_ref().is_ok_and(Option::is_some) {
                     got = Err("the pictures on the terminal are over 16 MiB together");
@@ -1134,16 +1125,16 @@ impl View {
             back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
             (String::new(), None, None, 0, false)
         };
-        self.parts = parts;
+        self.render.parts = parts;
         if !refused.is_empty() {
             refused.dedup();
             self.message = refused.join("; ");
             from.message = self.message.clone();
         }
-        self.from = (!pending && (current.is_none() || self.pane.seen == Seen::Read(seen))).then_some(from);
+        self.render.from = (!pending && (current.is_none() || self.pane.seen == Seen::Read(seen))).then_some(from);
         // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
         let hint = (current.is_none() && self.message.is_empty())
-            .then(|| format!("no panes in {}: keys are scripts in {}", self.workspace, self.keys.display()));
+            .then(|| format!("no panes in {}: keys are scripts in {}", self.ws.name, self.keys.display()));
         note(&mut back, w, hint.as_deref().unwrap_or(&self.message), 1);
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
@@ -1151,11 +1142,11 @@ impl View {
         let _ = write!(cursor, "\x1b[={keys}u");
         // Pictures are pixels over cells: when one comes, goes or is written over, the cells under
         // the old ones are sent again and all are redrawn.
-        let mut redraw = pictures != self.drawn;
+        let mut redraw = pictures != self.render.drawn;
         if redraw {
-            for (_, x, y, cols, rows) in &self.drawn {
+            for (_, x, y, cols, rows) in &self.render.drawn {
                 for cell in (0..*rows).flat_map(|r| (0..*cols).map(move |c| (y + r) * w + x + c)) {
-                    if let Some(slot) = self.front.get_mut(cell) {
+                    if let Some(slot) = self.render.front.get_mut(cell) {
                         slot.set(CellRef { text: "\u{1}", ..blank(Style::default()) });
                     }
                 }
@@ -1173,7 +1164,7 @@ impl View {
         // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
         // ends before a cell of another link or none, at its row's end and at the frame's.
         let mut link: Option<(&str, usize)> = None;
-        for (i, (new, old)) in back.iter().zip(self.front.iter_mut()).enumerate() {
+        for (i, (new, old)) in back.iter().zip(self.render.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
             let apart = joiner.apart(&new.text);
@@ -1226,31 +1217,31 @@ impl View {
         }
         if redraw {
             for (key, x, y, ..) in &pictures {
-                if let Some((_, Some((sixel, ..)))) = self.parts.iter().find(|(known, _)| known == key) {
+                if let Some((_, Some((sixel, ..)))) = self.render.parts.iter().find(|(known, _)| known == key) {
                     let _ = write!(out, "\x1b[{};{}H\x1bP{sixel}\x1b\\", y + 1, x + 1);
                 }
             }
-            self.drawn = pictures;
+            self.render.drawn = pictures;
         }
-        self.back = back;
-        self.links.retain(|uri| Rc::strong_count(uri) > 1);
+        self.render.back = back;
+        self.render.links.retain(|uri| Rc::strong_count(uri) > 1);
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
-        if title != self.title {
+        if title != self.render.title {
             let _ = match &title {
                 Some(title) => write!(out, "\x1b]2;{title}\x07"),
                 None => out.write_str("\x1b[23;2t\x1b[22;2t"),
             };
-            self.title = title;
+            self.render.title = title;
         }
-        if out.len() == BEGIN.len() && cursor == self.cursor && modes == self.modes {
+        if out.len() == BEGIN.len() && cursor == self.render.cursor && modes == self.render.modes {
             return Ok(false);
         }
         // (What the terminal is to report is said when it changes, not with every frame: a
         // terminal may answer the asking itself.)
-        let set = if modes == self.modes { "" } else { modes.as_str() };
+        let set = if modes == self.render.modes { "" } else { modes.as_str() };
         let _ = write!(out, "\x1b[m{cursor}{set}\x1b[?2026l");
         self.write(out);
-        (self.cursor, self.modes) = (cursor, modes);
+        (self.render.cursor, self.render.modes) = (cursor, modes);
         // The terminal is asked which flags of the kitty protocol it put in force: its answer comes after its
         // keys told the old way and before those told the new (one that knows none does not answer).
         if self.flags != keys && (self.flags | keys) & 1 != 0 {
@@ -1492,8 +1483,7 @@ impl Pane {
         };
         let screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
         let state = fact("state", 64).trim_end().to_string();
-        let title = fact("title", 1024);
-        let title = title.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect();
+        let title = crate::clean(fact("title", 1024).lines().next().unwrap_or_default(), 256);
         // A picture is kept only if it lies on a screen of the largest size there is. A first row
         // below 0 says how many of its rows are above the screen, each as high as the line's last
         // number says (the cells it was laid out in, not this terminal's: a line that does not say is none).

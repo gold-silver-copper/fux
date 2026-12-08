@@ -132,6 +132,9 @@ pub struct Style {
 }
 
 impl Style {
+    pub(crate) const DEFAULT: Style =
+        Style { fg: Color::Default, bg: Color::Default, ul: Color::Default, underline: None, blink: None, flags: 0 };
+
     pub fn is_bold(self) -> bool {
         self.flags & BOLD != 0
     }
@@ -207,10 +210,15 @@ impl Style {
         // An underline's kind and colour come in a code of their own, in the form with colons:
         // a terminal that does not know that form passes the whole code over, and has the
         // plain underline and the colours from the one before.
-        let mut own = self.kind().map_or(String::new(), |kind| format!(";4:{kind}"));
-        Style::colour(&mut own, 50, self.ul, true);
-        if let Some(own) = own.strip_prefix(';') {
-            let _ = write!(out, "\x1b[{own}m");
+        if self.kind().is_some() || self.ul != Color::Default {
+            let start = out.len();
+            out.push_str("\x1b[");
+            if let Some(kind) = self.kind() {
+                let _ = write!(out, ";4:{kind}");
+            }
+            Style::colour(out, 50, self.ul, true);
+            out.remove(start + 2);
+            out.push('m');
         }
     }
 }
@@ -349,8 +357,9 @@ impl Links {
 /// reset, or since an erase of the whole screen that kept none (util.c:2478); DEC's (DECSCA), which DECSED, DECSEL
 /// and DECSERA keep; ISO's (SPA), which ED, EL and ECH keep (ECMA-48 8.3.129, ERM reset), and DECSED and DECSEL too
 /// (xterm's known bug), not DECSERA. Protected cells stay protected whatever it is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Guard {
+    #[default]
     Off,
     Dec,
     Iso,
@@ -578,7 +587,8 @@ impl Modes {
 #[derive(Default)]
 struct Csi {
     /// Its numbers, each with whether a `:` came before it; the number being read, and whether a `:` came before that.
-    params: Vec<(u16, bool)>,
+    params: [(u16, bool); 32],
+    len: u8,
     param: Option<u16>,
     sub: bool,
     private: u8,
@@ -591,7 +601,15 @@ struct Csi {
     too_long: bool,
 }
 
+impl Csi {
+    fn params(&self) -> &[(u16, bool)] {
+        self.params.get(..usize::from(self.len)).unwrap_or(&self.params)
+    }
+}
+
+#[derive(Default)]
 enum State {
+    #[default]
     Ground,
     Escape,
     /// With the byte that came after ESC.
@@ -648,7 +666,7 @@ pub struct Picture {
 
 /// What each screen has of its own: its rows, its pictures, the cursor saved on it (DECSC, or mode 1049 set
 /// there), and the kitty keyboard protocol's flags its program asked for, with those pushed aside.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Buffer {
     grid: Grid,
     pictures: Vec<Picture>,
@@ -699,6 +717,10 @@ pub struct CellPx {
 impl CellPx {
     pub fn new(w: u16, h: u16) -> Option<Self> {
         Some(CellPx { w: NonZeroU16::new(w)?, h: NonZeroU16::new(h)? })
+    }
+
+    pub(crate) fn px(self) -> (usize, usize) {
+        (usize::from(self.w.get()), usize::from(self.h.get()))
     }
 }
 
@@ -764,7 +786,7 @@ pub struct Term {
     state: State,
     csi: Csi,
     /// The bytes read so far of a character of more than one.
-    utf8: Vec<u8>,
+    utf8: ([u8; 4], u8),
     out: Out,
     next_picture: u32,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8
@@ -824,7 +846,7 @@ impl Screen {
 
     pub fn row(&self, row: usize) -> Option<impl Iterator<Item = CellRef<'_>>> {
         let row = self.buffer().grid.get(row)?;
-        Some((0..row.cells().len()).filter_map(move |col| row.linked(col, Some(&self.links))))
+        Some((0..row.len()).filter_map(move |col| row.linked(col, Some(&self.links))))
     }
 
     /// Whether `row` continues from the row above it (soft-wrapped).
@@ -885,12 +907,7 @@ impl Term {
 
     fn sized(cols: usize, rows: usize, wrap: bool) -> Term {
         let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
-        let buffer = |rows| Buffer {
-            grid: Grid::new(cols, Vec::new(), rows, Cell::blank(Style::default())),
-            pictures: Vec::new(),
-            saved: Cursor::default(),
-            keys: (0, Vec::new()),
-        };
+        let buffer = |rows| Buffer { grid: Grid::new(cols, Vec::new(), rows, Cell::DEFAULT), ..Buffer::default() };
         Term {
             screen: Screen {
                 main: buffer(rows),
@@ -925,7 +942,7 @@ impl Term {
             tail: Tail::default(),
             state: State::Ground,
             csi: Csi::default(),
-            utf8: Vec::new(),
+            utf8: ([0; 4], 0),
             out: Out::default(),
             next_picture: 1,
             title: String::new(),
@@ -961,10 +978,6 @@ impl Term {
     /// The left and right margins: first and last columns, from 0 (DECSLRM).
     fn h_margins(&self) -> (usize, usize) {
         self.h_margins.map_or((0, self.screen.cols() - 1), Margins::get)
-    }
-
-    fn set_h_margins(&mut self, margins: Margins) {
-        self.h_margins = (margins != Margins::full(self.screen.cols())).then_some(margins);
     }
 
     fn in_lr(&self, col: usize) -> bool {
@@ -1096,55 +1109,29 @@ impl Term {
 
     // ---- history ---------------------------------------------------------
 
-    /// A row's text as history keeps it. A row that goes on in the next is not ended, so history
-    /// holds whole lines however they were wrapped; `open` says the line before was left so, and
-    /// a row that does not go on from it ends it first (what it went on in was erased).
-    /// Past `limit` bytes waiting in `out` the row is not kept, which is what false says:
-    /// it ends the line it would have gone on.
-    fn row_history(row: &Row, text: &[Cell], goes_on: bool, limit: usize, tail: &mut Tail, out: &mut Out) -> bool {
-        let out = &mut out.history;
-        let kept = out.len() < limit;
+    /// Appends `row`'s text to history (keeping wrapped lines whole, ending an open line if the row
+    /// does not continue it or the pending buffer is full) and to `Out::rows` if requested.
+    fn push_history(told: &Told, tail: &mut Tail, out: &mut Out, row: &Row, goes_on: bool) {
+        let kept = out.history.len() < told.history_max;
         if tail.open.is_some() && !(kept && row.continues()) {
-            tail.end(out);
+            tail.end(&mut out.history);
         }
-        if !kept {
-            return false;
+        if kept {
+            let start = out.history.len();
+            files::row_text(row, goes_on, &mut out.history);
+            tail.open = goes_on.then(|| tail.open.unwrap_or(0) + out.history.len() - start);
+            if !goes_on {
+                tail.end(&mut out.history);
+            }
+        } else if told.history_max > 0 {
+            refuse(out, HISTORY_FULL);
         }
-        let start = out.len();
-        files::row_text(row, text, goes_on, out);
-        tail.open = goes_on.then(|| tail.open.unwrap_or(0) + out.len() - start);
-        if !goes_on {
-            tail.end(out);
-        }
-        true
-    }
-
-    /// Keeps `row` in history (and `Out::rows` if requested), accumulating `(history_full, rows_full)` overflow flags.
-    fn push_history(
-        told: &Told,
-        tail: &mut Tail,
-        out: &mut Out,
-        row: &Row,
-        text: &[Cell],
-        goes_on: bool,
-        full: &mut (bool, bool),
-    ) {
-        full.0 |= !Term::row_history(row, text, goes_on, told.history_max, tail, out) && told.history_max > 0;
         if told.keep_rows {
             if out.rows.len() < ROWS_MAX {
                 out.rows.push((row.clone(), goes_on));
             } else {
-                full.1 = true;
+                refuse(out, ROWS_FULL);
             }
-        }
-    }
-
-    fn refuse_history(out: &mut Out, (history, rows): (bool, bool)) {
-        if history {
-            refuse(out, HISTORY_FULL);
-        }
-        if rows {
-            refuse(out, ROWS_FULL);
         }
     }
 
@@ -1189,14 +1176,15 @@ impl Term {
         let before = if first == 0 && goes_on(0) { self.tail.open.unwrap_or(0) } else { 0 };
         let mut left = bytes.checked_sub(before)?;
         for (y, (row, goes_on)) in with_next(main).enumerate().skip(first) {
-            for (x, cell) in row.text(goes_on).iter().enumerate() {
-                let Some(rest) = left.checked_sub(row.str(cell).len()) else { return Some((y, x)) };
+            for x in 0..row.len() - usize::from(goes_on && row.gap()) {
+                let len = row.cells().get(x).map_or(1, |cell| row.str(cell).len());
+                let Some(rest) = left.checked_sub(len) else { return Some((y, x)) };
                 left = rest;
             }
             // (At a row's end rather than at the start of the row the line goes on in: where
             // the cursor waits to wrap, which is where a mark is put.)
             if left == 0 || !goes_on {
-                return Some((y, row.cells().len()));
+                return Some((y, row.len()));
             }
         }
         None
@@ -1209,8 +1197,6 @@ impl Term {
     /// the screen, and a scroll with no mark on its rows costs none.
     fn texts(&self, rows: core::ops::Range<usize>) -> Vec<At> {
         let main = &self.screen.main.grid;
-        let text =
-            |row: &Row, upto: usize| row.text(true).iter().take(upto).map(|cell| row.str(cell).len()).sum::<usize>();
         let last = main.len().saturating_sub(1);
         let on = |at: At| match at {
             At::Screen(row, col) if rows.contains(&row) => Some((row.min(last), col)),
@@ -1225,11 +1211,11 @@ impl Term {
                 (_, false) => (line, bytes) = (line + 1, 0),
             }
             starts.push((line, bytes));
-            bytes += text(row, usize::MAX);
+            bytes += row.text_bytes(usize::MAX);
         }
         let place = |(row, col): (usize, usize)| {
             let (line, before) = starts.get(row).copied().unwrap_or((self.tail.lines, 0));
-            At::Text(line, before + main.get(row).map_or(0, |cells| text(cells, col)))
+            At::Text(line, before + main.get(row).map_or(0, |cells| cells.text_bytes(col)))
         };
         self.marks.iter().map(|mark| on(mark.0).map_or(mark.0, place)).collect()
     }
@@ -1398,12 +1384,24 @@ impl Term {
         guard
     }
 
-    /// Moves rows `from..=bottom` up by `n`, blank rows coming in below (full-width path).
-    fn scroll_up_full(&mut self, from: usize, n: usize, wrapping: bool) {
-        let bottom = self.margins().1;
+    /// Moves marks inside `from..=bottom` and `cols` when those rows scroll up (`up`) or down by `n`.
+    fn scroll_marks(&mut self, from: usize, bottom: usize, cols: core::ops::Range<usize>, n: usize, up: bool) {
+        let width = self.screen.cols();
+        self.move_marks(|row, col| match row {
+            row if row < from || row > bottom || !cols.contains(&col) => (row, col),
+            row if up && row >= from + n => (row - n, col),
+            _ if up => (from, cols.start),
+            row if row + n > bottom => (bottom, width),
+            row => (row + n, col),
+        });
+    }
+
+    /// Moves rows `from..=bottom` up (`up`) or down by `n`, blank rows coming in at the vacated end (full-width path).
+    fn scroll_full(&mut self, from: usize, n: usize, up: bool, wrapping: bool) {
+        let (bottom, cols) = (self.margins().1, self.screen.cols());
         let n = n.min(bottom + 1 - from.min(bottom));
         let blank = self.blank();
-        let kept = from == 0 && !self.screen.is_alt();
+        let kept = up && from == 0 && !self.screen.is_alt();
         self.forget((from, 0)..(bottom + 1, 0));
         // A mark on a row that goes into history is from then on a place in the text; on a row
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
@@ -1414,61 +1412,31 @@ impl Term {
                 self.mark_texts(0..n);
             }
         }
-        self.move_marks(|row, col| match row {
-            row if row < from || row > bottom => (row, col),
-            row if row >= from + n => (row - n, col),
-            _ => (from, 0),
-        });
+        self.scroll_marks(from, bottom, 0..usize::MAX, n, up);
         if self.screen.buffer().grid.get(from..=bottom).is_none() {
             return;
         }
-        let mut full = (false, false);
-        for y in from..from + n {
-            let grid = &self.screen.buffer().grid;
-            // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
-            let goes_on = if y < bottom { grid.get(y + 1).is_some_and(Row::continues) } else { wrapping };
-            let Some(row) = grid.get(y) else { break };
-            // (Most of a row is the blanks at its end, as they will be again: one look finds where they start, and they
-            // are neither read for history, which would cut them, nor written again. A drawn one is not `blank`, which
-            // is never drawn: written over, the row comes in undrawn, as xterm's do.)
-            let used = row.cells().iter().rposition(|cell| *cell != blank).map_or(0, |last| last + 1);
-            if kept {
-                let text = row.cells().get(..used.max(1)).filter(|_| !goes_on).unwrap_or(row.text(goes_on));
-                Term::push_history(&self.told, &mut self.tail, &mut self.out, row, text, goes_on, &mut full);
+        if up {
+            for y in from..from + n {
+                let grid = &self.screen.buffer().grid;
+                // (The row the text is just wrapping out of, which `wrapping` says, has no next row yet.)
+                let goes_on = if y < bottom { grid.get(y + 1).is_some_and(Row::continues) } else { wrapping };
+                if let Some(row) = grid.get(y).filter(|_| kept) {
+                    Term::push_history(&self.told, &mut self.tail, &mut self.out, row, goes_on);
+                }
+                self.grid().fill(y, 0..cols, blank);
             }
-            self.grid().empty(y, used, blank);
         }
-        Term::refuse_history(&mut self.out, full);
-        self.grid().rotate(from..=bottom, n, true);
-        self.scroll_pictures(from, n, true);
-        // The rows have new neighbours at both ends of what moved. (The row now at the top of
-        // the main screen may go on from the line that history has the start of.)
-        if !kept {
-            self.parts(from);
+        self.grid().rotate(from..=bottom, n, up);
+        if !up {
+            (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
         }
-        self.parts(self.margins().1 + 1);
-    }
-
-    /// Moves rows `from..=bottom` down by `n`, blank rows coming in at `from` (full-width path).
-    fn scroll_down_full(&mut self, from: usize, n: usize) {
-        let (bottom, cols) = (self.margins().1, self.screen.cols());
-        let n = n.min(bottom + 1 - from.min(bottom));
-        let blank = self.blank();
-        self.forget((from, 0)..(bottom + 1, 0));
-        self.move_marks(|row, col| match row {
-            row if row < from || row > bottom => (row, col),
-            row if row + n > bottom => (bottom, cols),
-            row => (row + n, col),
-        });
-        if self.screen.buffer().grid.get(from..=bottom).is_none() {
-            return;
-        }
-        self.grid().rotate(from..=bottom, n, false);
-        (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
-        self.scroll_pictures(from, n, false);
+        self.scroll_pictures(from, n, up);
         // Rows have new neighbours at both ends of what moved.
-        self.parts(from + n);
-        self.parts(self.margins().1 + 1);
+        if !kept {
+            self.parts(if up { from } else { from + n });
+        }
+        self.parts(bottom + 1);
     }
 
     /// Scrolls columns `left..=right` of rows `from..=bottom` up (`up`) or down by `n`,
@@ -1486,24 +1454,17 @@ impl Term {
             self.split(row, left);
             self.split(row, end);
         }
-        let cols = self.screen.cols();
-        self.move_marks(|row, col| match row {
-            row if row < from || row > bottom || !(left..end).contains(&col) => (row, col),
-            row if up && row >= from + n => (row - n, col),
-            _ if up => (from, left),
-            row if row + n > bottom => (bottom, cols),
-            row => (row + n, col),
-        });
+        self.scroll_marks(from, bottom, left..end, n, up);
         self.grid().scroll_cols(from..=bottom, left..end, n, up, blank);
         self.uncover(from..bottom + 1, left, end);
     }
 
     /// Scrolls `from..=bottom` up (`up`) or down by `n`, narrowed to `h_margins` when set.
     fn scroll(&mut self, from: usize, n: usize, up: bool, wrapping: bool) {
-        match (self.h_margins.is_some(), up) {
-            (true, _) => self.scroll_lr(from, n, up),
-            (false, true) => self.scroll_up_full(from, n, wrapping),
-            (false, false) => self.scroll_down_full(from, n),
+        if self.h_margins.is_some() {
+            self.scroll_lr(from, n, up);
+        } else {
+            self.scroll_full(from, n, up, wrapping);
         }
     }
 
@@ -1563,18 +1524,17 @@ impl Term {
         }
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
         let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
-        let mut bytes = [0; 4];
-        let text: &str = c.encode_utf8(&mut bytes);
-        let columns = width(text);
-        if joiner.joins(c) {
+        let (joins, columns) = joiner.step(c);
+        if joins {
             self.join(c);
         } else if columns == 0 {
             // A mark or a joiner with nothing to go on: it has no place on a screen.
             self.cluster = None;
         } else {
             // Until it is placed it has no cell: what joins a character that found no room goes with it.
+            let mut bytes = [0; 4];
             (self.last, self.cluster) = (c, Some(Last { at: None, cursor: here, joiner }));
-            self.place(text, self.pen(), columns == 2, 0);
+            self.place(c.encode_utf8(&mut bytes), self.pen(), columns == 2, 0);
         }
         // What the next character must find to go on from this one.
         let here = (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap);
@@ -1585,12 +1545,11 @@ impl Term {
     fn join(&mut self, c: char) {
         let Some((row, col, under)) = self.cluster.and_then(|last| last.at) else { return };
         let (limit, autowrap) = (self.print_limit(col), self.screen.autowrap);
-        let Some((cells, cell)) = self.screen.buffer().grid.get(row).and_then(|row| Some((row, row.cells().get(col)?)))
-        else {
+        let Some((cells, cell)) = self.screen.buffer().grid.get(row).and_then(|row| Some((row, row.raw(col)?))) else {
             return;
         };
         // (The character grown by `c`, built where it costs no allocation.)
-        let old = cells.str(cell);
+        let old = cells.str(&cell);
         let (mut bytes, len) = ([0; CLUSTER_MAX + 4], old.len() + c.len_utf8());
         if let Some((head, tail)) = bytes.split_at_mut_checked(old.len()).filter(|_| len <= CLUSTER_MAX) {
             head.copy_from_slice(old.as_bytes());
@@ -1654,37 +1613,15 @@ impl Term {
 
     /// Puts a character at the cursor, on the next row if this one has no room, and moves on. In insert
     /// mode it puts in the columns it takes but the `has` it has there already (none, where it wraps).
-    fn place(&mut self, text: &str, pen: (Style, u16), wide: bool, has: usize) {
-        if self.h_margins.is_some() {
-            self.place_as::<true>(text, pen, wide, has);
-        } else {
-            self.place_as::<false>(text, pen, wide, has);
-        }
-    }
-
-    /// Blanks a wide character's other half parted on either side of `col..end` (util.c:1571, 2255).
-    fn damage_wide(&mut self, row: usize, col: usize, end: usize, blank: Cell) {
-        let cols = self.screen.cols();
-        let half = |screen: &Screen, c: usize| screen.cell(row, c).is_some_and(Cell::is_tail);
-        let right = half(&self.screen, end);
-        let fill = if end + usize::from(right) < cols { blank.drawn() } else { blank };
-        if col > 0 && half(&self.screen, col) {
-            self.grid().fill(row, col - 1..col, fill);
-        }
-        if right {
-            self.grid().fill(row, end..end + 1, fill);
-        }
-    }
-
-    fn place_as<const LR: bool>(&mut self, text: &str, pen: (Style, u16), wide: bool, mut has: usize) {
+    fn place(&mut self, text: &str, pen: (Style, u16), wide: bool, mut has: usize) {
         let mut wrapped = false;
         let cols = self.screen.cols();
         if wide && cols < 2 {
             return;
         }
-        let (left, right) = if LR { self.h_margins() } else { (0, cols - 1) };
-        let limit = |col: usize| if LR && col <= right { right + 1 } else { cols };
-        let mut edge = limit(self.screen.cursor.col);
+        let lr = self.h_margins.is_some();
+        let (left, right) = self.h_margins();
+        let mut edge = self.print_limit(self.screen.cursor.col);
         if self.screen.cursor.wrap || (wide && self.screen.cursor.col + 2 > edge) {
             if self.screen.autowrap {
                 // The text goes on in the next row, whose first cell will say so. A wide
@@ -1693,8 +1630,8 @@ impl Term {
                 // (On the last row below the scroll region nothing scrolls and the cursor stays, as in
                 // xterm: that row is the line it was, and goes on from no other.)
                 let (waiting, row) = (self.screen.cursor.wrap, self.screen.cursor.row);
-                if !LR {
-                    let last = self.screen.buffer().grid.get(row).and_then(|row| row.cells().last());
+                if !lr {
+                    let last = self.screen.buffer().grid.get(row).and_then(|row| row.raw(cols - 1));
                     if !waiting && last.is_some_and(|last| last.drawn() == Cell::blank(last.style).drawn()) {
                         self.grid().set_gap(row);
                     }
@@ -1704,7 +1641,7 @@ impl Term {
                 } else {
                     self.index_row(true, false);
                     (self.screen.cursor.col, has) = (left, 0);
-                    edge = limit(left);
+                    edge = self.print_limit(left);
                 }
             } else if wide && self.screen.cursor.col + 2 > edge {
                 return; // No room and no wrapping: it is dropped, as xterm drops it.
@@ -1719,9 +1656,9 @@ impl Term {
         let cells = 1 + usize::from(wide);
         let blank = self.blank();
         let mut under = blank;
-        if self.insert && (!LR || (left..=right).contains(&col)) {
+        if self.insert && (!lr || (left..=right).contains(&col)) {
             // (The marks after it go with their cells, as when CSI @ makes the room.)
-            self.shift(row, col + has, if LR { right + 1 } else { cols }, cells.saturating_sub(has), true, col + 1);
+            self.shift(row, col + has, if lr { right + 1 } else { cols }, cells.saturating_sub(has), true, col + 1);
         }
         if row < self.screen.rows() {
             // Written over, a row's first cell still says that the row goes on from the one above (a line
@@ -1744,6 +1681,20 @@ impl Term {
             self.screen.cursor.col = edge - 1;
             // The wrap waits even while wrapping is off, as in xterm: turned on again, it is done.
             self.screen.cursor.wrap = true;
+        }
+    }
+
+    /// Blanks a wide character's other half parted on either side of `col..end` (util.c:1571, 2255).
+    fn damage_wide(&mut self, row: usize, col: usize, end: usize, blank: Cell) {
+        let cols = self.screen.cols();
+        let half = |screen: &Screen, c: usize| screen.cell(row, c).is_some_and(Cell::is_tail);
+        let right = half(&self.screen, end);
+        let fill = if end + usize::from(right) < cols { blank.drawn() } else { blank };
+        if col > 0 && half(&self.screen, col) {
+            self.grid().fill(row, col - 1..col, fill);
+        }
+        if right {
+            self.grid().fill(row, end..end + 1, fill);
         }
     }
 
@@ -1830,7 +1781,7 @@ impl Term {
         let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
         let was = self.screen.cols();
         // (Another cell at the same size is another size in pixels: told in-band, and pictures laid out in the old cell size go.)
-        let px = |c: Option<CellPx>| c.map_or((10, 20), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
+        let px = |c: Option<CellPx>| c.map_or((10, 20), CellPx::px);
         let old_cell = core::mem::replace(&mut self.told.cell, cell);
         let new_cell = old_cell != cell;
         if px(old_cell) != px(cell) {
@@ -1913,29 +1864,29 @@ impl Term {
             wrapped.pop();
         }
         let up = wrapped.len().saturating_sub(rows);
-        let mut full = (false, false);
         // The rows above the screen go to history, which never gives them back.
         for (row, goes_on) in with_next(&wrapped).take(up) {
-            Term::push_history(&self.told, &mut self.tail, &mut self.out, row, row.text(goes_on), goes_on, &mut full);
+            Term::push_history(&self.told, &mut self.tail, &mut self.out, row, goes_on);
         }
-        Term::refuse_history(&mut self.out, full);
         wrapped.drain(..up);
         // A picture stays with the cells it was over, if they are still one under the other and
         // one of its rows is on the screen: the rows above the screen are off it. Past the right
         // edge and the last row it is only not shown.
-        let mut kept = Vec::new();
-        for (i, picture) in main_pictures.drain(..).enumerate() {
-            let ((row, col, _), (below, under, _)) = (place(3 + 2 * i), place(4 + 2 * i));
-            let below = below + picture.row + picture.rows - 1 - low(&picture);
-            let gone = up.saturating_sub(row);
-            let stacked = under == col && below == row + picture.rows - 1;
-            // (One that has lost rows for good has its next row on the screen's first.)
-            if stacked && below >= up && row < up + rows && (picture.off == 0 || row <= up) {
-                let rows = below + 1 - row - gone;
-                kept.push(Picture { row: row.saturating_sub(up), col, rows, off: picture.off + gone, ..picture });
-            }
-        }
-        *main_pictures = kept;
+        *main_pictures = main_pictures
+            .drain(..)
+            .enumerate()
+            .filter_map(|(i, picture)| {
+                let ((row, col, _), (below, under, _)) = (place(3 + 2 * i), place(4 + 2 * i));
+                let below = below + picture.row + picture.rows - 1 - low(&picture);
+                let gone = up.saturating_sub(row);
+                let stacked = under == col && below == row + picture.rows - 1;
+                // (One that has lost rows for good has its next row on the screen's first.)
+                (stacked && below >= up && row < up + rows && (picture.off == 0 || row <= up)).then(|| {
+                    let rows = below + 1 - row - gone;
+                    Picture { row: row.saturating_sub(up), col, rows, off: picture.off + gone, ..picture }
+                })
+            })
+            .collect();
         // The other screen keeps its rows: one that loses half a wide character loses it whole.
         cut.resize(cols, rows, blank);
         *main = Grid::new(cols, wrapped, rows, blank);
@@ -1985,8 +1936,8 @@ impl Term {
 
     /// The screen's size in pixels, height and width, by the cell the holder told, if one is known.
     fn pixels(&self) -> Option<(usize, usize)> {
-        let CellPx { w, h } = self.told.cell?;
-        Some((self.screen.rows() * usize::from(h.get()), self.screen.cols() * usize::from(w.get())))
+        let (w, h) = self.told.cell?.px();
+        Some((self.screen.rows() * h, self.screen.cols() * w))
     }
 
     /// Notes a refusal for the log, once until the holder has taken it.
@@ -2006,41 +1957,57 @@ impl Term {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut rest = bytes;
+        #[cfg(test)]
+        let fast = !self.bytewise;
+        #[cfg(not(test))]
+        let fast = true;
         while let Some((&byte, tail)) = rest.split_first() {
+            if fast && matches!(self.state, State::Ground) && self.utf8.1 == 0 {
+                if matches!(byte, b' '..=b'~') && !self.going_on().is_some_and(|last| last.joiner.joins_ascii()) {
+                    let run = ascii_run(rest);
+                    let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
+                    self.screen.links.wait = self.screen.links.wait.saturating_sub(run.len());
+                    self.print_run(run);
+                    rest = tail;
+                    continue;
+                }
+                if matches!(byte, 0xc2..=0xf4) {
+                    let need = byte.leading_ones() as usize;
+                    if let Some((seq, after)) = rest.split_at_checked(need)
+                        && seq.get(1..).is_some_and(|cont| cont.iter().all(|b| b & 0xc0 == 0x80))
+                    {
+                        self.screen.links.wait = self.screen.links.wait.saturating_sub(need);
+                        self.print_utf8(seq);
+                        rest = after;
+                        continue;
+                    }
+                }
+            } else if matches!(self.state, State::Csi) && byte >= 0x20 && byte != 0x7f {
+                let mut used = 0;
+                while let Some(&b) = rest.get(used).filter(|&&b| b >= 0x20 && b != 0x7f) {
+                    used += 1;
+                    self.csi(b);
+                    if !matches!(self.state, State::Csi) {
+                        break;
+                    }
+                }
+                self.screen.links.wait = self.screen.links.wait.saturating_sub(used);
+                rest = rest.get(used..).unwrap_or_default();
+                continue;
+            }
             // (Each byte pays for sweeps as it comes, wherever a feed ends: `Links`.)
             self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
-            let printed = matches!(self.state, State::Ground) && matches!(byte, b' '..=b'~');
-            #[cfg(test)]
-            let printed = printed && !self.bytewise;
             self.byte(byte);
             rest = tail;
-            // The printable ASCII after a character printed so goes on from that one, and joins
-            // nothing: it is written as a run.
-            if printed {
-                let run = ascii_run(rest);
-                let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
-                self.screen.links.wait = self.screen.links.wait.saturating_sub(run.len());
-                self.print_run(run);
-                rest = tail;
-            }
         }
         self.settle();
     }
 
-    /// Prints `run`, printable ASCII after a character printed, as `print` of each byte would:
-    /// what goes on the cursor's row is written at once.
-    fn print_run(&mut self, run: &[u8]) {
-        if self.h_margins.is_some() {
-            self.print_run_as::<true>(run);
-        } else {
-            self.print_run_as::<false>(run);
-        }
-    }
-
-    fn print_run_as<const LR: bool>(&mut self, mut run: &[u8]) {
+    /// Prints `run` (printable ASCII that cannot join the previous cell) row-at-a-time.
+    fn print_run(&mut self, mut run: &[u8]) {
         while !run.is_empty() {
             let (cursor, cols) = (self.screen.cursor, self.screen.cols());
-            let limit = if LR && cursor.col <= self.h_margins().1 { self.h_margins().1 + 1 } else { cols };
+            let limit = self.h_margins.map_or(cols, |m| if cursor.col <= m.get().1 { m.get().1 + 1 } else { cols });
             if cursor.wrap || self.insert || cursor.graphics.get(usize::from(cursor.shift)) == Some(&true) {
                 if cursor.wrap && !self.screen.autowrap && !self.insert && cursor.col + 1 == limit {
                     // Each but the last two would be written over in the row's last cell.
@@ -2069,6 +2036,14 @@ impl Term {
             (self.last, self.cluster) =
                 (char::from(last), Some(Last { at: Some((row, end - 1, under)), cursor: here, joiner }));
             run = later;
+        }
+    }
+
+    /// Decodes a complete UTF-8 byte sequence, dropping C1 controls and replacing invalid sequences with U+FFFD.
+    fn print_utf8(&mut self, seq: &[u8]) {
+        let whole = core::str::from_utf8(seq).ok().and_then(|text| text.chars().next());
+        if !matches!(whole, Some('\u{80}'..'\u{a0}')) {
+            self.print(whole.unwrap_or('\u{fffd}'));
         }
     }
 
@@ -2130,29 +2105,28 @@ impl Term {
     }
 
     fn ground(&mut self, byte: u8) {
-        if let Some(&first) = self.utf8.first() {
+        if self.utf8.1 > 0 {
+            let first = self.utf8.0[0];
             if byte & 0xc0 == 0x80 {
-                self.utf8.push(byte);
-                if self.utf8.len() == first.leading_ones() as usize {
-                    // A sequence of the right length for no character (written too long, a surrogate,
-                    // past the last one) shows one mark, as in xterm.
-                    let whole = core::str::from_utf8(&self.utf8).ok().and_then(|text| text.chars().next());
-                    self.utf8.clear();
-                    // A C1 control written as UTF-8 is no character and, as in xterm, no control: nothing.
-                    if !matches!(whole, Some('\u{80}'..'\u{a0}')) {
-                        self.print(whole.unwrap_or('\u{fffd}'));
-                    }
+                let len = usize::from(self.utf8.1);
+                if let Some(slot) = self.utf8.0.get_mut(len) {
+                    *slot = byte;
+                    self.utf8.1 += 1;
+                }
+                if usize::from(self.utf8.1) == first.leading_ones() as usize {
+                    let (buf, len) = core::mem::take(&mut self.utf8);
+                    self.print_utf8(buf.get(..usize::from(len)).unwrap_or_default());
                 }
                 return;
             }
-            self.utf8.clear();
+            self.utf8.1 = 0;
             self.print('\u{fffd}');
         }
         match byte {
             0x1b => self.state = State::Escape,
             0x00..=0x1f => self.control(byte),
             0x20..=0x7e => self.print(char::from(byte)),
-            0xc2..=0xf4 => self.utf8.push(byte),
+            0xc2..=0xf4 => self.utf8 = ([byte, 0, 0, 0], 1),
             0x7f => {}
             _ => self.print('\u{fffd}'),
         }
@@ -2206,12 +2180,8 @@ impl Term {
         let margin = if forward { right } else { left };
         if (top..=bottom).contains(&row) && col == margin {
             self.shift_columns(left, 1, !forward);
-        } else if forward {
-            if col + 1 < self.screen.cols() {
-                self.screen.cursor.col = col + 1;
-            }
         } else {
-            self.screen.cursor.col = col.saturating_sub(1);
+            self.move_to_col(if forward { col + 1 } else { col.saturating_sub(1) });
         }
     }
 
@@ -2229,12 +2199,7 @@ impl Term {
             self.interrupt();
         }
         match byte {
-            b'[' => {
-                // (The room for its numbers is the last one's.)
-                let mut params = core::mem::take(&mut self.csi.params);
-                params.clear();
-                (self.csi, self.state) = (Csi { params, ..Csi::default() }, State::Csi);
-            }
+            b'[' => (self.csi, self.state) = (Csi::default(), State::Csi),
             b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Str { bytes: vec![byte], holed: false, esc: false },
             0x20..=0x2f => self.state = State::EscapeInter(byte),
             b'6' | b'9' => self.index_column(byte == b'9'),
@@ -2297,10 +2262,9 @@ impl Term {
             }
             (b'#', b'8') => {
                 // (A screen erased whole, as by every other erase of it, then written over.)
-                self.erase((0, 0), (self.screen.rows() - 1, self.screen.cols()), false);
-                let (rows, cols) = (self.screen.rows(), self.screen.cols());
-                (0..rows * cols)
-                    .for_each(|at| _ = self.grid().put(at / cols, at % cols, "E", false, (Style::default(), 0)));
+                let rows = self.screen.rows();
+                self.erase((0, 0), (rows - 1, self.screen.cols()), false);
+                self.fill(Cell::narrow('E', (Style::DEFAULT, 0)));
                 // And, as in xterm, the whole screen scrolls again and the cursor goes home.
                 (self.margins, self.h_margins, self.screen.cursor.origin) = (Margins::full(rows), None, false);
                 self.move_to(0, 0);
@@ -2333,7 +2297,7 @@ impl Term {
 
     /// Places a sixel picture at the cursor and moves the cursor below it.
     fn picture(&mut self, data: &[u8]) {
-        let cell = self.told.cell.map_or((10, 20), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
+        let cell = self.told.cell.map_or((10, 20), CellPx::px);
         let (width, height, _) = sixel::size(data);
         let cols = width.div_ceil(cell.0.max(1)).max(1);
         let rows = height.div_ceil(cell.1.max(1)).max(1);
@@ -2518,10 +2482,7 @@ impl Term {
                         self.marks.pop();
                     }
                 }
-                self.marks.push((here, kind));
-                let extra = self.marks.len().saturating_sub(1000);
-                self.marks.drain(..extra);
-                self.dropped += extra as u64;
+                self.dropped += u64::from(push_cap(&mut self.marks, 1000, (here, kind)));
             }
             "52" => match rest.split_once(';').map(|(_, what)| what) {
                 // Setting only: a program is never told what is on the clipboard.
@@ -2549,11 +2510,14 @@ impl Term {
             }
             b';' | b':' | 0x40..=0x7e => {
                 // More parameters than are kept: the whole sequence is ignored, and said so.
-                self.csi.too_long |= self.csi.params.len() >= 32;
+                self.csi.too_long |= self.csi.len >= 32;
                 if !self.csi.too_long {
                     // (A first number that was not given is 0 here; one sequence tells them apart.)
-                    self.csi.bare = if self.csi.params.is_empty() { self.csi.param.is_none() } else { self.csi.bare };
-                    self.csi.params.push((self.csi.param.unwrap_or(0), self.csi.sub));
+                    self.csi.bare = if self.csi.len == 0 { self.csi.param.is_none() } else { self.csi.bare };
+                    if let Some(slot) = self.csi.params.get_mut(usize::from(self.csi.len)) {
+                        *slot = (self.csi.param.unwrap_or(0), self.csi.sub);
+                        self.csi.len += 1;
+                    }
                 }
                 self.csi.param = None;
                 self.csi.sub = byte == b':';
@@ -2567,7 +2531,7 @@ impl Term {
                 }
             }
             // `?` and its like count only before the parameters; elsewhere the sequence means nothing.
-            b'<'..=b'?' if self.csi.params.is_empty() && self.csi.param.is_none() && self.csi.private == 0 => {
+            b'<'..=b'?' if self.csi.len == 0 && self.csi.param.is_none() && self.csi.private == 0 => {
                 self.csi.private = byte
             }
             b'<'..=b'?' => self.csi.too_long = true,
@@ -2579,7 +2543,7 @@ impl Term {
 
     /// Parameter `i`, or `default` when it is missing or zero.
     fn arg(&self, i: usize, default: usize) -> usize {
-        self.csi.params.get(i).filter(|p| p.0 != 0).map_or(default, |p| usize::from(p.0))
+        self.csi.params().get(i).filter(|p| p.0 != 0).map_or(default, |p| usize::from(p.0))
     }
 
     fn dispatch(&mut self, last: u8) {
@@ -2589,10 +2553,7 @@ impl Term {
         let printed = self.interrupt();
         match (self.csi.private, self.csi.inter, last) {
             (0, 0, b'A' | b'B') => self.move_rows(n, last == b'B'),
-            (0, 0, b'e') => {
-                (self.screen.cursor.row, self.screen.cursor.wrap) =
-                    (row.saturating_add(n).min(self.bounds().0.1), false);
-            }
+            (0, 0, b'e') => self.move_to_row(row.saturating_add(n).min(self.bounds().0.1)),
             (0, 0, b'C' | b'D') => self.move_cols(n, last == b'C'),
             (0, 0, b'a') => self.move_to_col(col.saturating_add(n).min(self.bounds().1.1)),
             (0, 0, b'E' | b'F') => {
@@ -2606,7 +2567,7 @@ impl Term {
             (0, 0, b'H' | b'f') => self.move_to(n - 1, self.arg(1, 1) - 1),
             (0, 0, b'd') => {
                 let (low, high) = self.bounds().0;
-                (self.screen.cursor.row, self.screen.cursor.wrap) = ((low + n - 1).min(high), false);
+                self.move_to_row((low + n - 1).min(high));
             }
             (0, 0, b'I' | b'Z') => self.tab(n, last == b'Z'),
             (0 | b'?', 0, b'J' | b'K') => {
@@ -2649,7 +2610,7 @@ impl Term {
             }
             (0, b'$', b'v' | b'x' | b'z' | b'{' | b'r' | b't') if self.level >= 4 => self.area(last),
             // DECSACE: any Ps kept and told (xterm, charproc.c:5697, misc.c:4979); 2 alone is a rectangle.
-            (0, b'*', b'x') => self.extent = self.csi.params.first().map_or(0, |p| p.0),
+            (0, b'*', b'x') => self.extent = self.csi.params().first().map_or(0, |p| p.0),
             (0, 0, b'@' | b'P') if self.in_lr(col) => {
                 self.shift(row, col, self.h_margins().1 + 1, n, last == b'@', col);
                 self.screen.cursor.wrap = false;
@@ -2680,14 +2641,9 @@ impl Term {
                 // In origin mode rows count from the scroll region's top; past the screen is its edge.
                 let (rows, cols) = (self.screen.rows(), self.screen.cols());
                 let ((off_y, _), (off_x, _)) = self.bounds();
-                let (top, bottom) =
-                    (self.corner(2, (off_y, rows - 1), off_y), self.corner(4, (off_y, rows - 1), rows - 1));
-                let (left, right) =
-                    (self.corner(3, (off_x, cols - 1), off_x), self.corner(5, (off_x, cols - 1), cols - 1));
-                // Clamped first, compared after (DEC is silent on the order): Pt past the page is its last row.
-                if top > bottom || left > right {
+                let Some(((top, bottom), (left, right))) = self.rect(2, (off_y, rows - 1), (off_x, cols - 1)) else {
                     return; // (DEC STD 070: the sequence is ignored)
-                }
+                };
                 // DEC STD 070 does not say how the sum is made. As esctest expects of xterm by default (its
                 // --xterm-checksum 0): the characters' codes added in 16 bits and negated, the style left out.
                 // A blank counts as the space it shows, a wide character's second half as nothing.
@@ -2699,22 +2655,18 @@ impl Term {
                 self.respond(&format!("\x1bP{}!~{:04X}\x1b\\", self.arg(0, 0), sum.wrapping_neg() & 0xffff));
             }
             (0, 0, b'c') => self.respond(self.da()),
-            (b'>', 0, b'q') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => {
+            (b'>', 0, b'q') if self.csi.len == 1 && self.arg(0, 0) == 0 => {
                 self.respond(&format!("\x1bP>|{}\x1b\\", self.told.name));
             }
-            (b'>', 0, b'c') if self.csi.params.len() == 1 && self.arg(0, 0) == 0 => self.respond("\x1b[>70;0;0c"),
+            (b'>', 0, b'c') if self.csi.len == 1 && self.arg(0, 0) == 0 => self.respond("\x1b[>70;0;0c"),
             (0, 0, b'g') => match self.arg(0, 0) {
-                0 => {
-                    if let Some(stop) = self.tabs.get_mut(col) {
-                        *stop = false;
-                    }
-                }
+                0 => self.tabs.get_mut(col).into_iter().for_each(|stop| *stop = false),
                 3 => self.tabs.fill(false),
                 _ => {}
             },
-            (0, 0, b'h' | b'l') if self.csi.params.iter().any(|p| p.0 == 4) => self.insert = last == b'h',
+            (0, 0, b'h' | b'l') if self.csi.params().iter().any(|p| p.0 == 4) => self.insert = last == b'h',
             (b'?', 0, b'h' | b'l' | b's' | b'r') => {
-                for i in 0..self.csi.params.len() {
+                for i in 0..usize::from(self.csi.len) {
                     let (mode, set) = (self.arg(i, 0), matches!(last, b'h' | b'l'));
                     let on = if set { Some(last == b'h') } else { self.saved_mode(mode, last == b'r') };
                     on.into_iter().for_each(|on| self.private_mode(mode, on));
@@ -2748,7 +2700,7 @@ impl Term {
                     if last == b'r' {
                         self.margins = margins;
                     } else {
-                        self.set_h_margins(margins);
+                        self.h_margins = (margins != Margins::full(limit)).then_some(margins);
                     }
                     self.move_to(0, 0);
                 }
@@ -2772,10 +2724,8 @@ impl Term {
                     }
                     b'>' => {
                         // The stack is bounded: the oldest entry makes room.
-                        if kept.len() == KEYS_KEPT {
-                            kept.remove(0);
-                        }
-                        kept.push(core::mem::replace(flags, asked));
+                        let old = core::mem::replace(flags, asked);
+                        push_cap(kept, KEYS_KEPT, old);
                     }
                     b'<' => (0..back.min(KEYS_KEPT + 1)).for_each(|_| *flags = kept.pop().unwrap_or(0)),
                     _ => {
@@ -2787,31 +2737,26 @@ impl Term {
             (0, 0, b't') => {
                 let (cols, rows) = (self.screen.cols(), self.screen.rows());
                 // (Pixels not known are not answered, as xterm answers none it does not allow.)
-                match self.arg(0, 0) {
-                    14 => {
-                        if let Some((height, width)) = self.pixels() {
-                            self.respond(&format!("\x1b[4;{height};{width}t"));
-                        }
-                    }
-                    16 => {
-                        if let Some(CellPx { w, h }) = self.told.cell {
-                            self.respond(&format!("\x1b[6;{h};{w}t"));
-                        }
-                    }
-                    18 => self.respond(&format!("\x1b[8;{rows};{cols}t")),
+                let reply = match self.arg(0, 0) {
+                    14 => self.pixels().map(|(h, w)| format!("\x1b[4;{h};{w}t")),
+                    16 => self.told.cell.map(|CellPx { w, h }| format!("\x1b[6;{h};{w}t")),
+                    18 => Some(format!("\x1b[8;{rows};{cols}t")),
                     // The title put aside (the oldest is forgotten past 8), and brought back.
                     // (`22;1` and `23;1` are the icon's name, which is not kept.)
                     22 if self.arg(1, 0) != 1 => {
-                        if self.titles.len() >= 8 {
-                            self.titles.remove(0);
+                        if push_cap(&mut self.titles, 8, self.title.clone()) {
                             self.refuse("more than 8 titles were put aside: the oldest was forgotten");
                         }
-                        self.titles.push(self.title.clone());
+                        None
                     }
                     23 if self.arg(1, 0) != 1 => {
                         self.titles.pop().into_iter().for_each(|title| self.title = title);
+                        None
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    self.respond(&reply);
                 }
             }
             _ => {}
@@ -2824,6 +2769,13 @@ impl Term {
         if self.arg(i, 0) == 0 { default } else { (low + self.arg(i, 0) - 1).min(high) }
     }
 
+    /// Four CSI parameters from `at` as a non-empty `(top..=bottom, left..=right)` rectangle within `rows`/`cols`.
+    fn rect(&self, at: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<((usize, usize), (usize, usize))> {
+        let (t, l) = (self.corner(at, rows, rows.0), self.corner(at + 1, cols, cols.0));
+        let (b, r) = (self.corner(at + 2, rows, rows.1), self.corner(at + 3, cols, cols.1));
+        (t <= b && l <= r).then_some(((t, b), (l, r)))
+    }
+
     /// DEC STD 070's rectangular area operations (5.12.1), by final byte: DECCRA (`v`), DECFRA (`x`), DECERA (`z`),
     /// DECSERA (`{`), DECCARA (`r`) and DECRARA (`t`). The rectangle is its first four parameters (DECFRA's after its
     /// character), as xterm's `xtermParseRect` reads them (screen.c:2633): 0 or none is the first or last row or
@@ -2831,12 +2783,9 @@ impl Term {
     /// function is ignored. The cursor stays, and every row goes on from the one above as it did.
     fn area(&mut self, last: u8) {
         let ((top, bottom), (left, right)) = self.bounds();
-        let at = usize::from(last == b'x');
-        let (t, l) = (self.corner(at, (top, bottom), top), self.corner(at + 1, (left, right), left));
-        let (b, r) = (self.corner(at + 2, (top, bottom), bottom), self.corner(at + 3, (left, right), right));
-        if t > b || l > r {
+        let Some(((t, b), (l, r))) = self.rect(usize::from(last == b'x'), (top, bottom), (left, right)) else {
             return;
-        }
+        };
         self.cluster = None;
         // DECCRA: to Ptd ; Pld, read as the rectangle's corner, as far as the screen or the margins (the page
         // parameters are not read: there is one page, DEC's "last page" for any other).
@@ -2851,14 +2800,13 @@ impl Term {
         // text. In a stream (DECSACE but 2) across rows' ends, a cell never drawn as it was; in a rectangle such a cell
         // is first a drawn blank (xterm's ScrnMarkRectangle, screen.c:2995-3001).
         if matches!(last, b'r' | b't') {
-            let mut ops = [0; 32];
-            ops.iter_mut().zip(self.csi.params.iter().skip(4)).for_each(|(op, param)| *op = param.0);
-            let ops = ops.get(..self.csi.params.len().saturating_sub(4)).unwrap_or(&ops);
+            let (params, len) = (self.csi.params, usize::from(self.csi.len));
+            let ops = params.get(4..len).unwrap_or_default();
             let (cols, stream) = (self.screen.cols(), self.extent != 2);
             let mut mark = |style: &mut Style| {
                 if style.flags & UNDRAWN == 0 || !stream {
                     style.flags &= !UNDRAWN;
-                    ops.iter().for_each(|op| *style = change(*style, *op, last == b't'));
+                    ops.iter().for_each(|(op, _)| *style = change(*style, *op, last == b't'));
                 }
             };
             for y in t..=b {
@@ -2876,13 +2824,12 @@ impl Term {
         // DECFRA: Pch 32 to 126 (through the character set in GL), or from 160 on one a column wide (xterm takes past
         // DEC's 255, charproc.c:5666; a wide one, which no cell holds, is ignored too); DECERA a space.
         let narrow = |c: &char| width(c.encode_utf8(&mut [0; 4])) == 1;
-        let c = match (last, self.arg(0, 0)) {
-            (b'x', n @ (32..=126 | 160..)) => match u32::try_from(n).ok().and_then(char::from_u32).filter(narrow) {
-                Some(c) => c,
-                None => return,
-            },
-            (b'x', _) => return,
-            _ => ' ',
+        let Some(c) = (match (last, self.arg(0, 0)) {
+            (b'x', n @ (32..=126 | 160..)) => u32::try_from(n).ok().and_then(char::from_u32).filter(narrow),
+            (b'x', _) => None,
+            _ => Some(' '),
+        }) else {
+            return;
         };
         let gl = self.screen.cursor.graphics.get(usize::from(self.screen.cursor.shift)) == Some(&true);
         let (c, pen, dec) = (if gl { line_drawing(c) } else { c }, self.pen(), self.guard == Guard::Dec);
@@ -3000,8 +2947,11 @@ impl Term {
     }
 
     fn move_rows(&mut self, n: usize, down: bool) {
-        self.screen.cursor.row = clamp_step(self.screen.cursor.row, n, down, self.margins(), self.screen.rows());
-        self.screen.cursor.wrap = false;
+        self.move_to_row(clamp_step(self.screen.cursor.row, n, down, self.margins(), self.screen.rows()));
+    }
+
+    fn move_to_row(&mut self, row: usize) {
+        (self.screen.cursor.row, self.screen.cursor.wrap) = (row, false);
     }
 
     fn move_cols(&mut self, n: usize, right: bool) {
@@ -3083,7 +3033,7 @@ impl Term {
 
     fn sgr(&mut self) {
         let mut i = 0;
-        while let Some(&(code, _)) = self.csi.params.get(i) {
+        while let Some(&(code, _)) = self.csi.params().get(i) {
             i += 1;
             let style = &mut self.screen.cursor.style;
             match code {
@@ -3093,7 +3043,7 @@ impl Term {
                     // `4:0` is "no underline"; `4:2` to `4:5` (and 21) are double, curly, dotted, dashed; any
                     // other is one plain line.
                     use Underline::*;
-                    let kind = self.csi.params.get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
+                    let kind = self.csi.params().get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
                     let kinds = [None, Some(Single), Some(Double), Some(Curly), Some(Dotted), Some(Dashed)];
                     style.underline = kinds.get(usize::from(kind)).copied().unwrap_or(Some(Single));
                 }
@@ -3115,40 +3065,49 @@ impl Term {
                 49 => style.bg = Color::Default,
                 59 => style.ul = Color::Default,
                 38 | 48 | 58 => {
-                    let (color, used) = self.long_color(i);
+                    let (color, used) = long_color(self.csi.params().get(i..).unwrap_or_default());
                     i += used;
-                    match (code, color) {
-                        (38, Some(color)) => self.screen.cursor.style.fg = color,
-                        (48, Some(color)) => self.screen.cursor.style.bg = color,
-                        (58, Some(color)) => self.screen.cursor.style.ul = color,
-                        _ => {}
+                    if let Some(color) = color {
+                        *match code {
+                            38 => &mut style.fg,
+                            48 => &mut style.bg,
+                            _ => &mut style.ul,
+                        } = color;
                     }
                 }
                 _ => {}
             }
             // Skip what is left of this code's own `:` parameters.
-            while matches!(self.csi.params.get(i), Some(&(_, true))) {
+            while matches!(self.csi.params().get(i), Some(&(_, true))) {
                 i += 1;
             }
         }
     }
+}
 
-    /// The colour after a 38 or 48 at `i`, and how many parameters it used:
-    /// `5;N`, `2;R;G;B`, or the same with `:` (where a colour space may come first).
-    fn long_color(&self, i: usize) -> (Option<Color>, usize) {
-        let parts = self.csi.params.get(i..).unwrap_or_default();
-        let subs = parts.iter().take_while(|p| p.1).count();
-        let parts = if subs == 0 { parts } else { parts.split_at(subs).0 };
-        let value = |k: usize| u8::try_from(parts.get(k)?.0).ok();
-        let rgb = |k: usize| Some(Color::Rgb(value(k)?, value(k + 1)?, value(k + 2)?));
-        // A colour with a part missing or over 255 sets nothing.
-        let (color, used) = match parts.first().map(|p| p.0) {
-            Some(5) => (value(1).map(Color::Indexed), 2usize),
-            Some(2) => (rgb(1 + usize::from(subs >= 5)), 4),
-            _ => (None, 0),
-        };
-        (color, if subs == 0 { used.min(parts.len()) } else { subs })
+/// The colour after a 38, 48 or 58 SGR parameter: `5;N`, `2;R;G;B`, or the `:` form (with optional colour space).
+fn long_color(parts: &[(u16, bool)]) -> (Option<Color>, usize) {
+    let subs = parts.iter().take_while(|p| p.1).count();
+    let parts = if subs == 0 { parts } else { parts.split_at(subs).0 };
+    let value = |k: usize| u8::try_from(parts.get(k)?.0).ok();
+    let rgb = |k: usize| Some(Color::Rgb(value(k)?, value(k + 1)?, value(k + 2)?));
+    // A colour with a part missing or over 255 sets nothing.
+    let (color, used) = match parts.first().map(|p| p.0) {
+        Some(5) => (value(1).map(Color::Indexed), 2usize),
+        Some(2) => (rgb(1 + usize::from(subs >= 5)), 4),
+        _ => (None, 0),
+    };
+    (color, if subs == 0 { used.min(parts.len()) } else { subs })
+}
+
+/// Appends `item` to `list`, dropping the oldest entry if already at `cap`; returns whether one was dropped.
+fn push_cap<T>(list: &mut Vec<T>, cap: usize, item: T) -> bool {
+    let dropped = list.len() >= cap;
+    if dropped {
+        list.remove(0);
     }
+    list.push(item);
+    dropped
 }
 
 /// Each row of a screen, with whether the next goes on from it.
@@ -3183,16 +3142,21 @@ fn reflow<'a>(
             lines.push((Vec::new(), blank, row.continues(), &[]));
         }
         let goes_on = old.peek().is_some_and(|(_, next)| next.continues()) && !keep.contains(&y);
-        let (text, cells) = (row.text(true).len(), row.cells());
+        let (text, cells, width) = (row.len() - usize::from(row.gap()), row.cells(), row.len());
         // (What is cut off a line's end is what is the same as the fill, and nothing else.)
-        let end = cells.last().map_or(blank, |last| Cell::blank(last.style));
-        let last = |same: fn(&Cell, &Cell) -> bool| cells.iter().rposition(|cell| !same(cell, &end));
+        let end = row.raw(width.wrapping_sub(1)).map_or(blank, |last| Cell::blank(last.style));
+        let last = |same: fn(&Cell, &Cell) -> bool| {
+            if !same(&blank, &end) && cells.len() < width {
+                return Some(width - 1);
+            }
+            cells.iter().rposition(|cell| !same(cell, &end))
+        };
         let [mut used, drawn] = match goes_on {
             true => [text, text],
             false => [last(|a, b| a.drawn() == b.drawn()), last(Cell::eq)].map(|last| last.map_or(0, |last| last + 1)),
         };
         if places.first().is_some_and(|cursor| cursor.0 == y) && !goes_on {
-            used = used.max(places.first().map_or(0, |cursor| cursor.1).min(cells.len()));
+            used = used.max(places.first().map_or(0, |cursor| cursor.1).min(width));
         }
         if keep.contains(&y) {
             // Cut, never inside a wide character.
@@ -3201,9 +3165,9 @@ fn reflow<'a>(
         let number = lines.len().saturating_sub(1);
         let Some((line, fill, _, tail)) = lines.last_mut() else { continue };
         origin.push((number, line.len()));
-        line.extend(cells.iter().take(used).enumerate().map(|(x, cell)| (row, *cell, (y, x))));
-        *fill = if used < cells.len() { end } else { blank };
-        *tail = cells.get(used..drawn).filter(|_| !keep.contains(&y)).unwrap_or_default();
+        line.extend((0..used).map(|x| (row, cells.get(x).copied().unwrap_or(blank), (y, x))));
+        *fill = if used < width { end } else { blank };
+        *tail = cells.get(used..drawn.min(cells.len())).filter(|_| !keep.contains(&y)).unwrap_or_default();
     }
     // The new rows, and for each the line it is part of and where in it the row starts; and
     // the places of the cells whose text grew or shrank in its new row, and by how many bytes;

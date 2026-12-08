@@ -75,6 +75,12 @@ pub struct Joiner {
 impl Joiner {
     /// Whether `c` belongs to the cluster of the characters given before it.
     pub fn joins(&mut self, c: char) -> bool {
+        self.step(c).0
+    }
+
+    /// Advances the grapheme cluster state by `c`, returning `(joins_previous, single_char_width)`
+    /// from one Unicode table lookup.
+    pub(crate) fn step(&mut self, c: char) -> (bool, usize) {
         let class = class(c);
         let (kind, conjunct) = (class & KIND, class & CONJUNCT);
         let joins = self.before.is_some_and(|before| match (before & KIND, kind) {
@@ -102,7 +108,12 @@ impl Joiner {
             _ => Chain::None,
         };
         self.before = Some(class);
-        joins
+        (joins, single_width(class))
+    }
+
+    /// Whether a printable ASCII byte (`0x20..=0x7e`) could join the previous character (only `PREPEND` does).
+    pub(crate) fn joins_ascii(self) -> bool {
+        self.before.is_some_and(|before| before & KIND == PREPEND)
     }
 
     /// Takes in the character `text`, printed after those given before: whether it would join them, and so is to be
@@ -125,6 +136,15 @@ fn columns(class: u16) -> usize {
     usize::from(class / COLUMN)
 }
 
+/// Display width of a standalone character of `class` (0 for controls and zero-width extenders/joiners).
+fn single_width(class: u16) -> usize {
+    if matches!(class & KIND, CR | LF | CONTROL) || (matches!(class & KIND, EXTEND | JOINER) && columns(class) == 0) {
+        0
+    } else {
+        columns(class).clamp(1, 2)
+    }
+}
+
 /// The columns of a cluster: those of its characters added up, two at most, and two if U+FE0F
 /// asks an emoji for its picture. None if it starts with what cannot start one on a screen.
 pub fn width(cluster: &str) -> usize {
@@ -135,7 +155,7 @@ pub fn width(cluster: &str) -> usize {
     }
     let mut rest = cluster.chars();
     let Some(first) = rest.next().map(class) else { return 0 };
-    if matches!(first & KIND, CR | LF | CONTROL) || (matches!(first & KIND, EXTEND | JOINER) && columns(first) == 0) {
+    if single_width(first) == 0 {
         0
     } else if first & EMOJI != 0 && rest.clone().any(|c| c == '\u{fe0f}') {
         2

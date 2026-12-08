@@ -53,7 +53,7 @@ pub fn render(term: &Term, which: Which) -> Option<Files> {
 /// A screen's plain text alone, as `render` gives it in `Files::screen`: the main one's, or the alternate
 /// one's while a program has it.
 pub fn text(term: &Term, which: Which) -> Option<String> {
-    Some(lines(grid(term, which)?, |row, goes_on, out| row_text(row, row.text(goes_on), goes_on, out)))
+    Some(lines(grid(term, which)?, row_text))
 }
 
 /// The rows of the main screen, or of the alternate one while a program has it.
@@ -104,12 +104,13 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
         // A row's links are kept if each is ended before the next opens and in its row, and they are
         // within its bound (the terminal reads their targets as it reads a program's), else dropped.
-        let text = match read_row(line, true) {
-            (text, true) => text,
-            _ => read_row(line, false).0,
-        };
         bytes.clear();
-        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\{text}", row + 1);
+        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\", row + 1);
+        let start = bytes.len();
+        if !read_row(line, true, &mut bytes) {
+            bytes.truncate(start);
+            read_row(line, false, &mut bytes);
+        }
         let _ = write!(bytes, "\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols());
         term.feed(bytes.as_bytes());
     }
@@ -120,12 +121,11 @@ pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
     term.screen
 }
 
-/// A row of `screen.styled` as text for a terminal to read, and whether its links are as the holder writes
-/// them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. The rows are text, colours
-/// and (`links`, else dropped) links: anything else in a file of someone's own making is shown as `?`.
-fn read_row(line: &str, links: bool) -> (String, bool) {
-    let (mut text, mut open, mut canonical, mut markup) = (String::with_capacity(line.len()), false, true, 0);
-    let (mut rest, mut previous, mut has_text) = (line, "", false);
+/// Writes a row of `screen.styled` into `out` for a terminal to read, returning whether its links are as the holder
+/// writes them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. Anything other than text,
+/// colours and (`links`, else dropped) links becomes `?`.
+fn read_row(mut rest: &str, links: bool, out: &mut String) -> bool {
+    let (mut open, mut canonical, mut markup, mut previous, mut has_text) = (false, true, 0, "", false);
     while let Some(at) = rest.find(|c: char| c.is_control()) {
         let (before, after) = rest.split_at(at);
         let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
@@ -145,20 +145,19 @@ fn read_row(line: &str, links: bool) -> (String, bool) {
             if !uri.is_empty() {
                 previous = uri;
             }
-            has_text = false;
-            (open, markup) = (!uri.is_empty(), markup + uri.len() + 7);
+            (has_text, open, markup) = (false, !uri.is_empty(), markup + uri.len() + 7);
         } else if after.starts_with("\x1b]8") {
             canonical = false;
         }
         let link = link.map(|uri| uri.len() + 7);
         let kept = colour.or(link.filter(|_| links));
-        text.push_str(before);
-        text.push_str(kept.and_then(|length| after.get(..length)).unwrap_or(if link.is_some() { "" } else { "?" }));
+        out.push_str(before);
+        out.push_str(kept.and_then(|length| after.get(..length)).unwrap_or(if link.is_some() { "" } else { "?" }));
         let length = colour.or(link).or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
         rest = after.get(length..).unwrap_or_default();
     }
-    text.push_str(rest);
-    (text, canonical && !open && markup <= LINKS_ROW_MAX)
+    out.push_str(rest);
+    canonical && !open && markup <= LINKS_ROW_MAX
 }
 
 impl Modes {
@@ -298,11 +297,18 @@ pub fn marks(term: &Term) -> String {
     out
 }
 
-/// The text of `cells`, cells of `row` (`Row::text`): a wrapped row keeps its trailing spaces.
-pub(crate) fn row_text(row: &Row, cells: &[Cell], goes_on: bool, out: &mut String) {
-    let used =
-        if goes_on { cells.len() } else { cells.iter().rposition(|cell| !cell.is_space()).map_or(0, |last| last + 1) };
-    row.push_text(cells.get(..used).unwrap_or_default(), out);
+/// The text of `row`: a wrapped row keeps its trailing spaces (excluding a trailing gap).
+pub(crate) fn row_text(row: &Row, goes_on: bool, out: &mut String) {
+    let cells = row.cells();
+    let limit = row.len() - usize::from(goes_on && row.gap());
+    let stored = cells.get(..limit.min(cells.len())).unwrap_or_default();
+    if goes_on {
+        row.push_text(stored, out);
+        out.extend(core::iter::repeat_n(' ', limit.saturating_sub(stored.len())));
+    } else {
+        let used = stored.iter().rposition(|cell| !cell.is_space()).map_or(0, |last| last + 1);
+        row.push_text(stored.get(..used).unwrap_or_default(), out);
+    }
 }
 
 /// The rows of a screen, each on a line as `row` writes it (with whether the next goes on from it).
@@ -340,17 +346,20 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     let look = |cell: &Cell| {
         let Style { fg, bg, ul, .. } = cell.style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
+        let cell = if cell.is_gap() { Cell::space(cell.style) } else { *cell };
         cell.with_style(Style { fg, bg, ul, ..cell.style.visual() })
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
-    let gap = cells.last().filter(|_| goes_on && row.gap());
-    let used = match goes_on {
-        true => cells.len() - usize::from(gap.is_some()),
-        false => cells.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
+    let gap = row.len().checked_sub(1).and_then(|last| cells.get(last)).filter(|c| goes_on && c.is_gap());
+    let custom_bg = own(Color::Default, Some(Slot::Background)) != Color::Default;
+    let used = match (goes_on, custom_bg) {
+        (true, _) => row.len() - usize::from(gap.is_some()),
+        (false, true) => row.len(),
+        (false, false) => cells.iter().rposition(|c| look(c) != blank).map_or(0, |last| last + 1),
     };
     let gap = gap.filter(|cell| look(cell) != blank);
     let (mut style, mut link, mut markup) = (plain, 0, 0);
-    let cells = cells.iter().take(used).map(|cell| (cell, false)).chain(gap.map(|gap| (gap, true)));
+    let cells = (0..used).map(|x| (cells.get(x).unwrap_or(&Cell::DEFAULT), false)).chain(gap.map(|gap| (gap, true)));
     for (cell, gap) in cells.filter(|(cell, _)| !cell.is_tail()) {
         let (now, id) = (look(cell).style, cell.link);
         if id != link {

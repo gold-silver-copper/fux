@@ -86,11 +86,7 @@ fn lib() -> Result<(), String> {
     if fs::symlink_metadata(&installed).is_err() {
         DirBuilder::new().mode(0o700).recursive(true).create(&lib).map_err(|e| fail(&lib, e))?;
         let staged = unique(&lib, &format!(".{version}.")).map_err(|e| fail(&lib, e))?;
-        let write = |(name, script): &(&str, &[u8])| {
-            let file = staged.join(name);
-            fs::OpenOptions::new().write(true).create_new(true).open(&file)?.write_all(script)?;
-            fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        };
+        let write = |(name, script): &(&str, &[u8])| write_new_mode(&staged.join(name), script, 0o755);
         let written = LIB.iter().try_for_each(write).and_then(|()| fs::rename(&staged, &installed));
         if written.is_err() {
             let _ = fs::remove_dir_all(&staged);
@@ -168,6 +164,11 @@ pub fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
+/// Drops control characters and caps length at `max` characters (for status messages and titles).
+pub(crate) fn clean(text: &str, max: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
 /// What tells one writing of a file from the next: its number, its time and its length.
 pub type Meta = (u64, i64, i64, u64);
 
@@ -177,14 +178,15 @@ pub fn stamp(file: fs::Metadata) -> Meta {
     (file.ino(), file.mtime(), file.mtime_nsec(), file.len())
 }
 
-/// Replaces a file in one step, so a reader sees the old one or the new one. The new one is put
-/// together beside it, under `staging`'s name for it, and does not stay there when it cannot be
-/// given its name. For a name that one writer writes: two at once would put theirs together under
-/// the one name (a holder is alone in its pane by its lock; a layout is written under its
-/// workspace's).
+/// Replaces a file in one step with mode `0o600` (`replace_mode`), so a reader sees the old one or the new one.
 pub fn replace(name: impl AsRef<Path>, content: &[u8]) -> std::io::Result<()> {
-    let new = staging(name.as_ref());
-    let replaced = write_new(&new, content).and_then(|()| fs::rename(&new, name));
+    replace_mode(name.as_ref(), content, 0o600)
+}
+
+/// Replaces `name` atomically with `content` and Unix permission `mode`, cleaning up the staging file on error.
+pub(crate) fn replace_mode(name: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    let new = staging(name);
+    let replaced = write_new_mode(&new, content, mode).and_then(|()| fs::rename(&new, name));
     replaced.inspect_err(|_| _ = fs::remove_file(&new))
 }
 
@@ -198,12 +200,14 @@ pub fn staging(name: &Path) -> PathBuf {
     name.with_file_name(new)
 }
 
-/// Writes a file that is made for it: what had the name goes first, and the file is made only if
-/// nothing has the name then. So a link of that name is not written through (to make a file anew
-/// is never to follow a link), nor is a FIFO there waited at.
+/// Writes a file anew (mode `0o600`): any existing entry goes first so links are never followed and FIFOs never block.
 pub fn write_new(name: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_new_mode(name, content, 0o600)
+}
+
+fn write_new_mode(name: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
     let _ = fs::remove_file(name);
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(name)?.write_all(content)
+    fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(name)?.write_all(content)
 }
 
 /// A line on standard output. A reader that has left is no reason for a word; any other failure is.
