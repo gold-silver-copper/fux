@@ -36,6 +36,7 @@ const LINKER: u16 = 0x20;
 const PICTURE: u16 = 0x40;
 const EMOJI: u16 = 0x80;
 const COLUMN: u16 = 0x100;
+const SPECIAL: u16 = KIND | CONJUNCT | PICTURE | EMOJI;
 
 fn class(c: char) -> u16 {
     match c as u32 {
@@ -90,6 +91,12 @@ impl Joiner {
     /// from one Unicode table lookup.
     pub(crate) fn step(&mut self, c: char) -> (bool, usize) {
         let class = class(c);
+        // Plain non-combining codepoints (CJK, Latin, Cyrillic, symbols) can only join after PREPEND.
+        if class & SPECIAL == 0 && self.before.is_none_or(|before| before & KIND != PREPEND) {
+            self.before = Some(class);
+            self.chain = Chain::None;
+            return (false, usize::from(class >> 8));
+        }
         let (kind, conjunct) = (class & KIND, class & CONJUNCT);
         let joins = self.before.is_some_and(|before| match (before & KIND, kind) {
             (CR, LF) => true,

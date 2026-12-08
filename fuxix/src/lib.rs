@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -46,12 +46,27 @@ mod os {
     pub type Mode = u32;
     #[cfg(all(target_os = "android", target_pointer_width = "32"))]
     pub type Mode = u16;
+    pub const IN_NONBLOCK: c_int = 0o4000;
+    pub const IN_CLOEXEC: c_int = 0o2000000;
+    // IN_MOVED_TO | IN_CREATE | IN_DELETE: wakes on atomic rename of `generation` or FIFO removal.
+    pub const IN_DIR: u32 = 0x80 | 0x100 | 0x200;
+    unsafe extern "C" {
+        pub fn inotify_init1(flags: c_int) -> c_int;
+        pub fn inotify_add_watch(fd: c_int, pathname: *const std::ffi::c_char, mask: u32) -> c_int;
+        pub fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    }
 }
 #[cfg(target_os = "macos")]
 mod os {
-    use std::ffi::{c_int, c_uint, c_ulong};
+    use std::ffi::{c_int, c_uint, c_ulong, c_void};
     pub const O_NONBLOCK: c_int = 0x0004;
     pub const O_NOFOLLOW: c_int = 0x0100;
+    pub const O_EVTONLY: c_int = 0x8000;
+    pub const F_SETFD: c_int = 2;
+    pub const FD_CLOEXEC: c_int = 1;
+    pub const EVFILT_VNODE: i16 = -4;
+    pub const EV_ADD_CLEAR: u16 = 0x0001 | 0x0020;
+    pub const NOTE_DIR: u32 = 0x1 | 0x2 | 0x20;
     pub const SIGCHLD: c_int = 20;
     pub const TIOCSCTTY: Request = 0x2000_7461;
     pub const TIOCGWINSZ: Request = 0x4008_7468;
@@ -59,6 +74,32 @@ mod os {
     pub type Request = c_ulong;
     pub type Nfds = c_uint;
     pub type Mode = u16;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Kevent {
+        pub ident: usize,
+        pub filter: i16,
+        pub flags: u16,
+        pub fflags: u32,
+        pub data: isize,
+        pub udata: *mut c_void,
+    }
+    #[repr(C)]
+    pub struct Timespec {
+        pub tv_sec: i64,
+        pub tv_nsec: i64,
+    }
+    unsafe extern "C" {
+        pub fn kqueue() -> c_int;
+        pub fn kevent(
+            kq: c_int,
+            changelist: *const Kevent,
+            nchanges: c_int,
+            eventlist: *mut Kevent,
+            nevents: c_int,
+            timeout: *const Timespec,
+        ) -> c_int;
+    }
 }
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
@@ -287,4 +328,73 @@ pub fn raw_mode(tty: File, leaving: &'static [u8]) -> io::Result<Raw> {
 fn set_mode(tty: &File, termios: &Termios) -> io::Result<()> {
     // SAFETY: tcsetattr reads one termios that tcgetattr filled. 0 is TCSANOW.
     check(unsafe { tcsetattr(tty.as_raw_fd(), 0, termios) }).map(drop)
+}
+
+/// Watches one directory for entries created, removed, or atomically renamed into it
+/// (e.g. a pane's `generation` file), exposing a pollable descriptor for `wait`.
+pub struct Watch {
+    fd: OwnedFd,
+    #[cfg(target_os = "macos")]
+    _dir: File,
+}
+
+impl Watch {
+    /// Starts watching directory `path`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn dir(path: impl AsRef<Path>) -> io::Result<Watch> {
+        // SAFETY: inotify_init1 takes only flag bits and returns a fresh fd or -1.
+        let raw = check(unsafe { os::inotify_init1(os::IN_NONBLOCK | os::IN_CLOEXEC) })?;
+        // SAFETY: raw is a fresh open descriptor owned exclusively by this Watch.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let name = CString::new(path.as_ref().as_os_str().as_bytes())?;
+        // SAFETY: fd is an open inotify descriptor and name is a valid NUL-terminated path.
+        check(unsafe { os::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), os::IN_DIR) })?;
+        Ok(Watch { fd })
+    }
+
+    /// Starts watching directory `path`.
+    #[cfg(target_os = "macos")]
+    pub fn dir(path: impl AsRef<Path>) -> io::Result<Watch> {
+        let dir = OpenOptions::new().read(true).custom_flags(os::O_EVTONLY | os::O_NONBLOCK).open(path)?;
+        // SAFETY: kqueue takes no arguments and returns a fresh fd or -1.
+        let raw = check(unsafe { os::kqueue() })?;
+        // SAFETY: raw is a fresh open descriptor owned exclusively by this Watch.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: fcntl on an owned fd with an integer flag.
+        check(unsafe { fcntl(fd.as_raw_fd(), os::F_SETFD, os::FD_CLOEXEC) })?;
+        let ident = usize::try_from(dir.as_raw_fd()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let change = os::Kevent {
+            ident,
+            filter: os::EVFILT_VNODE,
+            flags: os::EV_ADD_CLEAR,
+            fflags: os::NOTE_DIR,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: fd is an open kqueue descriptor and change points to one valid Kevent.
+        check(unsafe { os::kevent(fd.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) })?;
+        Ok(Watch { fd, _dir: dir })
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Drains all queued directory-change notifications without blocking.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn drain(&self) {
+        let mut buf = [0u8; 512];
+        // SAFETY: fd is an open non-blocking inotify descriptor and buf is valid for buf.len() bytes.
+        while unsafe { os::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+
+    /// Drains all queued directory-change notifications without blocking.
+    #[cfg(target_os = "macos")]
+    pub fn drain(&self) {
+        let zero_ev = os::Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        let mut out = [zero_ev; 8];
+        let zero = os::Timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: fd is an open kqueue descriptor, out holds 8 Kevents, and zero is a valid Timespec.
+        while unsafe { os::kevent(self.fd.as_raw_fd(), std::ptr::null(), 0, out.as_mut_ptr(), 8, &zero) } > 0 {}
+    }
 }

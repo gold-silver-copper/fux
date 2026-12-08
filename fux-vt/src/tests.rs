@@ -2925,3 +2925,33 @@ fn sixel_pictures_scroll_uncover_reflow_and_respect_caps() {
     cap.feed(b"\x1bP0;1q\"1;1;6000;20#0~\x1b\\");
     assert!(cap.take(0).refused.iter().any(|r| r.contains("500 cells")));
 }
+
+#[test]
+fn utf8_fast_path_matches_bytewise_on_clusters_widening_overwrites_and_errors() {
+    let inputs: &[&[u8]] = &[
+        // Mixed CJK, combining marks, skin tone, regional flag, Indic conjunct, VS16, ASCII, C1, REP
+        "界全角éñandú e\u{301}👍👍🏽🇺🇸Жष्\u{2764}\u{fe0f}a \u{0085}\u{009b}x\x1b[2b\r\n".as_bytes(),
+        // Right-edge flag & VS16 widening (must roll back overwritten cell and wrap whole)
+        "abcdefg🇺🇸\r\nabcdefg\u{2764}\u{fe0f}\r\nabcdefge\u{301}Z".as_bytes(),
+        // Overwriting pre-filled wide chars with narrow/wide/widening clusters
+        "界界界界\x1b[1;2H🇺🇸\x1b[1;1He\u{301}\x1b[1;4H👍🏽".as_bytes(),
+        // Invalid UTF-8 bytes & truncated sequences interspersed with valid UTF-8
+        b"\xe7\x95\x8c\xff\xc0\xaf\xe0\x80\x80\xf4\x90\x80\x80e\xcc\x81\xed\xa0\x80ok",
+    ];
+    for &(cols, rows) in &[(8, 4), (11, 4), (20, 4)] {
+        for &stream in inputs {
+            for &chunk in &[stream.len(), 3, 7] {
+                let (mut fast, mut slow) = (Term::new(cols, rows), Term::new(cols, rows));
+                slow.bytewise = true;
+                for part in stream.chunks(chunk.max(1)) {
+                    fast.feed(part);
+                    slow.feed(part);
+                }
+                let a = files::render(&fast, Which::Main).unwrap();
+                let b = files::render(&slow, Which::Main).unwrap();
+                assert_eq!((a.screen, a.styled, a.cursor, a.lines), (b.screen, b.styled, b.cursor, b.lines));
+                assert_eq!(fast.take(0).history, slow.take(0).history);
+            }
+        }
+    }
+}

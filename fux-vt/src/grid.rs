@@ -580,7 +580,7 @@ impl Grid {
         high.iter().chain(low.iter())
     }
 
-    fn get_mut(&mut self, row: usize) -> Option<&mut Row> {
+    pub(crate) fn get_mut(&mut self, row: usize) -> Option<&mut Row> {
         let i = self.idx(row)?;
         self.rows.get_mut(i)
     }
@@ -694,21 +694,6 @@ impl Grid {
     /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there.
     pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
         self.get_mut(row).is_some_and(|row| row.put(col, text, wide, pen))
-    }
-
-    /// Writes a single pre-encoded UTF-8 character at `(row, col)` (`Row::put_char`).
-    pub fn put_char(&mut self, row: usize, col: usize, bytes: [u8; 4], wide: bool, pen: (Style, u16)) {
-        if let Some(row) = self.get_mut(row) {
-            row.put_char(col, bytes, wide, pen);
-        }
-    }
-
-    /// Writes the printable ASCII `bytes` in `style` and link `link` from `col` of row `row` on, one character a
-    /// cell (`Row::put` of each), if they fit there.
-    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], pen: (Style, u16)) {
-        if let Some(row) = self.get_mut(row) {
-            row.put_ascii(col, bytes, pen);
-        }
     }
 
     pub fn set_continues(&mut self, row: usize, continues: bool) {

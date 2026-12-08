@@ -223,30 +223,34 @@ about a minute and a half on two cores, and leaves nothing behind:
 
     cargo build --release && tools/perf.py target/release/fux
 
-One run of 2026-11-20, at 5a5cdbea8, on the machine this was written on (Linux, arm64,
-two cores of twelve, tmux 3.8): the median of each (least to most), before the changes it was written
-for (at 21cf936b4) and after them. fux has changed since: the script gives today's.
+One run of 2026-12-08 on Linux x86_64 (Intel Core i5-9600K @ 3.70 GHz, two cores of six,
+tmux 3.7c): the median of each (least to most).
 
-| | fux before | fux after | tmux |
-|---|---|---|---|
-| `seq 1 2000000`, until its end is on the screen | 4.37 s (4.37 to 4.41) | 1.44 s (1.43 to 1.44) | 0.99 s (0.99 to 1.00) |
-| A key until its echo, typed slowly | 9.5 ms (5.6 to 13.2) | 4.1 ms (1.8 to 5.4) | 0.13 ms (0.03 to 0.32) |
-| A key until its echo, typed fast (10 ms apart) | 20.1 ms (6.3 to 33.5) | 5.2 ms (2.1 to 6.5) | 0.11 ms (0.02 to 0.25) |
-| At rest: the viewer (tmux: the client) | 3.2% of a core (2.6 to 4.3) | 0.12% (0.12 to 0.13) | 0% |
-| At rest: the holder (tmux: the server) | 0.001% of a core | 0.001% | 0% (0 to 0.04) |
-| All 200x60 cells repainted: frames the program wrote | 704 a second (702 to 707) | 702 a second (698 to 703) | 948 a second (947 to 962) |
-| Meanwhile: the viewer (tmux: the client) | 27% of a core (25 to 29) | 13% (13 to 13) | 0% |
-| Meanwhile: the holder (tmux: the server) | 55% of a core (52 to 57) | 54% (54 to 55) | 98% |
-| Read at 100 KiB a second: a key until the program reads it | 52 ms (0.2 to 264) | 0.17 ms (0.05 to 3.4) | 0.11 ms (0.07 to 1.8) |
+| | fux | tmux |
+|---|---|---|
+| `seq 1 2000000`, until its end is on the screen | 1.09 s (1.08 to 1.12) | 1.07 s (1.04 to 1.46) |
+| A key until its echo, typed slowly (50 to 90 ms apart) | 0.75 ms (0.64 to 0.85) | 0.27 ms (0.13 to 0.56) |
+| A key until its echo, typed fast (10 ms apart) | 0.73 ms (0.64 to 0.82) | 0.23 ms (0.07 to 1.70) |
+| At rest: the viewer (tmux: the client) | 0.06% of a core (0.06 to 0.07) | 0% |
+| At rest: the holder (tmux: the server) | 0.0007% of a core | 0% (0 to 0.02) |
+| All 200x60 cells repainted: frames the program wrote | 703 a second (702 to 705) | 674 a second (664 to 675) |
+| Meanwhile: the viewer (tmux: the client) | 3.5% of a core (3.5 to 3.5) | 0% |
+| Meanwhile: the holder (tmux: the server) | 12.5% of a core (12.5 to 12.6) | 98.3% (97.1 to 98.5) |
+| Read at 100 KiB a second: a key until the program reads it | 0.16 ms (0.11 to 0.21) | 0.15 ms (0.12 to 0.24) |
 
-(The middle and right columns are that run; the left column is the same steps on the
-binary built at 21cf936b4. CPU is the time the scheduler says all of a process's threads
-ran, from `/proc/PID/task/*/schedstat` (the script takes `ps`'s where there is none); the
-left column's is that of each process's first thread, which in that binary did all
-the work. tmux's server writes to the terminal itself, so its client does nothing; and
-fux's holder reads only so much between two screens (Bounds), which is what bounds
-the frames a program can write. From run to run the key rows move by a millisecond and the flood by a few
-hundredths of a second.)
+(CPU is the time the scheduler says all of a process's threads ran, from `/proc/PID/task/*/schedstat`,
+or `ps` where there is none. tmux's server writes to the terminal itself, so its client does nothing;
+and fux's holder reads only so much between two screens (Bounds), which is what bounds the frames a
+program can write.)
+
+On `fux-vt` alone (50x200 screen, 4 KiB chunks, 7 synthetic workloads plus 113 real-program corpus
+recordings, pinned to one core on Intel Xeon Cascade Lake @ 3.10 GHz, `--release`), geometric-mean
+throughput beside six other in-process VT engines (MB/s, median of 3):
+
+| Mode | `fux-vt` | `ghostty` | `alacritty` | `vt100` | `avt` | `wezterm` | `libvterm` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 history (equal retention) | **134.1** | 91.4 | 88.7 | 63.0 | 56.1 | 26.3 | 15.3 |
+| 10,000 rows (plain text / styled rows) | **112.1** / **103.9** | 47.1 | 64.5 | 51.7 | 46.3 | 23.1 | 14.9 |
 
 A pane's program runs with `TERM=xterm-256color`, `TERM_PROGRAM=fux`,
 `TERM_PROGRAM_VERSION` and `COLORTERM=truecolor`, in

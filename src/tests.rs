@@ -464,33 +464,43 @@ fn a_run_is_its_file_to_the_byte_or_none() {
 
 #[test]
 fn a_round_of_writing_comes_40_times_a_second_under_output_and_up_to_125_times_when_it_trickles() {
-    use crate::holder::round_due;
+    use crate::holder::{Dirty, round_due};
     use std::time::{Duration, Instant};
     let (t, ms) = (Instant::now(), Duration::from_millis);
     let at = |n: u64| t + Duration::from_micros(n * 100);
-    // The last round was at `t`; what is not written began at 0.1 ms. Nothing unwritten, no round.
-    assert_eq!(round_due(at(100), None, t, t, 1, false), None);
+    // Nothing unwritten, no round.
+    assert_eq!(round_due(at(100), Dirty::Clean, t, 1, false), None);
+    // Prompt interactive echo publishes immediately while budget remains, unless drawing (mode 2026).
+    assert_eq!(round_due(at(10), Dirty::Prompt(at(10)), t, 1, false), Some(Duration::ZERO));
+    assert_eq!(round_due(at(100), Dirty::Prompt(at(1)), t, 0, false), Some(ms(15)));
+    assert_eq!(round_due(at(1000), Dirty::Prompt(at(10)), at(900), 1, true), Some(ms(401)));
     // A budget spent: 25 ms after the last round, whenever it was heard. Output still coming: it is
     // waited for to go quiet a millisecond, but not past those 25 ms.
-    assert_eq!(round_due(at(100), Some(at(1)), t, at(2), 0, false), Some(ms(15)));
-    assert_eq!(round_due(at(100), Some(at(1)), t, at(100), 1, false), Some(ms(1)));
-    assert_eq!(round_due(at(245), Some(at(1)), t, at(245), 1, false), Some(Duration::from_micros(500)));
+    assert_eq!(round_due(at(100), Dirty::Active { first: at(1), heard: at(2) }, t, 0, false), Some(ms(15)));
+    assert_eq!(round_due(at(100), Dirty::Active { first: at(1), heard: at(100) }, t, 1, false), Some(ms(1)));
+    assert_eq!(
+        round_due(at(245), Dirty::Active { first: at(1), heard: at(245) }, t, 1, false),
+        Some(Duration::from_micros(500))
+    );
     // Gone quiet: 8 ms after the last round at the soonest, and at once from then.
-    assert_eq!(round_due(at(30), Some(at(1)), t, at(1), 1, false), Some(ms(5)));
-    assert_eq!(round_due(at(85), Some(at(1)), t, at(75), 1, false), Some(Duration::ZERO));
+    assert_eq!(round_due(at(30), Dirty::Active { first: at(1), heard: at(1) }, t, 1, false), Some(ms(5)));
+    assert_eq!(round_due(at(85), Dirty::Active { first: at(1), heard: at(75) }, t, 1, false), Some(Duration::ZERO));
     // Drawing: half a second after what is not written began, however it was heard or written,
     // also when the read budget between screens is spent.
-    assert_eq!(round_due(at(1000), Some(at(10)), at(900), at(1000), 1, true), Some(ms(401)));
-    assert_eq!(round_due(at(1000), Some(at(100)), at(900), at(1000), 0, true), Some(ms(410)));
-    assert_eq!(round_due(at(5010), Some(at(10)), at(900), at(5010), 0, true), Some(Duration::ZERO));
+    assert_eq!(round_due(at(1000), Dirty::Active { first: at(10), heard: at(1000) }, at(900), 1, true), Some(ms(401)));
+    assert_eq!(round_due(at(1000), Dirty::Active { first: at(100), heard: at(1000) }, at(900), 0, true), Some(ms(410)));
+    assert_eq!(
+        round_due(at(5010), Dirty::Active { first: at(10), heard: at(5010) }, at(900), 0, true),
+        Some(Duration::ZERO)
+    );
 }
 
 #[test]
 fn the_holders_loop_looks_every_2_s_refills_25_ms_after_the_last_fill_and_writes_rounds_when_due() {
-    use crate::holder::{Pace, Tick};
+    use crate::holder::{Dirty, Pace, Tick};
     use std::time::{Duration, Instant};
     let (t, ms) = (Instant::now(), Duration::from_millis);
-    let (mut pace, at) = (Pace::new([t; 4]), |n: u64| t + ms(n));
+    let (mut pace, at) = (Pace::new([t; 3]), |n: u64| t + ms(n));
     let whole = pace.budget;
     // Nothing to do: a wait for the look, 2 s on; then the look, and the next 2 s on.
     assert_eq!(pace.next(at(0), false), Tick::Wait(2000));
@@ -502,16 +512,30 @@ fn the_holders_loop_looks_every_2_s_refills_25_ms_after_the_last_fill_and_writes
     assert_eq!((pace.next(at(2010), false), pace.budget), (Tick::Wait(15), 0));
     assert_eq!((pace.next(at(2025), false), pace.budget), (Tick::Wait(0), whole));
     // A change is written 25 ms after the last round (at once, past that), or 8 ms once the program went quiet.
-    pace.dirty = Some(at(2030));
+    pace.mark_dirty(at(2030));
     assert_eq!(pace.next(at(2030), false), Tick::Round);
     pace.published(at(2030));
-    (pace.dirty, pace.heard, pace.budget) = (Some(at(2031)), at(2031), 1);
+    (pace.dirty, pace.budget) = (Dirty::Active { first: at(2031), heard: at(2031) }, 1);
     assert_eq!((pace.next(at(2031), false), pace.next(at(2038), false)), (Tick::Wait(7), Tick::Round));
-    // Written, nothing is due but the look; a program that draws is shown half a second after a change.
+    // Small interactive echo right after typing publishes immediately; follow-up output after that
+    // publish (and pastes or large writes) coalesces normally.
     pace.published(at(2038));
-    assert_eq!((pace.next(at(2038), false), pace.budget), (Tick::Wait(1962), whole));
-    pace.dirty = Some(at(2040));
-    assert_eq!((pace.next(at(2040), true), pace.next(at(2540), true)), (Tick::Wait(500), Tick::Round));
+    pace.on_input(at(2039), 1);
+    pace.on_output(at(2039), 1);
+    assert_eq!(pace.next(at(2039), false), Tick::Round);
+    assert_eq!(pace.next(at(2039), true), Tick::Wait(500));
+    pace.published(at(2039));
+    pace.on_output(at(2040), 16);
+    assert_eq!(pace.next(at(2040), false), Tick::Wait(7));
+    pace.published(at(2040));
+    pace.on_input(at(2041), 4096);
+    pace.on_output(at(2041), 16);
+    assert_eq!(pace.next(at(2041), false), Tick::Wait(7));
+    // Written, nothing is due but the look; a program that draws is shown half a second after a change.
+    pace.published(at(2041));
+    assert_eq!((pace.next(at(2041), false), pace.budget), (Tick::Wait(1959), whole));
+    pace.mark_dirty(at(2042));
+    assert_eq!((pace.next(at(2042), true), pace.next(at(2542), true)), (Tick::Wait(500), Tick::Round));
 }
 
 /// A pane's directory as a map, where `fail` in 1000 writes fail (a history append or `alt` removal part way), and
