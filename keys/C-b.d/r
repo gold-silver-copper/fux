@@ -7,13 +7,13 @@ use Fcntl qw(O_WRONLY O_NONBLOCK);
 
 my ($cols, $rows) = @ENV{qw(COLUMNS LINES)};
 if (!defined($cols) || !defined($rows) || grep { !/\A[1-9][0-9]{0,2}\z/ || $_ > 500 } ($cols, $rows)) {
-    print "the viewer has no size\n";
+    print STDERR "the viewer has no size\n";
     exit 1;
 }
 my $line = "resize $cols $rows\n";
 my $ctl;
 if (!-p "pane/ctl" || !sysopen($ctl, "pane/ctl", O_WRONLY | O_NONBLOCK)
     || (syswrite($ctl, $line) // 0) != length($line)) {
-    print "could not resize the selected tab\n";
+    print STDERR "could not resize the selected tab\n";
     exit 1;
 }

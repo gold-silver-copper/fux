@@ -488,7 +488,7 @@ and a file there is not written.
 
 The viewer looks at the `notice` of every tab, four times a second. A new one is passed on to
 your terminal once (the bell as a bell; the pane's name and the first 200 characters of the
-words as OSC 9) and said in the corner. What is there at the first look at a workspace is
+words as OSC 9). What is there at the first look at a workspace is
 old. A program that asked to be told about focus (mode 1004) is told when its pane is shown
 and hidden, and when your terminal's window gains and loses the keys.
 
@@ -512,7 +512,7 @@ The keys directory is the one named to `fux view` after the workspace (`fux view
 ~/my-keys`), else `$XDG_CONFIG_HOME/fux/keys`, else `~/.config/fux/keys`; the viewer writes
 the default scripts there if it does not exist (and only then: after an upgrade, remove the
 folder to get the new defaults). A key that has a file of its name at the top of the keys
-directory runs it (a file that cannot be run says so in the corner); every other key goes to
+directory runs it; every other key goes to
 the pane shown. The viewer knows no chords and draws no menus: a folder in the keys directory
 is data for scripts, and a dot-file a helper run by its path.
 
@@ -525,17 +525,18 @@ the old form of keys and the kitty keyboard protocol's, and gives a key one name
 A script is run in a folder of its own, with `COLUMNS` and `LINES` (the terminal's size, a
 tab's) and this `fux` first in `PATH`. Keys typed after it wait until it ends (two seconds at
 most), or until it shows a pane of its own (below), and again when that pane has ended, while
-the script runs: so `C-b c` and then text types into the new shell. What it prints goes to the
-viewer, a line at a time (a line over 4096 bytes is dropped whole, and the corner says so):
+the script runs: so `C-b c` and then text types into the new shell. The viewer reads commands from
+the script’s standard output, one per line. It ignores standard error and drops any line over
+4096 bytes:
 
 | Line | What the viewer does |
 |---|---|
 | `quit` | leaves |
 | `workspace NAME` | shows another workspace (a name with no folder is shown too, empty) |
-| `pane NAME` | shows that tab (a name that is no tab is said in the corner) |
+| `pane NAME` | shows that tab if it exists |
 | `next`, `prev` | shows the next or the previous tab, round |
 | `show DIR` | shows the pane DIR (a whole path), wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; the panes shown are a stack: when one ends, the one shown before it again if it lives, else the tab with the focus (`pane` empties it) |
-| anything else | says it in the bottom right corner until the next key (its first 200 characters) |
+| anything else | ignored |
 
 Writing the same lines to the viewer's FIFO (`ctl` in the viewer's folder, below) does the
 same from anywhere.
@@ -556,7 +557,7 @@ Each link holds the folder's whole path, so `pane/in` works as it stands, and `r
 gives the path to hand on. A pane's program runs in the directory `fux start` was run in, so a
 script that starts one goes elsewhere first (the defaults: `cd "$(cat ../cwd)"`, where the
 viewer was started): the script's folder is removed when the script has ended. Up to 32
-scripts run at once: one more is refused, and the corner says so. When the viewer leaves, its
+scripts run at once: one more is refused. When the viewer leaves, its
 folder goes, with the folders of scripts that still run. A viewer that is killed leaves it.
 
 **The prefix is a script: the picker.** The default `keys/C-b` runs `keys/.picker`, a single
@@ -578,8 +579,8 @@ when the script's tab is of the same workspace (the tab before is kept a workspa
 never goes to another workspace's tab). If `,` renamed the tab shown, the viewer is told its new
 name before the script runs. A key folder's question is about the tab chosen when it opened. A
 script runs only if its tab is still the run it was when chosen (its `run`): closed since, or
-another tab started under its name, nothing runs, and the picker's bottom line says so, or the
-corner if that is found once the picker has gone, just before the script would run.
+another tab started under its name, nothing runs. The picker's bottom line says so if it is
+still open.
 So `C-b n`, `C-b x y` and `C-b [` are about the tab shown, and the same keys after ↑ or ↓ about
 another. A folder is a question of its own keys, its entries' captions in the bottom line, and
 any other key answers no. Keys typed ahead go through: `C-b x y` in one go closes the tab. The
@@ -624,8 +625,8 @@ in a folder brings the menu back after each script it ran.
 
 The defaults under `keys/C-b.d/`: `c` a new tab (your shell, started where the focused pane's
 program says it is, its `cwd`, else where the viewer was started), `n` `p` the next and
-previous tab and `l` the tab shown before this one (each says in the corner which:
-`4/9 build · make`), `1`…`9` the tab in that place, `x` then `y` close the tab
+previous tab and `l` the tab shown before this one, `1`…`9` the tab in that place,
+`x` then `y` close the tab
 (`"$(fux lib)"/close`) or `k` hang up its program (`kill` on its `ctl`), `d` detach, `C-b`
 send C-b itself, `[` the tab's text in the editor, at the last command's prompt where the shell
 marks its prompts (else at its end; while a program has the alternate screen, that screen
@@ -649,10 +650,8 @@ open it in a new tab, in `.editor` in the keys directory if you made one (run wi
 `nano`, `emacs`, `less`, `hx` and `helix` are opened at the line. The file is removed when the
 editor ends.
 
-**The look.** The pane shown has every cell. There are no titles and no bar. A message (a
-script's words) sits in the bottom right corner until the next key. A pane whose holder is
-gone, or whose program ended, says so in the corner of its last row (`exited 0`; `lost` where
-no holder is left and `state` names no end).
+**The look.** The pane shown has every cell. The viewer draws no bar or overlays. Use `fux wait`
+to check how a pane ended.
 
 **Titles and the clipboard.** The viewer gives your terminal the shown pane's title (and its
 own back when the pane has none, and when it leaves). What the shown pane's program copies (OSC
@@ -688,7 +687,7 @@ fux adds nothing to stop these. What happens is what Unix does:
   reboot. Leave with `C-b d` first.
 - **Don't kill a holder with `kill -9`, or expect tidiness if you do.** The
   kernel hangs up its program. `state` stays as it was (absent, as a rule) and the
-  FIFOs stay, with no reader: the viewer says `lost` in the pane's corner, and a plain
+  FIFOs stay, with no reader: `fux wait` says `lost`, and a plain
   `printf > in` then waits for ever, as on any FIFO nobody reads (neither, while something of yours still holds `in` open for reading). The folder
   is the record of that run, and its name is taken: `rm -r` it to start the
   name anew (who still waits on its FIFOs waits on).
@@ -759,7 +758,7 @@ does something else is a row below with a case that shows it.
 | Where one character ends and the next begins | Unicode's UAX #29 (grapheme clusters) and its test file, `GraphemeBreakTest.txt`, of Unicode 17. Always: a program that asks about mode 2027 (`CSI ? 2027 $ p`) is told it is set for good. A character goes on while the cursor is where its last part left it and its cell is unchanged: a change of colour or a title between a letter and its accent does not part them (`grep --color` does this), an erase does, and a move that leaves the cursor elsewhere (one away and back again parts nothing: `a`, CR, cursor right, U+0301 is `á`) |
 | How many columns a character takes | One rule. A character (a cluster) takes the columns of its parts added up, two at most and one at least. A part adds two if it is East Asian wide or fullwidth or has emoji presentation (half a flag adds one, so a flag is two); none if it is a mark that takes no room (categories Mn and Me, the wide voiced marks of kana among them), a joiner, or the vowel or final consonant that follows in a Hangul syllable; one otherwise: the "ambiguous" ones, a mark that takes room (a vowel sign, a halfwidth voiced mark), a format character that starts a cluster (U+0600). An emoji with U+FE0F in its character is two. A control, U+2028 and U+2029 among them, and a mark that takes no room or a joiner with no character to join, takes no cell and is dropped |
 | A newer protocol (OSC 52, bracketed paste, SGR mouse reports, the kitty keyboard protocol) | Its own specification |
-| What a link is (OSC 8) | `OSC 8 ; PARAMS ; URI` with its BEL or ST: what is printed after it is part of the link, until an empty URI, a URI refused or a full reset ends it (SGR 0, a soft reset and DECRC do not). PARAMS, `id=` too, are passed over. A URI is kept if it is `http`, `https` or `file`, printable ASCII (anything else percent-encoded, as the specification asks), 2083 bytes at most, and came whole; anything else is printed with no link, and `log` says so. A pane keeps 4096 links at most: when it needs room it takes back those no cell has, and if none, a new one is printed with none (it looks again once as many bytes came as its two screens have cells, and 4096 more, or at once if both screens were erased whole with no link open since). A cell keeps its link wherever it goes (moved, wrapped anew at another width, scrolled); erased or written over, it has none. `screen.styled` and the viewer carry links (the viewer ends each at its row's end, before what it draws of its own, and as it leaves), and so does `Term::frame`; `screen`, `lines`, `history` and the rows a holder hands over (`Out::rows`) do not |
+| What a link is (OSC 8) | `OSC 8 ; PARAMS ; URI` with its BEL or ST: what is printed after it is part of the link, until an empty URI, a URI refused or a full reset ends it (SGR 0, a soft reset and DECRC do not). PARAMS, `id=` too, are passed over. A URI is kept if it is `http`, `https` or `file`, printable ASCII (anything else percent-encoded, as the specification asks), 2083 bytes at most, and came whole; anything else is printed with no link, and `log` says so. A pane keeps 4096 links at most: when it needs room it takes back those no cell has, and if none, a new one is printed with none (it looks again once as many bytes came as its two screens have cells, and 4096 more, or at once if both screens were erased whole with no link open since). A cell keeps its link wherever it goes (moved, wrapped anew at another width, scrolled); erased or written over, it has none. `screen.styled` and the viewer carry links (the viewer ends each at its row's end and as it leaves), and so does `Term::frame`; `screen`, `lines`, `history` and the rows a holder hands over (`Out::rows`) do not |
 | What a colour is (OSC 10, 11, and 4 with `?`) | What the pane's program set (OSC 4, 10, 11 with a value, until 104, 110, 111 or a full reset gives it back); else the viewer's terminal's, as a viewer last told it (`colours` on `ctl`: the two defaults and palette 0 to 15); else, for palette 16 to 255, xterm's fixed ones (the 6x6x6 cube and the greys); otherwise no answer |
 
 `tools/referee/referee.py` plays the same bytes to fux and to three
