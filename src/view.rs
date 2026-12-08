@@ -1167,7 +1167,8 @@ impl View {
         for (i, (new, old)) in back.iter().zip(self.render.front.iter_mut()).enumerate() {
             let (x, y) = (i % w.max(1), i / w.max(1));
             (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
-            let apart = joiner.apart(&new.text);
+            let text = new.text.as_str();
+            let apart = joiner.apart(text);
             let same = new == old;
             if !same {
                 old.clone_from(new);
@@ -1189,7 +1190,7 @@ impl View {
             // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
             // so is what follows it: your terminal's idea of a character's columns, or of what joins
             // what, may not be fux's.
-            let ascii = new.text.len() == 1;
+            let ascii = text.len() == 1;
             // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
             // edge stays on its row: every row starts with its place.)
             if at != Some(i) || !ascii || x == 0 {
@@ -1204,12 +1205,12 @@ impl View {
             }
             // A wide character that may come out narrower (one of several parts, an emoji) is
             // drawn over two blanks; the cells one may come out over are sent after it.
-            if new.width == Width::Two && !plain(&new.text) {
+            if new.width == Width::Two && !plain(text) {
                 out.push_str("  ");
                 place(&mut out);
             }
-            out.push_str(&new.text);
-            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(&new.text));
+            out.push_str(text);
+            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(text));
             at = ascii.then_some(i + 1);
         }
         if link.is_some() {
@@ -1263,11 +1264,42 @@ fn blank(style: Style) -> CellRef<'static> {
     CellRef { text: " ", width: Width::One, style: Style { bg: style.bg, ..Style::default() }, link: None }
 }
 
+/// Inline-first cell text: stores any single UTF-8 character (<= 4 bytes) inline with zero heap allocation.
+#[derive(Clone, PartialEq)]
+enum CellText {
+    Inline([u8; 4], u8),
+    Cluster(Box<str>),
+}
+
+impl CellText {
+    fn from_str(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        if bytes.len() <= 4 {
+            let mut buf = [0u8; 4];
+            if let Some(dst) = buf.get_mut(..bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            Self::Inline(buf, u8::try_from(bytes.len()).unwrap_or(4))
+        } else {
+            Self::Cluster(text.into())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => {
+                buf.get(..usize::from(*len)).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default()
+            }
+            Self::Cluster(text) => text,
+        }
+    }
+}
+
 /// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (one
 /// copy, `View::links`, for every cell that has it; equal by the text).
 #[derive(Clone, PartialEq)]
 struct Drawn {
-    text: String,
+    text: CellText,
     width: Width,
     style: Style,
     link: Option<Rc<str>>,
@@ -1276,13 +1308,12 @@ struct Drawn {
 impl Drawn {
     /// A cell of no link.
     fn of(cell: CellRef<'_>) -> Drawn {
-        Drawn { text: cell.text.into(), width: cell.width, style: cell.style, link: None }
+        Drawn { text: CellText::from_str(cell.text), width: cell.width, style: cell.style, link: None }
     }
 
     /// It is `cell` with no link (its text written over its own).
     fn set(&mut self, cell: CellRef<'_>) {
-        self.text.clear();
-        self.text.push_str(cell.text);
+        self.text = CellText::from_str(cell.text);
         (self.width, self.style, self.link) = (cell.width, cell.style, None);
     }
 }

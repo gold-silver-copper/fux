@@ -45,7 +45,7 @@ impl Term {
             if self.screen.is_alt() { self.screen.main.saved.row } else { self.screen.cursor.row },
         );
         let (mut all, mut before, mut open) = (Out::default(), String::new(), self.tail);
-        for (y, (cells, goes_on)) in with_next(main).enumerate() {
+        for (y, (cells, goes_on)) in with_next(main.iter()).enumerate() {
             if y == row {
                 before.clone_from(&all.history);
                 if open.open.is_some() && !cells.continues() {
@@ -1267,7 +1267,7 @@ fn a_mark_joins_its_letter_when_a_scroll_above_parts_its_row() {
 fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
     // A wide character with no room at the row's end leaves a gap there and goes on in the next row.
     let mut term = term(5, 3, "\x1b[44mabcd日e");
-    assert_eq!((term.wraps().as_str(), term.screen.buffer().grid[0].gap()), ("1", true));
+    assert_eq!((term.wraps().as_str(), term.screen.buffer().grid.first().unwrap().gap()), ("1", true));
     assert!(
         term.screen
             .buffer()
@@ -1278,7 +1278,7 @@ fn what_a_rows_line_is_belongs_to_the_row_and_no_cell_looks_so() {
     );
     // Written over, the gap is text; the first cell keeps its row going on; erased, it does not.
     term.feed(b"\x1b[1;5HX\x1b[2;1HY");
-    assert_eq!((term.screen.buffer().grid[0].gap(), term.wraps().as_str()), (false, "1"));
+    assert_eq!((term.screen.buffer().grid.first().unwrap().gap(), term.wraps().as_str()), (false, "1"));
     term.feed(b"\x1b[2;1H\x1b[X");
     assert_eq!(term.wraps(), "");
 }
@@ -1288,16 +1288,16 @@ fn a_gap_left_inside_a_widened_row_is_one_again_when_the_row_is_as_narrow_as_it_
     // (On the alternate screen, which is cut and padded where it is, not wrapped anew.)
     let mut term = term(4, 2, "\x1b[?1049habc日");
     term.resize(8, 2, None);
-    assert!(!term.screen.buffer().grid[0].gap());
+    assert!(!term.screen.buffer().grid.first().unwrap().gap());
     // Another gap at the wider width does not take its place.
     term.feed("\x1b[1;5Hdef日".as_bytes());
     term.resize(4, 2, None);
-    assert_eq!((term.screen.buffer().grid[0].gap(), term.plain().as_str()), (true, "abc\n日\n"));
+    assert_eq!((term.screen.buffer().grid.first().unwrap().gap(), term.plain().as_str()), (true, "abc\n日\n"));
     // Written over while the row was wider, it is no gap.
     term.resize(8, 2, None);
     term.feed(b"\x1b[1;4HX");
     term.resize(4, 2, None);
-    assert!(!term.screen.buffer().grid[0].gap());
+    assert!(!term.screen.buffer().grid.first().unwrap().gap());
 }
 
 #[test]
@@ -1917,7 +1917,7 @@ fn a_cluster_and_the_clusters_of_a_row_are_bounded_and_what_is_written_over_free
     // would make one longer is dropped, and said so.
     let tenth = format!("e{}", "\u{1d167}".repeat(9));
     let mut full = term(200, 1, &tenth.repeat(200));
-    let row = &full.screen.buffer().grid[0];
+    let row = full.screen.buffer().grid.first().unwrap();
     let whole = row.cells().iter().filter(|cell| row.str(cell) == tenth).count();
     assert!(row.cells().iter().all(|cell| tenth.starts_with(row.str(cell))));
     assert_eq!(
@@ -1987,7 +1987,7 @@ fn a_cluster_keeps_its_text_when_its_cell_moves_in_its_row_or_to_another() {
     joined.feed(format!("{}x\x1b]133;A\x07y", c.repeat(33)).as_bytes());
     let _ = joined.take(0); // (Cleared: the check below sees only what the resize refused.)
     joined.resize(33, 4, None);
-    let row = &joined.screen.main.grid[0];
+    let row = joined.screen.main.grid.first().unwrap();
     let texts: Vec<&str> = row.cells().iter().map(|cell| row.str(cell)).collect();
     assert_eq!((texts[..32].iter().all(|text| *text == c), texts[32]), (true, "\u{e9}"));
     assert!(joined.take(0).refused.iter().any(|why| why.contains("4 KiB")));
