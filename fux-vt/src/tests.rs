@@ -4,8 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing, clippy::string_slice, clippy::panic)]
 
 use crate::{
-    BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, HISTORY_PENDING_MAX, ITALIC, Mark, MarkKind, Out,
-    REVERSE, ROWS_FULL, ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
+    BOLD, Blink, Cell, CellPx, CellRef, Colours, DIM, Frame, HIDDEN, ITALIC, Mark, MarkKind, Out, REVERSE, ROWS_FULL,
+    ROWS_MAX, Row, STRIKE, Style, Term, Underline, Which, Width, files, with_next,
 };
 
 impl Term {
@@ -51,14 +51,16 @@ impl Term {
                 if open.open.is_some() && !cells.continues() {
                     before.push('\n');
                 }
-                before.extend(cells.cells().iter().take(self.screen.cursor.place().1).map(|cell| cells.str(cell)));
+                before.extend(cells.iter().take(self.screen.cursor.place().1).map(|cell| cell.text));
             }
-            Term::row_history(cells, cells.text(goes_on), goes_on, HISTORY_PENDING_MAX, &mut open, &mut all);
+            Term::push_history(&crate::Told::default(), &mut open, &mut all, cells, goes_on);
         }
         let whole = [&self.screen.main.grid, &self.screen.alt.grid].iter().all(|grid| {
             grid.len() == self.screen.rows()
-                && grid.iter().map(|row| row.cells()).all(|cells| {
-                    cells.len() == self.screen.cols()
+                && grid.iter().all(|row| {
+                    let cells = row.cells();
+                    row.len() == self.screen.cols()
+                        && cells.len() <= row.len()
                         && (0..=cells.len()).all(|x| {
                             let half = cells.get(x).is_some_and(Cell::is_tail);
                             let lead = x.checked_sub(1).and_then(|x| cells.get(x));
@@ -2668,7 +2670,7 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     assert_eq!(edge.shown().cell_at(1, 0).unwrap().text, "W");
     // With DECAWM off at a former interior edge, dotext does not wrap and writes across cols 7..=10.
     let mut no_wrap = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69l\x1b[?7l");
-    no_wrap.print_run_as::<false>(b"BCDE");
+    no_wrap.print_run(b"BCDE");
     let row0: String = (6..10).map(|c| no_wrap.shown().cell_at(0, c).unwrap().text).collect();
     assert_eq!(row0, "BCDE");
 }

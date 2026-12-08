@@ -52,13 +52,14 @@ impl Text {
     }
 }
 
-/// What a cell holds: a character one column wide, the first column of one two wide, or the
-/// second column of that (which has no text). So a character's width is never other than its text's.
+/// What a cell holds: a character one column wide, the first column of one two wide, the second
+/// column of that (no text), or a gap (a blank left empty because a wide character wrapped past it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Glyph {
     Narrow(Text),
     Wide(Text),
     WideTail,
+    Gap,
 }
 
 /// One character cell: what it holds, its looks, and the link (OSC 8) it is part of: its place in its
@@ -74,9 +75,16 @@ pub(crate) struct Cell {
 const _: () = assert!(size_of::<Cell>() <= 24);
 
 impl Cell {
+    /// An undrawn blank in the default style: what every unwritten trailing column of a `Row` implicitly holds.
+    pub(crate) const DEFAULT: Cell = Cell {
+        glyph: Glyph::Narrow(Text::Char([b' ', 0, 0, 0])),
+        style: Style { flags: UNDRAWN, ..Style::DEFAULT },
+        link: 0,
+    };
+
     /// A blank in `style`'s background, never drawn (`UNDRAWN`).
     pub fn blank(style: Style) -> Cell {
-        Cell::space(Style { bg: style.bg, flags: UNDRAWN, ..Style::default() })
+        Cell { style: Style { bg: style.bg, ..Cell::DEFAULT.style }, ..Cell::DEFAULT }
     }
 
     /// The same, drawn.
@@ -109,9 +117,21 @@ impl Cell {
         self.glyph == Glyph::WideTail
     }
 
-    /// Its text is none (the second column of a wide character) or a space.
+    /// Its text is none (the second column of a wide character), a gap, or a space.
     pub fn is_space(&self) -> bool {
-        matches!(self.glyph, Glyph::WideTail | Glyph::Narrow(Text::Char([b' ', 0, 0, 0])))
+        matches!(self.glyph, Glyph::WideTail | Glyph::Gap | Glyph::Narrow(Text::Char([b' ', 0, 0, 0])))
+    }
+
+    /// It is a gap left at a row's end when a wide character wrapped past it.
+    pub fn is_gap(&self) -> bool {
+        self.glyph == Glyph::Gap
+    }
+
+    /// Turns a gap into an ordinary space cell, keeping its style and link.
+    pub(crate) fn un_gap(&mut self) {
+        if self.glyph == Glyph::Gap {
+            self.glyph = Glyph::Narrow(Text::Char([b' ', 0, 0, 0]));
+        }
     }
 
     /// Its text is in its row's (a cluster).
@@ -127,7 +147,7 @@ impl Cell {
     fn text_mut(&mut self) -> Option<&mut Text> {
         match &mut self.glyph {
             Glyph::Narrow(text) | Glyph::Wide(text) => Some(text),
-            Glyph::WideTail => None,
+            Glyph::WideTail | Glyph::Gap => None,
         }
     }
 
@@ -140,6 +160,7 @@ impl Cell {
             Glyph::Narrow(Text::Cluster(at, len)) | Glyph::Wide(Text::Cluster(at, len)) => {
                 return text.get(start(*at)..start(*at) + usize::from(*len)).unwrap_or_default();
             }
+            Glyph::Gap => return " ",
             Glyph::WideTail => None,
         };
         bytes.and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or_default()
@@ -166,31 +187,62 @@ pub enum Width {
     Tail,
 }
 
-/// A row: its cells and the text of those that hold more than one character, whether it goes
-/// on from the row above (the text wrapped into it), and which of its cells are gaps (no text:
-/// a wide character had no room in the row's last cell and went to the next row whole). A gap
-/// counts while it is the last cell; one left inside by a wider screen counts again if the
-/// screen is made as narrow as it was. The text is appended to (a cluster that ends it is
-/// replaced there), and what no cell has is dropped when it would be over `ROW_TEXT_MAX`, or
-/// the row is written over whole. (A reader has its cells as `CellRef`s, from `Out::rows`.)
+/// A row: its written prefix of cells (`cells.len() <= cols`, with unwritten trailing columns
+/// implicitly `Cell::DEFAULT`), the cluster text for multi-codepoint cells, its logical width
+/// `cols`, and whether it continues the line from the row above.
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     cells: Vec<Cell>,
     text: String,
+    cols: u16,
     continues: bool,
-    gaps: Vec<usize>,
 }
+
+const _: () = assert!(size_of::<Row>() <= 56);
 
 impl Row {
     /// The row made `cols` wide, padded with `fill`; `gap`, its last cell is a gap.
     pub(crate) fn end(mut self, cols: usize, fill: Cell, continues: bool, gap: bool) -> Row {
-        self.cells.resize(cols, fill);
-        (self.continues, self.gaps) = (continues, cols.checked_sub(1).filter(|_| gap).into_iter().collect());
+        (self.cols, self.continues) = (u16::try_from(cols).unwrap_or(u16::MAX), continues);
+        if gap || fill != Cell::DEFAULT {
+            self.cells.resize(cols, fill);
+            if let Some(last) = self.cells.last_mut().filter(|_| gap) {
+                last.glyph = Glyph::Gap;
+            }
+        } else {
+            self.cells.truncate(cols);
+            self.trim();
+        }
         self
     }
 
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.cols)
+    }
     pub(crate) fn cells(&self) -> &[Cell] {
         &self.cells
+    }
+
+    /// Raw cell at `col`, returning `Cell::DEFAULT` for unwritten trailing columns within width.
+    pub(crate) fn raw(&self, col: usize) -> Option<Cell> {
+        (col < self.len()).then(|| self.cells.get(col).copied().unwrap_or(Cell::DEFAULT))
+    }
+
+    fn slice_mut(&mut self, range: Range<usize>) -> Option<&mut [Cell]> {
+        let end = range.end.min(self.len());
+        if range.start >= end {
+            return None;
+        }
+        if end > self.cells.len() {
+            self.cells.resize(end, Cell::DEFAULT);
+        }
+        self.cells.get_mut(range.start..end)
+    }
+
+    fn trim(&mut self) {
+        while self.cells.last() == Some(&Cell::DEFAULT) {
+            self.cells.pop();
+        }
     }
 
     /// The text of `cell`, one of its cells.
@@ -215,9 +267,12 @@ impl Row {
 
     /// The cell at `col`, with its link's target as `links` has it.
     pub(crate) fn linked<'a>(&'a self, col: usize, links: Option<&'a Links>) -> Option<CellRef<'a>> {
-        let cell = self.cells.get(col)?;
+        if col >= self.len() {
+            return None;
+        }
+        let cell = self.cells.get(col).unwrap_or(&Cell::DEFAULT);
         let width = match cell.glyph {
-            Glyph::Narrow(_) => Width::One,
+            Glyph::Narrow(_) | Glyph::Gap => Width::One,
             Glyph::Wide(_) => Width::Two,
             Glyph::WideTail => Width::Tail,
         };
@@ -231,16 +286,16 @@ impl Row {
 
     /// The row's cells, from its first column (with no link: `CellRef`).
     pub fn iter(&self) -> impl Iterator<Item = CellRef<'_>> {
-        (0..self.cells.len()).filter_map(|col| self.cell(col))
+        (0..self.len()).filter_map(|col| self.cell(col))
     }
 
     /// Cell `col` taken out: if it has a cluster, that is put in `text` (which it then reads from).
     pub(crate) fn take(&self, col: usize, text: &mut String) -> Option<Cell> {
-        let was = self.cells.get(col)?;
-        let mut cell = *was;
+        let was = self.raw(col)?;
+        let mut cell = was;
         if let Some(Text::Cluster(at, _)) = cell.text_mut() {
             text.clear();
-            text.push_str(self.str(was));
+            text.push_str(self.str(&was));
             *at = [0; 2];
         }
         Some(cell)
@@ -254,25 +309,31 @@ impl Row {
     /// Whether its last cell is a gap: a blank that is no text of its line, as a wide character
     /// had no room there and went to the next row.
     pub fn gap(&self) -> bool {
-        self.cells.len().checked_sub(1).is_some_and(|last| self.gaps.contains(&last))
+        self.len().checked_sub(1).and_then(|last| self.cells.get(last)).is_some_and(Cell::is_gap)
     }
 
-    /// The cells of its text: if its line goes on in the next row, all but a gap at its end.
-    pub(crate) fn text(&self, goes_on: bool) -> &[Cell] {
-        self.cells.split_last().filter(|_| goes_on && self.gap()).map_or(&self.cells, |(_, text)| text)
+    /// Total UTF-8 bytes of the first `upto` text columns (counting implicit trailing spaces).
+    pub(crate) fn text_bytes(&self, upto: usize) -> usize {
+        let end = upto.min(self.len() - usize::from(self.gap()));
+        let stored = end.min(self.cells.len());
+        self.cells.get(..stored).unwrap_or_default().iter().map(|cell| self.str(cell).len()).sum::<usize>()
+            + end.saturating_sub(stored)
     }
 
-    /// Writes `blank` over `cells`. Its first cell written over, the row goes on from none; a gap written over is
-    /// none.
+    /// Writes `blank` over `cells`. Its first cell written over, the row goes on from none.
     fn fill(&mut self, cells: Range<usize>, blank: Cell) {
-        if let Some(over) = self.cells.get_mut(cells.clone()).filter(|over| !over.is_empty()) {
+        let end = cells.end.min(self.len());
+        if cells.start >= end {
+            return;
+        }
+        self.continues &= cells.start > 0;
+        if blank == Cell::DEFAULT && end >= self.cells.len() {
+            self.cells.truncate(cells.start);
+        } else if let Some(over) = self.slice_mut(cells.start..end) {
             over.fill(blank);
-            self.continues &= cells.start > 0;
-            self.gaps.retain(|gap| !cells.contains(gap));
-            // (Written over whole with a blank, it has no cluster left.)
-            if cells.start == 0 && cells.end >= self.cells.len() {
-                self.text.clear();
-            }
+        }
+        if cells.start == 0 && end >= self.len() {
+            self.text.clear();
         }
     }
 
@@ -344,18 +405,18 @@ impl Row {
 
     /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
     /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
-    /// says what has). A gap written over is none.
+    /// says what has).
     fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
-        if col + usize::from(wide) >= self.cells.len() {
+        let end = col + 1 + usize::from(wide);
+        if end > self.len() {
             return false;
         }
         let Some(text) = self.keep(col, text) else { return false };
-        let Some(cells) = self.cells.get_mut(col..=col + usize::from(wide)) else { return false };
+        let Some(cells) = self.slice_mut(col..end) else { return false };
         cells.fill(Cell { glyph: Glyph::WideTail, style, link });
         if let Some(lead) = cells.first_mut() {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
-        self.gaps.retain(|gap| !(col..=col + usize::from(wide)).contains(gap));
         true
     }
 
@@ -366,7 +427,7 @@ impl Row {
         let (col, text) = (self.cells.len(), from.str(cell));
         let new = match cell.glyph {
             Glyph::WideTail if self.cells.last().is_some_and(Cell::is_wide) => *cell,
-            Glyph::WideTail => Cell::space(cell.style),
+            Glyph::WideTail | Glyph::Gap => Cell::space(cell.style),
             _ => {
                 let (kept, wide) = self.kept(text, cell.is_wide(), |_| false);
                 let kept = self.keep(col, kept).unwrap_or(Text::char(' '));
@@ -382,10 +443,11 @@ impl Row {
     fn set(&mut self, col: usize, cell: Cell, text: &str) {
         let glyph = match cell.glyph {
             Glyph::WideTail => Some(Glyph::WideTail),
+            Glyph::Gap => Some(Glyph::Narrow(Text::char(' '))),
             Glyph::Narrow(_) => self.keep(col, text).map(Glyph::Narrow),
             Glyph::Wide(_) => self.keep(col, text).map(Glyph::Wide),
         };
-        if let Some(at) = self.cells.get_mut(col) {
+        if let Some([at]) = self.slice_mut(col..col + 1) {
             *at = glyph.map_or(Cell::space(cell.style), |glyph| Cell { glyph, ..cell });
         }
     }
@@ -407,7 +469,7 @@ impl Row {
 
 /// The rows of a screen, every one `cols` cells. They may be moved about and written over,
 /// never added, taken away or made another width but by `resize`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Grid {
     cols: usize,
     rows: Vec<Row>,
@@ -439,8 +501,13 @@ impl Grid {
             {
                 row.fill(cols - 1..cols, Cell::blank(lead.style));
             }
-            row.cells.resize(cols, cell);
-            row.gaps.retain(|gap| *gap < cols);
+            if cols > row.len() && cell != Cell::DEFAULT {
+                row.cells.resize(row.len(), Cell::DEFAULT);
+                row.cells.resize(cols, cell);
+            } else {
+                row.cells.truncate(cols);
+            }
+            row.cols = u16::try_from(cols).unwrap_or(u16::MAX);
         }
         self.cols = cols;
     }
@@ -454,21 +521,32 @@ impl Grid {
 
     /// `f` on each of cells `cells` of row `row`; then half of a wide character left is a blank, and a gap there is
     /// none. Whether the row goes on from the one above stays as it was.
-    pub fn each(&mut self, row: usize, cells: Range<usize>, f: impl FnMut(&mut Cell)) {
-        if let Some(row) = self.rows.get_mut(row) {
-            row.cells.get_mut(cells.clone()).into_iter().flatten().for_each(f);
-            row.gaps.retain(|gap| !cells.contains(gap));
+    pub fn each(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Cell)) {
+        if let Some(row) = self.rows.get_mut(row)
+            && let Some(slice) = row.slice_mut(cells)
+        {
+            slice.iter_mut().for_each(|cell| {
+                cell.un_gap();
+                f(cell);
+            });
             row.tidy();
+            row.trim();
         }
     }
 
     /// `f` on the looks of each of cells `cells` of row `row`, its text as it was: a gap given more than a blank's
-    /// is a gap no more, as one would not be left so (`Term::place_as`).
+    /// is a gap no more, as one would not be left so (`Term::place`).
     pub fn restyle(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Style)) {
-        if let Some(row) = self.rows.get_mut(row) {
-            row.cells.get_mut(cells.clone()).into_iter().flatten().for_each(|cell| f(&mut cell.style));
-            let blank = |gap: &usize| row.cells.get(*gap).is_some_and(|c| c.drawn() == Cell::blank(c.style).drawn());
-            row.gaps.retain(|gap| !cells.contains(gap) || blank(gap));
+        if let Some(row) = self.rows.get_mut(row)
+            && let Some(slice) = row.slice_mut(cells)
+        {
+            slice.iter_mut().for_each(|cell| {
+                f(&mut cell.style);
+                if cell.is_gap() && cell.style.visual() != Cell::blank(cell.style).style.visual() {
+                    cell.un_gap();
+                }
+            });
+            row.trim();
         }
     }
 
@@ -490,9 +568,10 @@ impl Grid {
         let (rows, cols) = (room(rows, to.0, end.0), room(cols, to.1, end.1));
         let (mut text, mut taken) = (String::new(), Vec::new());
         for row in self.rows.get(rows.clone()).into_iter().flatten() {
-            for (x, cell) in cols.clone().zip(row.cells.get(cols.clone()).into_iter().flatten()) {
+            for x in cols.clone() {
+                let Some(cell) = row.raw(x) else { continue };
                 let cut = (x == cols.start && cell.is_tail()) || (x + 1 == cols.end && cell.is_wide());
-                let cell = if cut { Cell::space(cell.style) } else { *cell }.drawn();
+                let cell = if cut { Cell::space(cell.style) } else { cell }.drawn();
                 let at = text.len();
                 text.push_str(row.str(&cell));
                 taken.push((cell, at..text.len()));
@@ -517,14 +596,13 @@ impl Grid {
     /// Writes the printable ASCII `bytes` in `style` and link `link` from `col` of row `row` on, one character a
     /// cell (`Row::put` of each), if they fit there.
     pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], (style, link): (Style, u16)) {
-        let cols = col..col + bytes.len();
         if let Some(row) = self.rows.get_mut(row)
-            && let Some(cells) = row.cells.get_mut(cols.clone())
+            && col + bytes.len() <= row.len()
+            && let Some(cells) = row.slice_mut(col..col + bytes.len())
         {
             for (cell, byte) in cells.iter_mut().zip(bytes) {
                 *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style, link };
             }
-            row.gaps.retain(|gap| !cols.contains(gap));
         }
     }
 
@@ -537,21 +615,10 @@ impl Grid {
     /// The last cell of row `row` is a gap.
     pub fn set_gap(&mut self, row: usize) {
         if let Some(row) = self.rows.get_mut(row)
-            && let Some(last) = row.cells.len().checked_sub(1)
-            && !row.gaps.contains(&last)
+            && let Some(last) = row.len().checked_sub(1)
+            && let Some([cell]) = row.slice_mut(last..last + 1)
         {
-            row.gaps.push(last);
-        }
-    }
-
-    /// Row `row` made an empty line: `blank` over its first `used` cells (the rest are blanks
-    /// already), going on from none and with no gap.
-    pub fn empty(&mut self, row: usize, used: usize, blank: Cell) {
-        if let Some(row) = self.rows.get_mut(row) {
-            row.fill(0..used, blank);
-            row.continues = false;
-            row.gaps.clear();
-            row.text.clear();
+            cell.glyph = Glyph::Gap;
         }
     }
 
@@ -560,14 +627,15 @@ impl Grid {
     /// and half a wide character left is a blank.
     pub fn shift(&mut self, row: usize, cols: Range<usize>, n: usize, on: bool, blank: Cell) {
         if let Some(row) = self.rows.get_mut(row)
-            && let Some(rest) = row.cells.get_mut(cols.clone())
+            && let Some(rest) = row.slice_mut(cols)
         {
             let n = n.min(rest.len());
             let keep = rest.len() - n;
             rest.rotate_left(if on { keep } else { n });
             rest.get_mut(if on { 0..n } else { keep..keep + n }).into_iter().for_each(|gone| gone.fill(blank));
-            row.gaps.retain(|gap| !cols.contains(gap));
+            rest.iter_mut().for_each(Cell::un_gap);
             row.tidy();
+            row.trim();
         }
     }
 
@@ -596,10 +664,11 @@ impl Grid {
             (low, high) => (high.first(), low.get_mut(to)),
         };
         let (Some(source), Some(row)) = (source, row) else { return };
-        let (Some(cells), Some(into)) = (source.cells.get(cols.clone()), row.cells.get_mut(cols.clone())) else {
-            return;
-        };
-        into.copy_from_slice(cells);
+        let Some(into) = row.slice_mut(cols.clone()) else { return };
+        for (i, dst) in into.iter_mut().enumerate() {
+            *dst = source.cells.get(cols.start + i).copied().unwrap_or(Cell::DEFAULT);
+            dst.un_gap();
+        }
         if let Some(first) = into.first_mut().filter(|cell| cell.is_tail()) {
             *first = Cell::blank(blank.style);
         }
@@ -624,7 +693,7 @@ impl Grid {
             }
         }
         row.continues &= cols.start > 0;
-        row.gaps.retain(|gap| !cols.contains(gap));
+        row.trim();
     }
 
     /// Moves the rows `rows` up by `n` (`up`), those at the top coming in at the bottom, or down.
