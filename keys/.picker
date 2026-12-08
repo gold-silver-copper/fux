@@ -945,8 +945,7 @@ $ui = mktemp_d("$S/.ui.") // exit 1;
 my $ans = "$ui/.ans";
 write_file("$ui/.by", "$$\n") && write_file($ans, "") or exit 1;
 my $vctl = readlink("ctl") // "";
-if (-f "pane/size" && read_line("pane/size") =~ /\A(\d+)\s+(\d+)/) { ($ENV{COLUMNS}, $ENV{LINES}) = ($1, $2); }
-
+# Keep the viewer's COLUMNS and LINES for the picker and its key scripts.
 open(my $sfh, "-|", "fux", "start", "$ui/", "--", $0, "--draw", $S, $W, $focus, $ans, $ui, $vctl) or exit 1;
 chomp(my $p = <$sfh> // "");
 close($sfh) && $p ne "" or exit 1;

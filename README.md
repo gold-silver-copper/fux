@@ -632,6 +632,13 @@ shell exits is the script's choice too: the defaults start not your shell but `k
 a few lines that run it and then close the pane with `"$(fux lib)"/close` (it asks
 `"$(fux lib)"/here` which folder that is, so a pane renamed meanwhile closes too).
 
+**Optional resize key.** Copy `keys/C-b.d/r` and the matching `keys/.picker` from this
+checkout into `C-b.d/r` and `.picker` in your keys directory, respectively (keep them executable).
+Open `C-b`, choose a tab, and press `r` to fit it to the viewer's size without switching to it.
+The script sends `resize COLS ROWS` to the selected pane's `ctl`; it uses the terminal size from
+when the picker opened. If `fux view` runs inside a Koh terminal, open the picker after attaching
+from the device whose terminal size you want to use. No new fux binary is needed.
+
 The editor keys put the pane's text in one private file (`.text.XXXXXX` in the session) and
 open it in a new tab, in `.editor` in the keys directory if you made one (run with the file as
 `$1` and the line as `$2`), else `$EDITOR`, else `$PAGER`, else `less`; `vi`, `vim`, `nvim`,

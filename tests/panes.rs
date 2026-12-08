@@ -3605,6 +3605,15 @@ fn the_default_prefix_shows_the_tabs_and_a_key_acts_on_the_one_chosen() {
     assert!(scratch().iter().any(|name| name.starts_with(".ui.")), "{:?}", scratch());
     send(&view.join("in"), "/1\r");
     until_or("the tab named 1 is shown", seen, || screen().starts_with("i-am-1"));
+    // A newly sized viewer can resize the hidden tab without switching to it.
+    let two = inner.0.join("main/two");
+    send(&two.join("ctl"), "resize 40 12\n");
+    until("the hidden tab has a different size", || fact(&two, "size") == "40 12");
+    send(&view.join("ctl"), "resize 73 20\n");
+    until("the viewer has the new size", || fact(&view, "size") == "73 20");
+    send(&view.join("in"), "\x02\x1b[Br");
+    until_or("the hidden tab took the viewer's size", seen, || fact(&two, "size") == "73 20");
+    until_or("resize leaves the previous tab shown", seen, || scratch().is_empty() && screen().starts_with("i-am-1"));
     // One write: the prefix, down (to `two`), x and y. `two` is closed, the tab shown stays.
     send(&view.join("in"), "\x02\x1b[Bxy");
     until_or("the row chosen is closed", seen, || !inner.0.join("main/two").exists());
