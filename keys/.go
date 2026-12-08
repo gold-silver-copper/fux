@@ -51,21 +51,21 @@ was=$now; q=$(readlink shown 2>/dev/null) && was= && [ "${q%/*}" = "$w" ] && was
 # (A tab's name has no blank.)
 set -f; set -- $(tabs "$w"); set +f
 n=$#
-[ "$n" -gt 0 ] || { echo "no tabs here"; exit 0; }
+[ "$n" -gt 0 ] || exit 0
 at=0 i=0
 for x; do i=$((i + 1)); [ "$x" = "$now" ] && at=$i; done
 place() { j=0 i=0; for x; do i=$((i + 1)); [ "$x" = "$want" ] && j=$i; done; }
 case $t in
   # (=NAME: a tab by its name, even one named as a number or as next, prev, last.)
-  =?*) want=${t#=}; place "$@"; [ "$j" -gt 0 ] || { printf 'no tab %s\n' "${t#=}"; exit 0; } ;;
+  =?*) want=${t#=}; place "$@"; [ "$j" -gt 0 ] || exit 0 ;;
   next) j=$((at % n + 1)) ;;
   prev) j=$((at <= 1 ? n : at - 1)) ;;
   last)
     want=; [ -f "$c/last/${w##*/}" ] && read -r want < "$c/last/${w##*/}"
     place "$@"
-    [ "$j" -gt 0 ] || { echo "no tab was shown before this one"; exit 0; } ;;
-  '' | *[!0-9]*) want=$t; place "$@"; [ "$j" -gt 0 ] || { printf 'no tab %s\n' "$t"; exit 0; } ;;
-  *) j=$t; [ "$j" -ge 1 ] && [ "$j" -le "$n" ] || { printf 'no tab %s: there are %s\n' "$t" "$n"; exit 0; } ;;
+    [ "$j" -gt 0 ] || exit 0 ;;
+  '' | *[!0-9]*) want=$t; place "$@"; [ "$j" -gt 0 ] || exit 0 ;;
+  *) j=$t; [ "$j" -ge 1 ] && [ "$j" -le "$n" ] || exit 0 ;;
 esac
 eval "to=\${$j}"
 if [ -n "$was" ] && [ "$was" != "$to" ]; then

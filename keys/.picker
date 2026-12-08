@@ -989,7 +989,7 @@ if ($what eq "ws" || $what eq "tab") {
     for my $l (qw(session keys ctl)) { my $t = readlink($l); symlink($t, "$run/$l") if defined $t; }
     symlink("$W/$focus", "$run/shown") if $focus ne "";
     if ($b ne "") {
-        if (!still($b, $rn)) { (my $bn = $b) =~ s{\A.*/}{}; print "tab $bn is gone: nothing ran\n"; exit 0; }
+        exit 0 unless still($b, $rn);
         symlink($b, "$run/pane");
         (my $bw = $b) =~ s{/[^/]*\z}{};
         symlink($bw, "$run/workspace");

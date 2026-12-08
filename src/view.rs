@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The most key scripts running at once; one more is refused with a message.
+/// The most key scripts running at once.
 const SCRIPTS_MAX: usize = 32;
 const LINE_MAX: usize = 4096;
 /// More than the largest screen a holder writes: 500 by 500 cells, each with its own colours.
@@ -60,27 +60,27 @@ type DrawnPic = (PartKey, usize, usize, usize, usize);
 /// What is drawn of a picture in the pixels the terminal has for it, and how many pixels wide and
 /// high that is: the picture as it is, unread, if its pixels are square and all of them are in
 /// the terminal, and else the part of it that is, cut out of it. Nothing, if the file is not one
-/// whole sixel picture or none of it is in the terminal; or why it is not drawn, in a few words.
-fn part((path, _, [top, wide, high]): &PartKey) -> Result<Sixel, &'static str> {
+/// whole sixel picture or none of it is in the terminal.
+fn part((path, _, [top, wide, high]): &PartKey) -> Sixel {
     if *wide == 0 || *high == 0 {
-        return Err("the terminal does not say how many pixels a cell has");
+        return None;
     }
-    let (bytes, Ok(_)) = crate::read(sys::open_regular(path), PICTURE_MAX as u64 + 9) else { return Ok(None) };
+    let (bytes, Ok(_)) = crate::read(sys::open_regular(path), PICTURE_MAX as u64 + 9) else { return None };
     if bytes.len() > PICTURE_MAX + 8 {
-        return Err("its file is over 4 MiB");
+        return None;
     }
     // Only one whole sixel picture is passed on: nothing else in the file can reach the terminal.
     let inside = bytes.strip_prefix(b"\x1bP").and_then(|rest| rest.strip_suffix(b"\x1b\\"));
     let inside = inside.filter(|inside| Term::is_sixel(inside));
-    let Some(inside) = inside else { return Ok(None) };
+    let inside = inside?;
     let (w, h, square) = sixel::size(inside);
     let (wide, high) = (w.min(*wide), h.saturating_sub(*top).min(*high));
     let sixel = if square && (*top, wide, high) == (0, w, h) {
         String::from_utf8_lossy(inside).into_owned()
     } else {
-        sixel::cut(inside, [0, *top, wide, high], PICTURE_MAX)?
+        sixel::cut(inside, [0, *top, wide, high], PICTURE_MAX).ok()?
     };
-    Ok((wide > 0 && high > 0 && !sixel.is_empty()).then_some((sixel, wide, high)))
+    (wide > 0 && high > 0 && !sixel.is_empty()).then_some((sixel, wide, high))
 }
 
 /// When a picture's file was written, to draw it anew when it is another: of the file that has the
@@ -94,7 +94,6 @@ fn written(file: &Path) -> Stamp {
 struct From {
     /// The pane shown.
     pane: Option<PathBuf>,
-    message: String,
     /// Whether the terminal draws sixel, joins characters as fux does, and whether its window has the keys.
     sixel: bool,
     joins: bool,
@@ -120,7 +119,6 @@ struct Pane {
     /// That file as the last look found it (absent, even, or odd): read again when it is another.
     looked: Gen,
     screen: Shown,
-    state: String,
     /// Pictures on the screen: file, row, column, and how many rows of its pixels are above the screen.
     pictures: Vec<(String, [usize; 3])>,
     /// The `resize` last asked for (the size, and the cell in pixels if known): asked again only when it is
@@ -199,7 +197,6 @@ pub(crate) struct View {
     shown: Vec<(PathBuf, Folder)>,
     /// The pane drawn last, and what is known of it.
     pane: Pane,
-    message: String,
     /// Whether the terminal said it draws sixel pictures (DA1 `4`).
     sixel: bool,
     /// The questions about the terminal's colours and cell, asked one set at a time, and what they last found.
@@ -345,7 +342,6 @@ impl View {
             render: Render::default(),
             shown: Vec::new(),
             pane: Pane::default(),
-            message: String::new(),
             down: Vec::new(),
             joins: Joins::default(),
             told_focus: None,
@@ -382,15 +378,12 @@ impl View {
             self.scripts.retain_mut(|script| !matches!(script.child.try_wait(), Ok(Some(_))));
             for s in self.scripts.iter_mut().filter(|s| matches!(s.wait, Wait::Until(at) if at.elapsed() > SCRIPT_WAIT))
             {
-                (self.message, s.wait) =
-                    ("a key script is still running: keys no longer wait for it".into(), Wait::Done);
+                s.wait = Wait::Done;
             }
             let n = (&*ctl).read(&mut buffer).unwrap_or(0);
             for line in crate::lines(&mut self.ctl_line, buffer.get(..n).unwrap_or(&[]), LINE_MAX) {
-                match line.as_deref().map(str::trim) {
-                    None => self.message = format!("a line over {LINE_MAX} bytes from a key script was dropped"),
-                    Some(line) if self.command(line) => return Ok(()),
-                    Some(_) => {}
+                if line.is_some_and(|line| self.command(line.trim())) {
+                    return Ok(());
                 }
             }
             self.probed(false, Instant::now());
@@ -527,14 +520,13 @@ impl View {
         self.notices(&directory, first);
     }
 
-    /// A line a script printed: a command of the viewer's (returns `true` on `quit`), or else a message to show.
+    /// A line a script printed: run it if it is a viewer command (returns `true` on `quit`).
     fn command(&mut self, line: &str) -> bool {
         match line.split_once(' ').unwrap_or((line, "")) {
             ("quit", "") => return true,
             // (A name that has no folder is shown too: an empty workspace.)
-            ("workspace", name) if !is_name(name) => self.message = format!("no workspace {name}"),
             ("workspace", name) if name == self.ws.name => {}
-            ("workspace", name) => {
+            ("workspace", name) if is_name(name) => {
                 (self.ws, self.render.from) = (Workspace { name: name.into(), ..Workspace::default() }, None);
             }
             ("pane", name) => {
@@ -542,8 +534,6 @@ impl View {
                 if self.ws.tabs.iter().any(|tab| tab == name) {
                     self.ws.focus = Some(name.into());
                     self.shown.clear();
-                } else {
-                    self.message = format!("no tab {name}");
                 }
             }
             (way @ ("next" | "prev"), "") => {
@@ -565,8 +555,7 @@ impl View {
                     script.wait = Wait::Showed;
                 }
             }
-            ("show", dir) => self.message = format!("no pane {dir}"),
-            _ => self.message = crate::clean(line, 200),
+            _ => {}
         }
         false
     }
@@ -730,7 +719,7 @@ impl View {
     }
 
     /// Looks at the `notice` of every tab: a new one is passed on to this terminal once (the bell
-    /// as a bell, words as a notice) and said in the corner.
+    /// as a bell, words as a notice).
     /// (At the `first` look at a workspace, what is there is old, and is not rung.)
     fn notices(&mut self, directory: &Path, first: bool) {
         if self.ws.notices.len() > 4000 {
@@ -754,7 +743,6 @@ impl View {
                 // numbered commands some terminals read after `9;`.)
                 let rung = if words.is_empty() { "\x07".to_string() } else { format!("\x1b]9;{name}: {words}\x1b\\") };
                 self.write(rung);
-                self.message = if words.is_empty() { format!("{name}: bell") } else { format!("{name}: {words}") };
             }
         }
     }
@@ -781,7 +769,6 @@ impl View {
                 (Phase::Repeat | Phase::Release | Phase::Other, _) => return,
             }
         }
-        self.message.clear();
         // While a pane a script showed is shown, every key is that pane's: the keys' files too.
         let file = self.keys.join(name);
         if !name.is_empty() && self.shown.is_empty() && fs::metadata(&file).is_ok_and(|kind| kind.is_file()) {
@@ -849,7 +836,6 @@ impl View {
             return ran.push(file.to_path_buf());
         }
         if self.scripts.len() >= SCRIPTS_MAX {
-            self.message = format!("{SCRIPTS_MAX} key scripts are still running: {} was not started", file.display());
             return;
         }
         let workspace = self.session.join(&self.ws.name);
@@ -860,8 +846,7 @@ impl View {
         path.push(std::env::var_os("PATH").unwrap_or_default());
         // A writer of the script's own, which waits when the FIFO is full (ours never waits).
         let ctl = self.own.0.join("ctl");
-        let output = || OpenOptions::new().write(true).open(&ctl).map(Stdio::from);
-        let (Ok(out), Ok(err)) = (output(), output()) else { return };
+        let Ok(out) = OpenOptions::new().write(true).open(&ctl) else { return };
         let mut script = Command::new(file);
         script.env("PATH", path);
         // A pane a script starts begins at the size of the whole view, which is a tab's.
@@ -882,10 +867,9 @@ impl View {
             let mut links = links.filter_map(|(name, to)| Some((name, to?)));
             links.try_for_each(|(name, to)| std::os::unix::fs::symlink(to, folder.0.join(name)))
         });
-        script.current_dir(&folder.0).stdin(Stdio::null()).stdout(out).stderr(err);
-        match told.and_then(|()| script.spawn()) {
-            Ok(child) => self.scripts.push(Script { child, _own: folder, wait: Wait::Until(Instant::now()) }),
-            Err(e) => self.message = format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy()),
+        script.current_dir(&folder.0).stdin(Stdio::null()).stdout(out).stderr(Stdio::null());
+        if let Ok(child) = told.and_then(|()| script.spawn()) {
+            self.scripts.push(Script { child, _own: folder, wait: Wait::Until(Instant::now()) });
         }
     }
 
@@ -893,20 +877,7 @@ impl View {
     fn send(&mut self) {
         let typed = std::mem::take(&mut self.typed);
         let Some(pane) = self.current().filter(|_| !typed.is_empty()) else { return };
-        let name = pane.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        match send_to(&pane.join("in"), &typed) {
-            Ok(n) if n == typed.len() => {}
-            Ok(n) => self.message = format!("{name}: only {n} of {} typed bytes were queued", typed.len()),
-            // A FIFO nobody reads, or none at all: the pane has ended.
-            Err(e) if sys::no_reader(&e) || e.kind() == io::ErrorKind::NotFound => {
-                self.message = format!("{name} has ended: nothing reads what you type");
-            }
-            // (Something else than a FIFO has the name: `open_fifo` wrote nothing into it.)
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                self.message = format!("{name}: its `in` is no FIFO: what you typed was dropped");
-            }
-            Err(e) => self.message = format!("{name}: {e}: what you typed was dropped"),
-        }
+        put(&pane, &typed);
     }
 
     /// A pane a script showed is shown until it ends: its lock free (a probe that fails cannot
@@ -977,7 +948,6 @@ impl View {
         let stamps = |pics: &[(String, [usize; 3])]| pics.iter().map(|(f, _)| written(&directory.join(f))).collect();
         let mut from = From {
             pane: current.clone(),
-            message: self.message.clone(),
             sixel: self.sixel,
             joins: self.joins != Joins::No,
             window: self.window,
@@ -1015,7 +985,7 @@ impl View {
         back.resize_with(w * h, || Drawn::of(blank(Style::default())));
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         let mut pictures: Vec<DrawnPic> = Vec::new();
-        let (mut parts, mut refused, mut pic_bytes) = (Vec::new(), Vec::<String>::new(), 0usize);
+        let (mut parts, mut pic_bytes) = (Vec::new(), 0usize);
         let (mut cursor, title, wants_focus, keys, pending) = if current.is_some() {
             let pane = &mut self.pane;
             let mut pending = false;
@@ -1063,14 +1033,6 @@ impl View {
                     });
                 }
             }
-            // A pane whose program ended, or whose holder is gone, says so in its last row's corner.
-            // (No `state` is a program that runs; with no holder, and no final word, the pane is lost.)
-            let state = match (held, pane.state.as_str()) {
-                (true, "") => "",
-                (false, "" | "hungup") => "lost",
-                (_, state) => state,
-            };
-            note(&mut back, w, state, 0);
             // What the pane's program copies goes to this terminal's clipboard, once: when its `clipboard`
             // file is another than at the last look, the pane having been shown then too. Coming to a pane only
             // notes what is there. (Which copy it is is asked of the open file its bytes are then read from.)
@@ -1113,17 +1075,13 @@ impl View {
                 }
                 let key: PartKey = (directory.join(file), pic_stamp, [*above, beside * px.0, below * px.1]);
                 // A part of this file made before is drawn again as it was made then, and one
-                // refused is not looked at again. What is refused is said in the corner, each once.
+                // refused is not looked at again.
                 let known = self.render.parts.iter().position(|(known, _)| *known == key);
-                let mut got = known.map_or_else(|| part(&key), |known| Ok(self.render.parts.swap_remove(known).1));
-                pic_bytes += got.as_ref().ok().and_then(Option::as_ref).map_or(0, |(sixel, ..)| sixel.len());
-                if pic_bytes > FRAME_PICTURES_MAX && got.as_ref().is_ok_and(Option::is_some) {
-                    got = Err("the pictures on the terminal are over 16 MiB together");
+                let mut got = known.map_or_else(|| part(&key), |known| self.render.parts.swap_remove(known).1);
+                pic_bytes += got.as_ref().map_or(0, |(sixel, ..)| sixel.len());
+                if pic_bytes > FRAME_PICTURES_MAX {
+                    got = None;
                 }
-                if let Err(why) = got {
-                    refused.push(format!("a picture is not drawn: {why}"));
-                }
-                let got = got.ok().flatten();
                 if let Some((_, wide, high)) = &got {
                     let cells = (wide.div_ceil(px.0.max(1)), high.div_ceil(px.1.max(1)));
                     pictures.push((key.clone(), *col, *row, cells.0, cells.1));
@@ -1137,16 +1095,7 @@ impl View {
             (String::new(), None, None, 0, false)
         };
         self.render.parts = parts;
-        if !refused.is_empty() {
-            refused.dedup();
-            self.message = refused.join("; ");
-            from.message = self.message.clone();
-        }
         self.render.from = (!pending && (current.is_none() || self.pane.seen == Seen::Read(seen))).then_some(from);
-        // A notice sits in the bottom right corner until the next key: what a script said, or that there are no panes.
-        let hint = (current.is_none() && self.message.is_empty())
-            .then(|| format!("no panes in {}: keys are scripts in {}", self.ws.name, self.keys.display()));
-        note(&mut back, w, hint.as_deref().unwrap_or(&self.message), 1);
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
         self.leave(current.as_deref());
@@ -1336,36 +1285,6 @@ fn spill(text: &str) -> usize {
     if text.len() <= 1 { 0 } else { spread(text).saturating_sub(width(text)) }
 }
 
-/// Puts ` text ` (a pane's state, a message) in the viewer's own colours at the end of the last row of `back`, `w`
-/// wide, `margin` columns from its edge: as much as there is room for, a wide character that would be cut being a
-/// blank. A control character becomes `?`, and the rest is cut into characters as a pane's text is, by the
-/// emulator: so nothing from a file's name or a script's words reaches the terminal as anything but text.
-fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
-    if text.is_empty() {
-        return;
-    }
-    let mut bytes = String::from("\x1b[0;93;48;5;236m"); // (Colour 11 on 236.)
-    let (text, mut count) = ([' '].into_iter().chain(text.chars()).chain([' ']).take(SIZE_MAX / 2), 0);
-    bytes.extend(text.inspect(|_| count += 1).map(|c| if c.is_control() { '?' } else { c }));
-    // One row with room for all of it and a column to spare, so that nothing wraps.
-    let mut term = Term::new(2 * count + 1, 1);
-    term.feed(bytes.as_bytes());
-    let cell = |x: usize| term.shown().cell_at(0, x);
-    let row = back.len().checked_sub(w).and_then(|at| back.get_mut(at..)).unwrap_or_default();
-    let room = term.shown().cursor().col().min(row.len().saturating_sub(margin));
-    let x = row.len().saturating_sub(room + margin);
-    // What is written over the right half of a wide character takes its left half with it.
-    if room > 0
-        && row.get(x).is_some_and(|c| c.width == Width::Tail)
-        && let Some(left) = row.get_mut(x.wrapping_sub(1))
-    {
-        left.set(blank(left.style));
-    }
-    for (i, slot) in row.iter_mut().skip(x).take(room).enumerate() {
-        slot.set(fit_cell(cell(i), || cell(i + 1), i + 1 == room));
-    }
-}
-
 /// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
 fn order(pane: &Path, ctl: &Ctl) -> bool {
     let line = format!("{ctl}\n");
@@ -1526,7 +1445,6 @@ impl Pane {
             _ => SIZE_MAX,
         };
         let screen = Shown::read(&styled, cols, &fact("shown/cursor", 64), &fact("modes", 256));
-        let state = fact("state", 64).trim_end().to_string();
         let title = crate::clean(fact("title", 1024).lines().next().unwrap_or_default(), 256);
         // A picture is kept only if it lies on a screen of the largest size there is. A first row
         // below 0 says how many of its rows are above the screen, each as high as the line's last
@@ -1544,8 +1462,7 @@ impl Pane {
         // (Nor is a first read kept that was taken while a living holder was writing.)
         let now = generation(&self.path, self.looked);
         if now.map(|(s, _)| s) == seen && !(now.is_some_and(|(_, odd)| odd) && held) {
-            (self.seen, self.screen, self.state, self.title, self.pictures) =
-                (Seen::Read(seen), screen, state, title, pictures);
+            (self.seen, self.screen, self.title, self.pictures) = (Seen::Read(seen), screen, title, pictures);
         }
     }
 }
@@ -1562,31 +1479,31 @@ mod tests {
         fs::create_dir(dir.0.join("shown")).unwrap();
         let put = |files: &[(&str, &str)]| files.iter().for_each(|(f, t)| fs::write(dir.0.join(f), t).unwrap());
         let mark = |text: &str| crate::replace(dir.0.join("generation"), text.as_bytes()).unwrap();
-        fn snap(p: &Pane, col: usize) -> (Seen, &str, &str, Option<&str>) {
-            (p.seen, &p.state, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
+        fn snap(p: &Pane, col: usize) -> (Seen, &str, Option<&str>) {
+            (p.seen, &p.title, p.screen.cell_at(0, col).map(|c| c.text))
         }
         let side = |n| std::num::NonZeroU16::new(n).unwrap();
         let asked = Some(Ctl::Resize { cols: side(80), rows: side(24), cell: None });
         let mut pane = Pane { path: dir.0.clone(), asked: asked.clone(), ..Pane::default() };
         let stamp_of = |g: Gen| g.map(|(s, _)| s);
         // Absent generation commits seen = Read(None); bad `size` rows fall back to SIZE_MAX.
-        put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2"), ("state", "done\n")]);
+        put(&[("shown/screen.styled", "abcdef\n"), ("size", "3 0\n"), ("title", "hi\x07!\n2")]);
         pane.looked = generation(&dir.0, pane.looked);
         pane.read(stamp_of(pane.looked), false);
-        assert_eq!(snap(&pane, 5), (Seen::Read(None), "done", "hi!", Some("f")));
+        assert_eq!(snap(&pane, 5), (Seen::Read(None), "hi!", Some("f")));
         // Torn read keeps prior snapshot (including screen cells) and sent controls untouched.
         mark("2\n");
         pane.looked = generation(&dir.0, pane.looked);
-        put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n"), ("state", "new\n")]);
+        put(&[("shown/screen.styled", "NEW\n"), ("size", "2 2\n"), ("title", "new\n")]);
         mark("40\n");
         pane.read(stamp_of(pane.looked), true);
-        assert_eq!((snap(&pane, 5), &pane.asked), ((Seen::Read(None), "done", "hi!", Some("f")), &asked));
+        assert_eq!((snap(&pane, 5), &pane.asked), ((Seen::Read(None), "hi!", Some("f")), &asked));
         // Matching even generation commits and clips to `size.0`; extra or non-numeric token falls back to SIZE_MAX.
         pane.looked = generation(&dir.0, pane.looked);
         pane.read(stamp_of(pane.looked), true);
         assert_eq!(
             (snap(&pane, 1), pane.screen.cell_at(0, 2)),
-            ((Seen::Read(stamp_of(pane.looked)), "new", "new", Some("E")), None)
+            ((Seen::Read(stamp_of(pane.looked)), "new", Some("E")), None)
         );
         for (size, gen_text) in [("2 2 1\n", "600\n"), ("2 bad\n", "6002\n")] {
             put(&[("size", size)]);

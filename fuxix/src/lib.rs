@@ -285,11 +285,6 @@ pub fn open_fifo(path: impl AsRef<Path>) -> io::Result<File> {
     if file.metadata()?.file_type().is_fifo() { Ok(file) } else { Err(io::ErrorKind::InvalidInput.into()) }
 }
 
-/// Whether an open to write failed because the FIFO has no reader (ENXIO, 6 on both systems).
-pub fn no_reader(error: &Error) -> bool {
-    error.raw_os_error() == Some(6)
-}
-
 /// A FIFO of the caller's own, made anew (what was there of that name goes) and opened once, to
 /// read and to write without waiting: a writer leaving is then never the end of the file.
 pub fn fifo(path: impl AsRef<Path>) -> io::Result<File> {
