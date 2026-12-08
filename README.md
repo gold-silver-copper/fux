@@ -531,7 +531,6 @@ viewer, a line at a time (a line over 4096 bytes is dropped whole, and the corne
 | `pane NAME` | shows that tab (a name that is no tab is said in the corner) |
 | `next`, `prev` | shows the next or the previous tab, round |
 | `show DIR` | shows the pane DIR (a whole path), wherever it is, and keys go to it, until it ends or another `show` or `pane` comes; the panes shown are a stack: when one ends, the one shown before it again if it lives, else the tab with the focus (`pane` empties it) |
-| `resize DIR` | sends the pane DIR (a whole path) the viewer's terminal size, including the cell size in pixels when known, without showing it |
 | anything else | says it in the bottom right corner until the next key (its first 200 characters) |
 
 Writing the same lines to the viewer's FIFO (`ctl` in the viewer's folder, below) does the
@@ -622,8 +621,7 @@ in a folder brings the menu back after each script it ran.
 The defaults under `keys/C-b.d/`: `c` a new tab (your shell, started where the focused pane's
 program says it is, its `cwd`, else where the viewer was started), `n` `p` the next and
 previous tab and `l` the tab shown before this one (each says in the corner which:
-`4/9 build · make`), `1`…`9` the tab in that place, `r` send the selected tab the viewer's
-terminal size without going to it, `x` then `y` close the tab
+`4/9 build · make`), `1`…`9` the tab in that place, `x` then `y` close the tab
 (`"$(fux lib)"/close`) or `k` hang up its program (`kill` on its `ctl`), `d` detach, `C-b`
 send C-b itself, `[` the tab's text in the editor, at the last command's prompt where the shell
 marks its prompts (else at its end; while a program has the alternate screen, that screen
@@ -632,8 +630,7 @@ for bash from 4.4 on, `PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'; PS0='\e]133;C\a
 PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'`). Whether a pane closes when its
 shell exits is the script's choice too: the defaults start not your shell but `keys/.shell`,
 a few lines that run it and then close the pane with `"$(fux lib)"/close` (it asks
-`"$(fux lib)"/here` which folder that is, so a pane renamed meanwhile closes too). With an existing keys folder,
-copy `keys/C-b.d/r` into its `C-b.d/` after upgrading fux to add just that binding.
+`"$(fux lib)"/here` which folder that is, so a pane renamed meanwhile closes too).
 
 The editor keys put the pane's text in one private file (`.text.XXXXXX` in the session) and
 open it in a new tab, in `.editor` in the keys directory if you made one (run with the file as

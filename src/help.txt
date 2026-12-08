@@ -261,11 +261,10 @@ types into it. No bar, no tab names, no splits. Which tab is shown is the viewer
 viewers choose apart. A key with a file of its name in the keys directory runs it, and every
 other key goes to the pane shown. The prefix C-b (\002) is such a file: it shows the tabs, with
 the chosen one's screen, in a pane of its own; a key of keys/C-b.d/ then runs on the tab chosen
-(arrows choose, Enter goes, r sends the viewer's size to the tab, / filters, Escape closes it).
+(arrows choose, Enter goes, / filters, Escape closes it).
 A key script tells the viewer what to do by printing lines, and anyone can write them to the
 viewer's FIFO: pane NAME, next, prev, workspace NAME, show DIRECTORY (that pane, wherever it
-is, with every key, until it ends; then the one shown before it, if it lives), resize DIRECTORY
-(send that pane the viewer's size without showing it), quit; any other
+is, with every key, until it ends; then the one shown before it, if it lives), quit; any other
 line is said in its corner.
 To see what a person would, run the viewer in a pane of ANOTHER workspace and read it:
     V=$(COLUMNS=100 LINES=30 fux start agent-view/v -- fux view agent-demo)
