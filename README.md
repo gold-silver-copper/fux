@@ -624,8 +624,8 @@ in a folder brings the menu back after each script it ran.
 
 The defaults under `keys/C-b.d/`: `c` a new tab (your shell, started where the focused pane's
 program says it is, its `cwd`, else where the viewer was started), `n` `p` the next and
-previous tab and `l` the tab shown before this one (each says in the corner which:
-`4/9 build · make`), `1`…`9` the tab in that place, `x` then `y` close the tab
+previous tab and `l` the tab shown before this one, `1`…`9` the tab in that place,
+`x` then `y` close the tab
 (`"$(fux lib)"/close`) or `k` hang up its program (`kill` on its `ctl`), `d` detach, `C-b`
 send C-b itself, `[` the tab's text in the editor, at the last command's prompt where the shell
 marks its prompts (else at its end; while a program has the alternate screen, that screen

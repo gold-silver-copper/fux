@@ -1,7 +1,7 @@
 #!/bin/sh
 # .go next|prev|last|N|NAME|=NAME [WORKSPACE]: shows a tab of WORKSPACE (its directory; default: the one
-# shown), and says in the viewer's corner which: `4/9 build · make`. N counts the tabs in the
-# order the viewer has them (the order they were born, 1 first); last is the tab shown before this one.
+# shown). N counts the tabs in the order the viewer has them (the order they were born, 1 first);
+# last is the tab shown before this one.
 # Next and prev count from `pane`; the tab left, noted for `last`, is `shown` if the key's folder has
 # that link (the picker's, where `pane` is the tab chosen), else `pane`.
 # Run by a key's script, in its folder. It notes in the cache ($XDG_CACHE_HOME, else ~/.cache, in
@@ -73,9 +73,4 @@ if [ -n "$was" ] && [ "$was" != "$to" ]; then
   seen "$w/$was"
 fi
 seen "$w/$to"
-# (The title is a program's, one line with no control character but what a program may say: it is
-# printed as text, never read by echo, whose backslashes would make it lines of commands.)
-title=; [ -f "$w/$to/title" ] && IFS= read -r title < "$w/$to/title"
-case $title in *[[:cntrl:]]*) title=$(printf '%s' "$title" | LC_ALL=C tr '\001-\037\177' ' ') ;; esac
 printf 'pane %s\n' "$to"
-printf '%s\n' "$j/$n $to${title:+ · $title}"
