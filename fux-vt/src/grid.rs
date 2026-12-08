@@ -4,7 +4,7 @@
 use crate::width::width;
 use crate::{Links, Style, UNDRAWN};
 use alloc::{string::String, vec::Vec};
-use core::ops::{Deref, Range, RangeInclusive};
+use core::ops::{Range, RangeInclusive};
 
 /// The most bytes one character (a cluster) may have: what would make it longer is dropped.
 pub(crate) const CLUSTER_MAX: usize = 128;
@@ -28,6 +28,15 @@ thread_local! {
 #[cfg(test)]
 fn row_text_max() -> usize {
     ROW_ROOM.get().min(ROW_TEXT_MAX)
+}
+
+/// Appends `c` to `old` inside stack buffer `buf`, returning `None` if the cluster would exceed `CLUSTER_MAX`.
+pub(crate) fn append_char<'a>(buf: &'a mut [u8; CLUSTER_MAX + 4], old: &str, c: char) -> Option<&'a str> {
+    let len = old.len() + c.len_utf8();
+    let (head, tail) = buf.split_at_mut_checked(old.len()).filter(|_| len <= CLUSTER_MAX)?;
+    head.copy_from_slice(old.as_bytes());
+    c.encode_utf8(tail);
+    core::str::from_utf8(buf.get(..len)?).ok()
 }
 
 /// A cell's text: one character, as its UTF-8 (zeros after it), or more (a cluster), kept in its
@@ -252,6 +261,7 @@ impl Row {
 
     /// Adds the text of `cells`, cells of its own, to `out`.
     pub(crate) fn push_text(&self, cells: &[Cell], out: &mut String) {
+        out.reserve(cells.len());
         for cell in cells {
             match cell.glyph {
                 Glyph::Narrow(Text::Char([byte @ 1..0x80, ..])) => out.push(char::from(byte)),
@@ -321,7 +331,7 @@ impl Row {
     }
 
     /// Writes `blank` over `cells`. Its first cell written over, the row goes on from none.
-    fn fill(&mut self, cells: Range<usize>, blank: Cell) {
+    pub(crate) fn fill(&mut self, cells: Range<usize>, blank: Cell) {
         let end = cells.end.min(self.len());
         if cells.start >= end {
             return;
@@ -406,7 +416,7 @@ impl Row {
     /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
     /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
     /// says what has).
-    fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
+    pub(crate) fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
         let end = col + 1 + usize::from(wide);
         if end > self.len() {
             return false;
@@ -418,6 +428,63 @@ impl Row {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
         true
+    }
+
+    /// Writes printable ASCII `bytes` in `style` and `link` starting at `col` if they fit within row width.
+    pub(crate) fn put_ascii(&mut self, col: usize, bytes: &[u8], (style, link): (Style, u16)) {
+        if col + bytes.len() > self.len() {
+            return;
+        }
+        let make = |byte: &u8| Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style, link };
+        if col >= self.cells.len() {
+            if col > self.cells.len() {
+                self.cells.resize(col, Cell::DEFAULT);
+            }
+            self.cells.extend(bytes.iter().map(make));
+            return;
+        }
+        let over = (self.cells.len() - col).min(bytes.len());
+        let (head, tail) = bytes.split_at(over);
+        if let Some(cells) = self.cells.get_mut(col..col + over) {
+            for (cell, byte) in cells.iter_mut().zip(head) {
+                *cell = make(byte);
+            }
+        }
+        self.cells.extend(tail.iter().map(make));
+    }
+
+    /// Writes a single pre-encoded UTF-8 character (`bytes`) at `col` without re-decoding or cluster table work.
+    pub(crate) fn put_char(&mut self, col: usize, bytes: [u8; 4], wide: bool, (style, link): (Style, u16)) {
+        let end = col + 1 + usize::from(wide);
+        if end > self.len() {
+            return;
+        }
+        let lead = Cell {
+            glyph: if wide { Glyph::Wide(Text::Char(bytes)) } else { Glyph::Narrow(Text::Char(bytes)) },
+            style,
+            link,
+        };
+        if col >= self.cells.len() {
+            if col > self.cells.len() {
+                self.cells.resize(col, Cell::DEFAULT);
+            }
+            self.cells.push(lead);
+            if wide {
+                self.cells.push(Cell { glyph: Glyph::WideTail, style, link });
+            }
+        } else if let Some(cells) = self.slice_mut(col..end) {
+            if let Some(first) = cells.first_mut() {
+                *first = lead;
+            }
+            if wide && let Some(second) = cells.get_mut(1) {
+                *second = Cell { glyph: Glyph::WideTail, style, link };
+            }
+        }
+    }
+
+    /// Clears link ids on all stored cells in this row.
+    pub(crate) fn clear_links(&mut self) {
+        self.cells.iter_mut().for_each(|cell| cell.link = 0);
     }
 
     /// Puts `cell` of row `from` after its cells, with what it has room for of its text (`kept`),
@@ -467,18 +534,19 @@ impl Row {
     }
 }
 
-/// The rows of a screen, every one `cols` cells. They may be moved about and written over,
-/// never added, taken away or made another width but by `resize`.
+/// The rows of a screen, every one `cols` cells, stored as a circular buffer (`head` is row 0) so
+/// full-screen scrolls rotate in O(1) without moving memory.
 #[derive(Clone, Default)]
 pub(crate) struct Grid {
     cols: usize,
     rows: Vec<Row>,
+    head: usize,
 }
 
 impl Grid {
     /// `rows` made a grid of `height` rows, `cols` wide (as `resize` makes it).
     pub fn new(cols: usize, rows: Vec<Row>, height: usize, cell: Cell) -> Grid {
-        let mut grid = Grid { cols, rows };
+        let mut grid = Grid { cols, rows, head: 0 };
         grid.resize(cols, height, cell);
         grid
     }
@@ -487,13 +555,47 @@ impl Grid {
         self.cols
     }
 
-    pub fn into_rows(self) -> Vec<Row> {
-        self.rows
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn idx(&self, row: usize) -> Option<usize> {
+        let len = self.rows.len();
+        (row < len).then(|| {
+            let i = self.head + row;
+            if i >= len { i - len } else { i }
+        })
+    }
+
+    pub fn get(&self, row: usize) -> Option<&Row> {
+        self.rows.get(self.idx(row)?)
+    }
+
+    pub fn first(&self) -> Option<&Row> {
+        self.get(0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Row> + Clone {
+        let (low, high) = self.rows.split_at(self.head);
+        high.iter().chain(low.iter())
+    }
+
+    fn get_mut(&mut self, row: usize) -> Option<&mut Row> {
+        let i = self.idx(row)?;
+        self.rows.get_mut(i)
+    }
+
+    fn flatten(&mut self) {
+        if self.head != 0 {
+            self.rows.rotate_left(self.head);
+            self.head = 0;
+        }
     }
 
     /// Makes it `cols` wide and `height` rows: a row is cut (a wide character cut in two
     /// leaves a blank) or padded with `cell`, and rows of `cell` come in below.
     pub fn resize(&mut self, cols: usize, height: usize, cell: Cell) {
+        self.flatten();
         self.rows.resize_with(height, || Row::default().end(cols, cell, false, false));
         for row in &mut self.rows {
             if let Some(lead) = cols.checked_sub(1).and_then(|lead| row.cells.get(lead).copied())
@@ -514,7 +616,7 @@ impl Grid {
 
     /// Writes `blank` over `cells` of row `row` (`Row::fill`).
     pub fn fill(&mut self, row: usize, cells: Range<usize>, blank: Cell) {
-        if let Some(row) = self.rows.get_mut(row) {
+        if let Some(row) = self.get_mut(row) {
             row.fill(cells, blank);
         }
     }
@@ -522,7 +624,7 @@ impl Grid {
     /// `f` on each of cells `cells` of row `row`; then half of a wide character left is a blank, and a gap there is
     /// none. Whether the row goes on from the one above stays as it was.
     pub fn each(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Cell)) {
-        if let Some(row) = self.rows.get_mut(row)
+        if let Some(row) = self.get_mut(row)
             && let Some(slice) = row.slice_mut(cells)
         {
             slice.iter_mut().for_each(|cell| {
@@ -537,7 +639,7 @@ impl Grid {
     /// `f` on the looks of each of cells `cells` of row `row`, its text as it was: a gap given more than a blank's
     /// is a gap no more, as one would not be left so (`Term::place`).
     pub fn restyle(&mut self, row: usize, cells: Range<usize>, mut f: impl FnMut(&mut Style)) {
-        if let Some(row) = self.rows.get_mut(row)
+        if let Some(row) = self.get_mut(row)
             && let Some(slice) = row.slice_mut(cells)
         {
             slice.iter_mut().for_each(|cell| {
@@ -567,7 +669,8 @@ impl Grid {
         };
         let (rows, cols) = (room(rows, to.0, end.0), room(cols, to.1, end.1));
         let (mut text, mut taken) = (String::new(), Vec::new());
-        for row in self.rows.get(rows.clone()).into_iter().flatten() {
+        for y in rows.clone() {
+            let Some(row) = self.get(y) else { continue };
             for x in cols.clone() {
                 let Some(cell) = row.raw(x) else { continue };
                 let cut = (x == cols.start && cell.is_tail()) || (x + 1 == cols.end && cell.is_wide());
@@ -579,7 +682,7 @@ impl Grid {
         }
         for (i, (cell, at)) in taken.into_iter().enumerate() {
             let (y, x) = (to.0 + i / cols.len(), to.1 + i % cols.len());
-            if let Some(row) = self.rows.get_mut(y) {
+            if let Some(row) = self.get_mut(y) {
                 row.set(x, cell, text.get(at).unwrap_or_default());
             }
         }
@@ -590,31 +693,33 @@ impl Grid {
 
     /// Writes a character at `col` of row `row` (`Row::put`): false if it has no room there.
     pub fn put(&mut self, row: usize, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
-        self.rows.get_mut(row).is_some_and(|row| row.put(col, text, wide, pen))
+        self.get_mut(row).is_some_and(|row| row.put(col, text, wide, pen))
+    }
+
+    /// Writes a single pre-encoded UTF-8 character at `(row, col)` (`Row::put_char`).
+    pub fn put_char(&mut self, row: usize, col: usize, bytes: [u8; 4], wide: bool, pen: (Style, u16)) {
+        if let Some(row) = self.get_mut(row) {
+            row.put_char(col, bytes, wide, pen);
+        }
     }
 
     /// Writes the printable ASCII `bytes` in `style` and link `link` from `col` of row `row` on, one character a
     /// cell (`Row::put` of each), if they fit there.
-    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], (style, link): (Style, u16)) {
-        if let Some(row) = self.rows.get_mut(row)
-            && col + bytes.len() <= row.len()
-            && let Some(cells) = row.slice_mut(col..col + bytes.len())
-        {
-            for (cell, byte) in cells.iter_mut().zip(bytes) {
-                *cell = Cell { glyph: Glyph::Narrow(Text::Char([*byte, 0, 0, 0])), style, link };
-            }
+    pub fn put_ascii(&mut self, row: usize, col: usize, bytes: &[u8], pen: (Style, u16)) {
+        if let Some(row) = self.get_mut(row) {
+            row.put_ascii(col, bytes, pen);
         }
     }
 
     pub fn set_continues(&mut self, row: usize, continues: bool) {
-        if let Some(row) = self.rows.get_mut(row) {
+        if let Some(row) = self.get_mut(row) {
             row.continues = continues;
         }
     }
 
     /// The last cell of row `row` is a gap.
     pub fn set_gap(&mut self, row: usize) {
-        if let Some(row) = self.rows.get_mut(row)
+        if let Some(row) = self.get_mut(row)
             && let Some(last) = row.len().checked_sub(1)
             && let Some([cell]) = row.slice_mut(last..last + 1)
         {
@@ -626,7 +731,7 @@ impl Grid {
     /// or back over the `n` at `cols.start`, `blank` coming in at `cols.end`. What moved is no gap,
     /// and half a wide character left is a blank.
     pub fn shift(&mut self, row: usize, cols: Range<usize>, n: usize, on: bool, blank: Cell) {
-        if let Some(row) = self.rows.get_mut(row)
+        if let Some(row) = self.get_mut(row)
             && let Some(rest) = row.slice_mut(cols)
         {
             let n = n.min(rest.len());
@@ -659,6 +764,7 @@ impl Grid {
     /// Copies columns `cols` of row `from` onto row `to` (`from != to`), repairing any wide character
     /// cut at either edge and rebasing cluster text into `to`'s own store before compaction can run.
     fn copy_cols(&mut self, from: usize, to: usize, cols: Range<usize>, blank: Cell) {
+        let (Some(from), Some(to)) = (self.idx(from), self.idx(to)) else { return };
         let (source, row) = match self.rows.split_at_mut(from.max(to)) {
             (low, high) if from < to => (low.get(from), high.first_mut()),
             (low, high) => (high.first(), low.get_mut(to)),
@@ -698,17 +804,17 @@ impl Grid {
 
     /// Moves the rows `rows` up by `n` (`up`), those at the top coming in at the bottom, or down.
     pub fn rotate(&mut self, rows: RangeInclusive<usize>, n: usize, up: bool) {
+        let len = self.rows.len();
+        if *rows.start() == 0 && *rows.end() + 1 == len && len > 0 {
+            let n = n % len;
+            self.head = if up { (self.head + n) % len } else { (self.head + len - n) % len };
+            return;
+        }
+        self.flatten();
         if let Some(rows) = self.rows.get_mut(rows) {
             let n = n.min(rows.len());
             if up { rows.rotate_left(n) } else { rows.rotate_right(n) }
         }
-    }
-}
-
-impl Deref for Grid {
-    type Target = [Row];
-    fn deref(&self) -> &[Row] {
-        &self.rows
     }
 }
 

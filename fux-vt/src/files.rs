@@ -3,11 +3,13 @@
 //! them back. No filesystem I/O happens here, so the same formats travel over
 //! disk files, memory, or a network stream.
 
-use crate::grid::{Cell, Grid, Row};
-use crate::width::Joiner;
+#[cfg(test)]
+use crate::Screen;
+use crate::grid::{CLUSTER_MAX, Cell, Grid, Row, append_char};
+use crate::width::{Joiner, width};
 use crate::{
     CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, Picture, SIZE_MAX,
-    Screen, Slot, Style, Term, URI_MAX, Which, colour, with_next,
+    Slot, Style, Term, URI_MAX, Which, apply_sgr, ascii_run, colour, with_next,
 };
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::{self, Write as _};
@@ -80,8 +82,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn read(styled: &str, cols: usize, cursor: &str, modes: &str) -> Shown {
-        let Screen { main, links, .. } = read_screen(styled, cols);
-        let rows = main.grid.into_rows();
+        let (rows, links) = read_rows(styled, cols);
         let mut words = cursor.split_whitespace();
         let mut place = || words.next().and_then(|n| n.parse::<usize>().ok());
         let (row, col) = (place(), place());
@@ -98,66 +99,150 @@ impl Shown {
 }
 
 /// The screen a `styled` text says, `cols` wide and of as many rows as it has lines: cells, looks and links.
+#[cfg(test)]
 pub(crate) fn read_screen(styled: &str, cols: usize) -> Screen {
-    let mut term = Term::reader(cols, styled.lines().count());
-    let mut bytes = String::new();
-    for (row, line) in styled.lines().enumerate().take(SIZE_MAX) {
-        // A row's links are kept if each is ended before the next opens and in its row, and they are
-        // within its bound (the terminal reads their targets as it reads a program's), else dropped.
-        bytes.clear();
-        let _ = write!(bytes, "\x1b[{};1H\x1b[m\x1b]8;;\x1b\\", row + 1);
-        let start = bytes.len();
-        if !read_row(line, true, &mut bytes) {
-            bytes.truncate(start);
-            read_row(line, false, &mut bytes);
-        }
-        let _ = write!(bytes, "\x1b[{};{}H\x1b[m\x1b[K", row + 1, term.screen.cols());
-        term.feed(bytes.as_bytes());
-    }
-    if cols > 0 {
-        let (cols, rows) = (term.screen.cols().saturating_sub(1), term.screen.rows());
-        term.grid().resize(cols, rows, Cell::blank(Style::default()));
-    }
-    term.screen
+    let (rows, links) = read_rows(styled, cols);
+    Screen::from_rows(rows, cols, links)
 }
 
-/// Writes a row of `screen.styled` into `out` for a terminal to read, returning whether its links are as the holder
-/// writes them: each opened with none open and ended in the row, within `LINKS_ROW_MAX`. Anything other than text,
-/// colours and (`links`, else dropped) links becomes `?`.
-fn read_row(mut rest: &str, links: bool, out: &mut String) -> bool {
-    let (mut open, mut canonical, mut markup, mut previous, mut has_text) = (false, true, 0, "", false);
-    while let Some(at) = rest.find(|c: char| c.is_control()) {
-        let (before, after) = rest.split_at(at);
-        let colour = after.strip_prefix("\x1b[").and_then(|sgr| {
-            let end = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':'))?;
-            sgr.get(end..)?.starts_with('m').then_some(2 + end + 1)
-        });
-        // (Its end is looked for no further than the longest target's: a row is read in one pass.)
-        let link = after.strip_prefix("\x1b]8;;").and_then(|uri| {
-            let end = uri.bytes().take(URI_MAX + 1).position(|b| b == 0x1b)?;
-            uri.get(end..)?.starts_with("\x1b\\").then(|| uri.get(..end)).flatten()
-        });
-        let link = link.filter(|uri| uri.bytes().all(|b| matches!(b, 0x21..=0x7e)));
-        has_text |= !before.is_empty();
-        if let Some(uri) = link {
-            canonical &= open == uri.is_empty()
-                && if open { has_text } else { Links::valid(uri) && (has_text || previous != uri) };
-            if !uri.is_empty() {
-                previous = uri;
-            }
-            (has_text, open, markup) = (false, !uri.is_empty(), markup + uri.len() + 7);
-        } else if after.starts_with("\x1b]8") {
-            canonical = false;
-        }
-        let link = link.map(|uri| uri.len() + 7);
-        let kept = colour.or(link.filter(|_| links));
-        out.push_str(before);
-        out.push_str(kept.and_then(|length| after.get(..length)).unwrap_or(if link.is_some() { "" } else { "?" }));
-        let length = colour.or(link).or(after.chars().next().map(char::len_utf8)).unwrap_or(1);
-        rest = after.get(length..).unwrap_or_default();
+/// Decodes `styled` in one pass straight into `(rows, links)`, up to `SIZE_MAX` rows of width `cols.clamp(1, SIZE_MAX)`.
+fn read_rows(styled: &str, cols: usize) -> (Vec<Row>, Links) {
+    let width = cols.clamp(1, SIZE_MAX);
+    let mut links = Links::default();
+    let mut rows: Vec<Row> =
+        styled.lines().take(SIZE_MAX).map(|line| decode_row(line, width, cols == 0, &mut links)).collect();
+    if rows.is_empty() {
+        rows.push(Row::default().end(width, Cell::DEFAULT, false, false));
     }
-    out.push_str(rest);
-    canonical && !open && markup <= LINKS_ROW_MAX
+    (rows, links)
+}
+
+/// Parses an SGR sequence starting right after `\x1b[`, returning bytes consumed (including `m`) if valid.
+fn parse_sgr_from(sgr: &str, style: &mut Style, params: &mut [(u16, bool); 32]) -> Option<usize> {
+    let (mut len, mut val, mut sub) = (0usize, 0u16, false);
+    for (i, b) in sgr.bytes().enumerate() {
+        match b {
+            b'0'..=b'9' => val = val.saturating_mul(10).saturating_add(u16::from(b - b'0')),
+            b';' | b':' => {
+                if let Some(slot) = params.get_mut(len) {
+                    *slot = (val, sub);
+                }
+                (len, val, sub) = (len + 1, 0, b == b':');
+            }
+            b'm' => {
+                if len < 32
+                    && let Some(slot) = params.get_mut(len)
+                {
+                    *slot = (val, sub);
+                    apply_sgr(style, params.get(..len + 1).unwrap_or_default());
+                }
+                return Some(i + 1);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Decodes one line of `screen.styled` directly into a `Row`, validating canonical OSC 8 links in the same pass.
+fn decode_row(mut rest: &str, cols: usize, zero_cols: bool, links: &mut Links) -> Row {
+    let mut row = Row::default().end(cols, Cell::DEFAULT, false, false);
+    let mut params = [(0u16, false); 32];
+    let (mut col, mut style, mut link, mut joiner, mut last_col) =
+        (0usize, Style::DEFAULT, 0u16, Joiner::default(), None);
+    let (mut open, mut canonical, mut markup, mut previous, mut has_text) = (false, true, 0usize, "", false);
+    while let Some(&b0) = rest.as_bytes().first() {
+        if matches!(b0, b' '..=b'~') && !joiner.joins_ascii() {
+            let run = ascii_run(rest.as_bytes());
+            let (chunk, tail) = rest.split_at(run);
+            let take = run.min(cols.saturating_sub(col));
+            if take > 0 {
+                row.put_ascii(col, chunk.as_bytes().get(..take).unwrap_or_default(), (style, link));
+            }
+            last_col = (col + run <= cols).then_some(col + run - 1);
+            col = (col + run).min(cols);
+            joiner = Joiner::of_ascii(chunk.as_bytes().last().copied().unwrap_or(b' '));
+            has_text = true;
+            rest = tail;
+            continue;
+        }
+        if b0 == 0x1b {
+            if let Some(sgr) = rest.strip_prefix("\x1b[")
+                && let Some(used) = parse_sgr_from(sgr, &mut style, &mut params)
+            {
+                rest = sgr.get(used..).unwrap_or_default();
+                continue;
+            }
+            if let Some(uri) = rest
+                .strip_prefix("\x1b]8;;")
+                .and_then(|uri| {
+                    let end = uri.bytes().take(URI_MAX + 1).position(|b| b == 0x1b)?;
+                    uri.get(end..)?.starts_with("\x1b\\").then(|| uri.get(..end)).flatten()
+                })
+                .filter(|uri| uri.bytes().all(|b| matches!(b, 0x21..=0x7e)))
+            {
+                canonical &= open == uri.is_empty()
+                    && if open { has_text } else { Links::valid(uri) && (has_text || previous != uri) };
+                if !uri.is_empty() {
+                    previous = uri;
+                }
+                (has_text, open, markup) = (false, !uri.is_empty(), markup + uri.len() + 7);
+                link = if canonical && markup <= LINKS_ROW_MAX && !uri.is_empty() {
+                    links.find(uri).unwrap_or(0)
+                } else {
+                    0
+                };
+                rest = rest.get(uri.len() + 7..).unwrap_or_default();
+                continue;
+            }
+            if rest.starts_with("\x1b]8") {
+                canonical = false;
+            }
+        }
+        let Some(c) = rest.chars().next() else { break };
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+        has_text = true;
+        let c = if c.is_control() { '?' } else { c };
+        let (joins, columns) = joiner.step(c);
+        if joins {
+            if let Some(lc) = last_col
+                && let Some(cell) = row.raw(lc)
+            {
+                let mut buf = [0u8; CLUSTER_MAX + 4];
+                if let Some(grown) = append_char(&mut buf, row.str(&cell), c) {
+                    let (wide, cell_pen) = (width(grown) == 2, (cell.drawn().style, cell.link));
+                    if wide && !cell.is_wide() {
+                        if zero_cols {
+                            continue;
+                        }
+                        if lc + 2 > cols {
+                            row.fill(lc..lc + 1, Cell::blank(cell.style));
+                            (col, last_col) = (cols, None);
+                        } else if row.kept(grown, true, |x| x == lc || x == lc + 1).0.len() == grown.len() {
+                            row.put(lc, grown, true, cell_pen);
+                            col = lc + 2;
+                        }
+                    } else {
+                        row.put(lc, grown, wide, cell_pen);
+                    }
+                }
+            }
+        } else if columns == 0 || col >= cols || (columns == 2 && zero_cols) {
+            last_col = None;
+        } else if columns == 2 && col + 1 == cols {
+            row.fill(col..col + 1, Cell::blank(style));
+            (col, last_col) = (cols, None);
+        } else {
+            let mut buf = [0u8; 4];
+            c.encode_utf8(&mut buf);
+            row.put_char(col, buf, columns == 2, (style, link));
+            (last_col, col) = (Some(col), col + columns);
+        }
+    }
+    if !(canonical && !open && markup <= LINKS_ROW_MAX) {
+        row.clear_links();
+    }
+    row
 }
 
 impl Modes {
@@ -312,9 +397,9 @@ pub(crate) fn row_text(row: &Row, goes_on: bool, out: &mut String) {
 }
 
 /// The rows of a screen, each on a line as `row` writes it (with whether the next goes on from it).
-fn lines(grid: &[Row], mut row: impl FnMut(&Row, bool, &mut String)) -> String {
+fn lines(grid: &Grid, mut row: impl FnMut(&Row, bool, &mut String)) -> String {
     let mut out = String::new();
-    for (cells, goes_on) in with_next(grid) {
+    for (cells, goes_on) in with_next(grid.iter()) {
         row(cells, goes_on, &mut out);
         out.push('\n');
     }
@@ -331,8 +416,12 @@ fn lines(grid: &[Row], mut row: impl FnMut(&Row, bool, &mut String)) -> String {
 fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &mut String) {
     let cells = row.cells();
     let mut joiner = Joiner::default();
-    let plain = Style::default();
+    let plain = Style::DEFAULT;
+    let has_palette = !palette.is_empty();
     let own = |color: Color, default: Option<Slot>| {
+        if !has_palette {
+            return color;
+        }
         let slot = match color {
             Color::Default => default,
             Color::Indexed(n) => Some(Slot::Indexed(n)),
@@ -343,15 +432,21 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     // (A blank at a row's end is not told for a foreground of its own alone: it shows none.)
     let blank = Cell::blank(plain).with_style(Style { fg: own(Color::Default, Some(Slot::Foreground)), ..plain });
     // (An underline with no colour of its own has the text's; a cell's protection is not told.)
-    let look = |cell: &Cell| {
-        let Style { fg, bg, ul, .. } = cell.style;
+    let look_style = |style: Style| {
+        if !has_palette {
+            return style.visual();
+        }
+        let Style { fg, bg, ul, .. } = style;
         let (fg, bg, ul) = (own(fg, Some(Slot::Foreground)), own(bg, Some(Slot::Background)), own(ul, None));
+        Style { fg, bg, ul, ..style.visual() }
+    };
+    let look = |cell: &Cell| {
         let cell = if cell.is_gap() { Cell::space(cell.style) } else { *cell };
-        cell.with_style(Style { fg, bg, ul, ..cell.style.visual() })
+        cell.with_style(look_style(cell.style))
     };
     // (A row that goes on in the next keeps the blanks at its end, as in `plain`.)
     let gap = row.len().checked_sub(1).and_then(|last| cells.get(last)).filter(|c| goes_on && c.is_gap());
-    let custom_bg = own(Color::Default, Some(Slot::Background)) != Color::Default;
+    let custom_bg = has_palette && own(Color::Default, Some(Slot::Background)) != Color::Default;
     let used = match (goes_on, custom_bg) {
         (true, _) => row.len() - usize::from(gap.is_some()),
         (false, true) => row.len(),
@@ -361,7 +456,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
     let (mut style, mut link, mut markup) = (plain, 0, 0);
     let cells = (0..used).map(|x| (cells.get(x).unwrap_or(&Cell::DEFAULT), false)).chain(gap.map(|gap| (gap, true)));
     for (cell, gap) in cells.filter(|(cell, _)| !cell.is_tail()) {
-        let (now, id) = (look(cell).style, cell.link);
+        let (now, id) = (look_style(cell.style), cell.link);
         if id != link {
             if core::mem::take(&mut link) != 0 {
                 links.tell(0, out);
@@ -380,10 +475,11 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
         }
         // Two characters that would read back as one are kept apart by U+200B, which
         // takes no room and is no part of either.
-        if joiner.apart(row.str(cell)) {
+        let text = row.str(cell);
+        if joiner.apart(text) {
             out.push('\u{200b}');
         }
-        out.push_str(row.str(cell));
+        out.push_str(text);
     }
     if style != plain {
         out.push_str("\x1b[m");
@@ -395,7 +491,7 @@ fn row_styled(row: &Row, goes_on: bool, palette: &Palette, links: &Links, out: &
 
 /// Adds the rows of a screen that go on from the row above (the text wrapped into them) to `out` as a line of
 /// numbers from 0: what its text cannot say. The main screen's first row may go on from history's last line.
-fn goes_on(mut out: String, term: &Term, grid: &[Row], main: bool) -> String {
+fn goes_on(mut out: String, term: &Term, grid: &Grid, main: bool) -> String {
     let open = term.tail.open.is_some() && main;
     let rows = grid.iter().enumerate().filter(|(y, row)| row.continues() && (*y > 0 || open));
     rows.enumerate().for_each(|(i, (y, _))| _ = write!(out, "{}{y}", if i == 0 { "" } else { " " }));

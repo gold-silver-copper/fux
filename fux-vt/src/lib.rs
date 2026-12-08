@@ -18,7 +18,7 @@ pub mod width;
 
 pub use crate::base64::encode_base64 as base64_encode;
 pub use crate::frame::Frame;
-use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins};
+use crate::grid::{CLUSTER_MAX, Cell, Grid, Margins, append_char};
 pub use crate::grid::{CellRef, Row, Width};
 use crate::width::{Joiner, width};
 use alloc::borrow::ToOwned as _;
@@ -171,33 +171,52 @@ impl Style {
 
     /// The SGR codes of a colour, each after a `;`: `base` is 30 for the text's, 40 for the
     /// background's, 50 for the underline's (which has the long form only).
-    fn colour(out: &mut String, base: u16, color: Color, colons: bool) {
-        let _ = match color {
-            Color::Default => Ok(()),
-            Color::Indexed(n @ 0..8) if base != 50 => write!(out, ";{}", base + u16::from(n)),
-            Color::Indexed(n @ 8..16) if base != 50 => write!(out, ";{}", base + 52 + u16::from(n)),
-            Color::Indexed(n) if colons => write!(out, ";{}:5:{n}", base + 8),
-            Color::Indexed(n) => write!(out, ";{};5;{n}", base + 8),
-            Color::Rgb(r, g, b) if colons => write!(out, ";{}:2::{r}:{g}:{b}", base + 8),
-            Color::Rgb(r, g, b) => write!(out, ";{};2;{r};{g};{b}", base + 8),
-        };
+    fn colour(out: &mut String, base: u8, color: Color, colons: bool) {
+        let sep = if colons { ':' } else { ';' };
+        match color {
+            Color::Default => {}
+            Color::Indexed(n @ 0..8) if base != 50 => push_semi_u8(out, base + n),
+            Color::Indexed(n @ 8..16) if base != 50 => push_semi_u8(out, base + 52 + n),
+            Color::Indexed(n) => {
+                push_semi_u8(out, base + 8);
+                out.push(sep);
+                out.push('5');
+                out.push(sep);
+                push_u8(out, n);
+            }
+            Color::Rgb(r, g, b) => {
+                push_semi_u8(out, base + 8);
+                out.push(sep);
+                out.push('2');
+                if colons {
+                    out.push(':');
+                }
+                for c in [r, g, b] {
+                    out.push(sep);
+                    push_u8(out, c);
+                }
+            }
+        }
     }
 
     /// The SGR codes of its looks and of its two colours, each after a `;`: with `colons`, an underline with its kind.
     fn codes(self, out: &mut String, colons: bool) {
         let mut looks = LOOKS.iter().filter(|look| self.flags & look.1 != 0).map(|look| look.0).peekable();
-        if let Some(bold) = looks.next_if_eq(&1) {
-            let _ = write!(out, ";{bold}");
+        if looks.next_if_eq(&1).is_some() {
+            out.push_str(";1");
         }
-        let _ = match (self.underline, self.kind().filter(|_| colons)) {
-            (_, Some(kind)) => write!(out, ";4:{kind}"),
-            (Some(_), None) => write!(out, ";4"),
-            (None, None) => Ok(()),
-        };
+        match (self.underline, self.kind().filter(|_| colons)) {
+            (_, Some(kind)) => {
+                out.push_str(";4:");
+                push_u8(out, kind);
+            }
+            (Some(_), None) => out.push_str(";4"),
+            (None, None) => {}
+        }
         if let Some(blink) = self.blink {
-            let _ = write!(out, ";{}", blink as u8);
+            push_semi_u8(out, blink as u8);
         }
-        looks.for_each(|code| _ = write!(out, ";{code}"));
+        looks.for_each(|code| push_semi_u8(out, byte(code)));
         Style::colour(out, 30, self.fg, colons);
         Style::colour(out, 40, self.bg, colons);
     }
@@ -214,13 +233,30 @@ impl Style {
             let start = out.len();
             out.push_str("\x1b[");
             if let Some(kind) = self.kind() {
-                let _ = write!(out, ";4:{kind}");
+                out.push_str(";4:");
+                push_u8(out, kind);
             }
             Style::colour(out, 50, self.ul, true);
             out.remove(start + 2);
             out.push('m');
         }
     }
+}
+
+/// Appends decimal `n` without `core::fmt` overhead.
+fn push_u8(out: &mut String, n: u8) {
+    if n >= 100 {
+        out.push(char::from(b'0' + n / 100));
+    }
+    if n >= 10 {
+        out.push(char::from(b'0' + (n / 10) % 10));
+    }
+    out.push(char::from(b'0' + n % 10));
+}
+
+fn push_semi_u8(out: &mut String, n: u8) {
+    out.push(';');
+    push_u8(out, n);
 }
 
 /// A colour as a program or a terminal gives one, its first eight bits of each part: `#` and
@@ -280,6 +316,10 @@ impl fmt::Display for Slot {
 }
 
 impl Palette {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn get(&self, slot: Slot) -> Option<[u8; 3]> {
         self.0.get(&slot).copied()
     }
@@ -328,7 +368,7 @@ impl Links {
     }
 
     /// The link of `uri`: the one kept, else a new one in a free place, if one is left.
-    fn find(&mut self, uri: &str) -> Option<u16> {
+    pub(crate) fn find(&mut self, uri: &str) -> Option<u16> {
         // FNV-1a: it only spares comparing most kept targets, so its quality bounds nothing.
         let hash =
             uri.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -604,6 +644,12 @@ struct Csi {
 impl Csi {
     fn params(&self) -> &[(u16, bool)] {
         self.params.get(..usize::from(self.len)).unwrap_or(&self.params)
+    }
+
+    /// Resets scalar fields without zeroing the 128-byte `params` array (only `0..len` is ever read).
+    fn reset(&mut self) {
+        (self.len, self.param, self.sub, self.private, self.inter, self.bare, self.huge, self.too_long) =
+            Default::default();
     }
 }
 
@@ -892,26 +938,24 @@ impl Screen {
     pub fn pictures(&self) -> &[Picture] {
         &self.buffer().pictures
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_rows(rows: Vec<Row>, cols: usize, links: Links) -> Screen {
+        let mut screen = Term::new(cols, rows.len()).screen;
+        screen.main.grid = Grid::new(cols.clamp(1, SIZE_MAX), rows, screen.rows(), Cell::DEFAULT);
+        screen.links = links;
+        screen
+    }
 }
 
 impl Term {
     pub fn new(cols: usize, rows: usize) -> Term {
-        Term::sized(cols, rows, true)
-    }
-
-    /// A reader's (of `screen.styled`): no wrap, and one column more, also past the widest: there a longer line ends,
-    /// cut off; and no alternate screen nor tab stops (its text never asks for them).
-    pub(crate) fn reader(cols: usize, rows: usize) -> Term {
-        Term::sized(cols, rows, false)
-    }
-
-    fn sized(cols: usize, rows: usize, wrap: bool) -> Term {
-        let (cols, rows) = (cols.clamp(usize::from(wrap), SIZE_MAX) + usize::from(!wrap), rows.clamp(1, SIZE_MAX));
-        let buffer = |rows| Buffer { grid: Grid::new(cols, Vec::new(), rows, Cell::DEFAULT), ..Buffer::default() };
+        let (cols, rows) = (cols.clamp(1, SIZE_MAX), rows.clamp(1, SIZE_MAX));
+        let buffer = || Buffer { grid: Grid::new(cols, Vec::new(), rows, Cell::DEFAULT), ..Buffer::default() };
         Term {
             screen: Screen {
-                main: buffer(rows),
-                alt: buffer(if wrap { rows } else { 0 }),
+                main: buffer(),
+                alt: buffer(),
                 which: Which::Main,
                 cursor: Cursor::default(),
                 cursor_shown: true,
@@ -920,7 +964,7 @@ impl Term {
                 report_size: false,
                 report_theme: false,
                 modes: Modes::default(),
-                autowrap: wrap,
+                autowrap: true,
                 declrmm: false,
                 reverse: false,
                 links: Links::default(),
@@ -933,7 +977,7 @@ impl Term {
             saved_mouse: (MouseMode::Off, MouseMode::Off),
             guard: Guard::Off,
             extent: 0,
-            tabs: if wrap { (0..SIZE_MAX).map(|c| c % 8 == 0).collect() } else { Vec::new() },
+            tabs: (0..SIZE_MAX).map(|c| c % 8 == 0).collect(),
             last: '\0',
             cluster: None,
             under: String::new(),
@@ -1175,7 +1219,7 @@ impl Term {
         })?;
         let before = if first == 0 && goes_on(0) { self.tail.open.unwrap_or(0) } else { 0 };
         let mut left = bytes.checked_sub(before)?;
-        for (y, (row, goes_on)) in with_next(main).enumerate().skip(first) {
+        for (y, (row, goes_on)) in with_next(main.iter()).enumerate().skip(first) {
             for x in 0..row.len() - usize::from(goes_on && row.gap()) {
                 let len = row.cells().get(x).map_or(1, |cell| row.str(cell).len());
                 let Some(rest) = left.checked_sub(len) else { return Some((y, x)) };
@@ -1407,13 +1451,14 @@ impl Term {
         // that is dropped, it is where the rows that stay begin; on a row that moves, it moves.
         if kept {
             self.settle();
-            // (Asked first: a flood scrolls two million times past no mark.)
-            if !self.marks.is_empty() {
+        }
+        if !self.marks.is_empty() {
+            if kept {
                 self.mark_texts(0..n);
             }
+            self.scroll_marks(from, bottom, 0..usize::MAX, n, up);
         }
-        self.scroll_marks(from, bottom, 0..usize::MAX, n, up);
-        if self.screen.buffer().grid.get(from..=bottom).is_none() {
+        if from > bottom || bottom >= self.screen.rows() {
             return;
         }
         if up {
@@ -1436,7 +1481,9 @@ impl Term {
         if !kept {
             self.parts(if up { from } else { from + n });
         }
-        self.parts(bottom + 1);
+        if bottom + 1 < self.screen.rows() {
+            self.parts(bottom + 1);
+        }
     }
 
     /// Scrolls columns `left..=right` of rows `from..=bottom` up (`up`) or down by `n`,
@@ -1549,14 +1596,8 @@ impl Term {
             return;
         };
         // (The character grown by `c`, built where it costs no allocation.)
-        let old = cells.str(&cell);
-        let (mut bytes, len) = ([0; CLUSTER_MAX + 4], old.len() + c.len_utf8());
-        if let Some((head, tail)) = bytes.split_at_mut_checked(old.len()).filter(|_| len <= CLUSTER_MAX) {
-            head.copy_from_slice(old.as_bytes());
-            c.encode_utf8(tail);
-        }
-        let grown = bytes.get(..len).filter(|_| len <= CLUSTER_MAX).and_then(|bytes| core::str::from_utf8(bytes).ok());
-        let Some(grown) = grown else {
+        let mut bytes = [0; CLUSTER_MAX + 4];
+        let Some(grown) = append_char(&mut bytes, cells.str(&cell), c) else {
             return self.refuse("a character lost its end: it was over 128 bytes");
         };
         // (A cell joined is drawn, as any written.)
@@ -1565,7 +1606,10 @@ impl Term {
         // put again, in a place of its own (if it has room for its text there), and at a row's end
         // it wraps whole.
         let widens = wide && !was_wide;
-        if widens && col + 2 <= limit && self.kept(row, col, grown, true, self.insert.then_some(1)).0.len() < len {
+        if widens
+            && col + 2 <= limit
+            && self.kept(row, col, grown, true, self.insert.then_some(1)).0.len() < grown.len()
+        {
             return;
         }
         if widens {
@@ -1865,7 +1909,7 @@ impl Term {
         }
         let up = wrapped.len().saturating_sub(rows);
         // The rows above the screen go to history, which never gives them back.
-        for (row, goes_on) in with_next(&wrapped).take(up) {
+        for (row, goes_on) in with_next(wrapped.iter()).take(up) {
             Term::push_history(&self.told, &mut self.tail, &mut self.out, row, goes_on);
         }
         wrapped.drain(..up);
@@ -1963,7 +2007,12 @@ impl Term {
         let fast = true;
         while let Some((&byte, tail)) = rest.split_first() {
             if fast && matches!(self.state, State::Ground) && self.utf8.1 == 0 {
-                if matches!(byte, b' '..=b'~') && !self.going_on().is_some_and(|last| last.joiner.joins_ascii()) {
+                if matches!(byte, b' '..=b'~')
+                    && !self.cluster.as_ref().is_some_and(|last| {
+                        last.joiner.joins_ascii()
+                            && last.cursor == (self.screen.cursor.row, self.screen.cursor.col, self.screen.cursor.wrap)
+                    })
+                {
                     let run = ascii_run(rest);
                     let (run, tail) = rest.split_at_checked(run).unwrap_or_default();
                     self.screen.links.wait = self.screen.links.wait.saturating_sub(run.len());
@@ -1971,7 +2020,47 @@ impl Term {
                     rest = tail;
                     continue;
                 }
+                if byte == b'\r' {
+                    self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
+                    self.interrupt();
+                    self.carriage_return();
+                    rest = tail;
+                    continue;
+                }
+                if byte == b'\n' {
+                    self.interrupt();
+                    let (top, bottom) = self.margins();
+                    if self.screen.cursor.row == bottom && self.h_margins.is_none() {
+                        let count = 1 + tail.iter().take_while(|&&b| b == b'\n').count();
+                        self.screen.links.wait = self.screen.links.wait.saturating_sub(count);
+                        self.screen.cursor.wrap = false;
+                        let height = bottom + 1 - top;
+                        let mut left = count;
+                        while left > 0 {
+                            let step = left.min(height);
+                            self.scroll_full(top, step, true, false);
+                            left -= step;
+                        }
+                        rest = tail.get(count - 1..).unwrap_or_default();
+                    } else {
+                        self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
+                        self.index_row(true, false);
+                        rest = tail;
+                    }
+                    continue;
+                }
+                if byte == 0x1b
+                    && let Some((&b'[', body)) = tail.split_first()
+                    && let Some(used) = self.feed_csi(body)
+                {
+                    rest = body.get(used..).unwrap_or_default();
+                    continue;
+                }
                 if matches!(byte, 0xc2..=0xf4) {
+                    if let Some(used) = self.print_utf8_run(rest) {
+                        rest = rest.get(used..).unwrap_or_default();
+                        continue;
+                    }
                     let need = byte.leading_ones() as usize;
                     if let Some((seq, after)) = rest.split_at_checked(need)
                         && seq.get(1..).is_some_and(|cont| cont.iter().all(|b| b & 0xc0 == 0x80))
@@ -1982,18 +2071,6 @@ impl Term {
                         continue;
                     }
                 }
-            } else if matches!(self.state, State::Csi) && byte >= 0x20 && byte != 0x7f {
-                let mut used = 0;
-                while let Some(&b) = rest.get(used).filter(|&&b| b >= 0x20 && b != 0x7f) {
-                    used += 1;
-                    self.csi(b);
-                    if !matches!(self.state, State::Csi) {
-                        break;
-                    }
-                }
-                self.screen.links.wait = self.screen.links.wait.saturating_sub(used);
-                rest = rest.get(used..).unwrap_or_default();
-                continue;
             }
             // (Each byte pays for sweeps as it comes, wherever a feed ends: `Links`.)
             self.screen.links.wait = self.screen.links.wait.saturating_sub(1);
@@ -2003,12 +2080,172 @@ impl Term {
         self.settle();
     }
 
+    /// Parses and dispatches a complete CSI sequence from `body` (bytes after `ESC [`), returning
+    /// bytes consumed from `body`, or `None` if incomplete or interrupted by a control byte.
+    fn feed_csi(&mut self, body: &[u8]) -> Option<usize> {
+        let (mut len, mut val, mut has, mut sub) = (0usize, 0u32, false, false);
+        let (mut private, mut inter, mut bare, mut huge, mut too_long) = (0u8, 0u8, false, false, false);
+        for (i, &b) in body.iter().enumerate() {
+            match b {
+                b'0'..=b'9' if inter == 0 => {
+                    val = val.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+                    huge |= val > u32::from(u16::MAX);
+                    val = val.min(u32::from(u16::MAX));
+                    has = true;
+                }
+                b';' | b':' => {
+                    too_long |= inter != 0 || len >= 32;
+                    if !too_long {
+                        if len == 0 {
+                            bare = !has;
+                        }
+                        if let Some(slot) = self.csi.params.get_mut(len) {
+                            *slot = (if has { u16::try_from(val).unwrap_or(u16::MAX) } else { 0 }, sub);
+                            len += 1;
+                        }
+                    }
+                    (val, has, sub) = (0, false, b == b':');
+                }
+                0x40..=0x7e => {
+                    self.screen.links.wait = self.screen.links.wait.saturating_sub(i + 3);
+                    too_long |= len >= 32;
+                    if !too_long {
+                        if len == 0 {
+                            bare = !has;
+                        }
+                        if let Some(slot) = self.csi.params.get_mut(len) {
+                            *slot = (if has { u16::try_from(val).unwrap_or(u16::MAX) } else { 0 }, sub);
+                            len += 1;
+                        }
+                    }
+                    if too_long {
+                        self.refuse("a control sequence that was malformed or had more than 32 parameters was ignored");
+                    } else if private == 0 && inter == 0 && b == b'm' {
+                        self.interrupt();
+                        apply_sgr(&mut self.screen.cursor.style, self.csi.params.get(..len).unwrap_or_default());
+                    } else {
+                        (self.csi.len, self.csi.private, self.csi.inter, self.csi.bare, self.csi.huge) =
+                            (byte(len), private, inter, bare, huge);
+                        self.dispatch(b);
+                    }
+                    return Some(i + 1);
+                }
+                b'<'..=b'?' if inter == 0 && len == 0 && !has && private == 0 => private = b,
+                b'<'..=b'?' | b'0'..=b'9' => too_long = true,
+                0x20..=0x2f => (inter, too_long) = (b, too_long || inter != 0),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Captures the overwritten cell at `take_col` (for cluster widening rollback) and repairs any wide
+    /// characters cut at `col..end`, skipping both when writing past the row's stored prefix `stored`.
+    fn prepare_overwrite(&mut self, row: usize, col: usize, end: usize, take_col: usize, stored: usize) -> Cell {
+        if col >= stored {
+            return Cell::DEFAULT;
+        }
+        let blank = self.blank();
+        let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(take_col, &mut self.under));
+        self.damage_wide(row, col, end, blank);
+        was.filter(|was| !was.is_tail()).unwrap_or(blank)
+    }
+
+    /// Prints a run of standalone valid UTF-8 and printable ASCII characters directly into the current row
+    /// without bouncing back through `feed`/`place` on spaces between non-ASCII words.
+    fn print_utf8_run(&mut self, bytes: &[u8]) -> Option<usize> {
+        let cursor = self.screen.cursor;
+        if cursor.wrap
+            || self.insert
+            || self.h_margins.is_some()
+            || cursor.graphics.get(usize::from(cursor.shift)) == Some(&true)
+        {
+            return None;
+        }
+        let (row, mut col, cols, pen) = (cursor.row, cursor.col, self.screen.cols(), self.pen());
+        let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
+        let (mut used, mut last_c, mut last_col, mut last_under) = (0usize, '\0', 0usize, Cell::DEFAULT);
+        let start_col = col;
+        let stored = self.screen.buffer().grid.get(row).map_or(0, |r| r.cells().len());
+        while let Some(&b0) = bytes.get(used) {
+            if matches!(b0, b' '..=b'~') {
+                if joiner.joins_ascii() || col >= cols {
+                    break;
+                }
+                let run = ascii_run(bytes.get(used..).unwrap_or_default()).min(cols - col);
+                let chunk = bytes.get(used..used + run).unwrap_or_default();
+                let Some(&last_b) = chunk.last() else { break };
+                let end = col + run;
+                last_under = self.prepare_overwrite(row, col, end, end - 1, stored);
+                self.grid().put_ascii(row, col, chunk, pen);
+                (joiner, last_c, last_col, col, used) =
+                    (Joiner::of_ascii(last_b), char::from(last_b), end - 1, end, used + run);
+                if col >= cols {
+                    break;
+                }
+                continue;
+            }
+            if !matches!(b0, 0xc2..=0xf4) {
+                break;
+            }
+            let need = b0.leading_ones() as usize;
+            let Some(seq) = bytes.get(used..used + need) else { break };
+            let Ok(text) = core::str::from_utf8(seq) else { break };
+            let Some(c) = text.chars().next() else { break };
+            if ('\u{80}'..'\u{a0}').contains(&c) {
+                used += need;
+                continue;
+            }
+            let mut next_joiner = joiner;
+            let (joins, columns) = next_joiner.step(c);
+            if joins || columns == 0 || col + columns > cols {
+                break;
+            }
+            let mut buf = [0u8; 4];
+            if let Some(dst) = buf.get_mut(..need) {
+                dst.copy_from_slice(seq);
+            }
+            let end = col + columns;
+            last_under = self.prepare_overwrite(row, col, end, col, stored);
+            self.grid().put_char(row, col, buf, columns == 2, pen);
+            (joiner, last_c, last_col, col, used) = (next_joiner, c, col, end, used + need);
+            if col >= cols {
+                break;
+            }
+        }
+        if used == 0 {
+            return None;
+        }
+        self.screen.links.wait = self.screen.links.wait.saturating_sub(used);
+        if col > start_col {
+            if !self.screen.buffer().pictures.is_empty() {
+                self.uncover(row..row + 1, start_col, col);
+            }
+            (self.screen.cursor.col, self.screen.cursor.wrap) = (col.min(cols - 1), col >= cols);
+            let here = (row, self.screen.cursor.col, self.screen.cursor.wrap);
+            (self.last, self.cluster) =
+                (last_c, Some(Last { at: Some((row, last_col, last_under)), cursor: here, joiner }));
+        }
+        Some(used)
+    }
+
     /// Prints `run` (printable ASCII that cannot join the previous cell) row-at-a-time.
     fn print_run(&mut self, mut run: &[u8]) {
         while !run.is_empty() {
             let (cursor, cols) = (self.screen.cursor, self.screen.cols());
+            let graphics = cursor.graphics.get(usize::from(cursor.shift)) == Some(&true);
+            if cursor.wrap && self.screen.autowrap && !self.insert && !graphics && self.h_margins.is_none() {
+                let row = cursor.row;
+                (self.screen.cursor.col, self.screen.cursor.wrap) = (0, false);
+                self.index_row(true, true);
+                if row == self.margins().1 || row + 1 < self.screen.rows() {
+                    let next = self.screen.cursor.row;
+                    self.grid().set_continues(next, true);
+                }
+                continue;
+            }
             let limit = self.h_margins.map_or(cols, |m| if cursor.col <= m.get().1 { m.get().1 + 1 } else { cols });
-            if cursor.wrap || self.insert || cursor.graphics.get(usize::from(cursor.shift)) == Some(&true) {
+            if cursor.wrap || self.insert || graphics {
                 if cursor.wrap && !self.screen.autowrap && !self.insert && cursor.col + 1 == limit {
                     // Each but the last two would be written over in the row's last cell.
                     run = run.get(run.len().saturating_sub(2)..).unwrap_or(run);
@@ -2021,16 +2258,16 @@ impl Term {
             let (row, col) = (cursor.row, cursor.col);
             let (now, later) = run.split_at_checked(limit.saturating_sub(col).min(run.len())).unwrap_or_default();
             let Some(&last) = now.last() else { return };
-            let (end, blank) = (col + now.len(), self.blank());
-            let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(end - 1, &mut self.under));
-            let under = was.filter(|was| !was.is_tail()).unwrap_or(blank);
-            self.damage_wide(row, col, end, blank);
+            let end = col + now.len();
+            let stored = self.screen.buffer().grid.get(row).map_or(0, |r| r.cells().len());
+            let under = self.prepare_overwrite(row, col, end, end - 1, stored);
             let pen = self.pen();
             self.grid().put_ascii(row, col, now, pen);
-            self.uncover(row..row + 1, col, end);
+            if !self.screen.buffer().pictures.is_empty() {
+                self.uncover(row..row + 1, col, end);
+            }
             // (A character of ASCII is told by itself what joins it: whatever came before.)
-            let mut joiner = Joiner::default();
-            joiner.joins(char::from(last));
+            let joiner = Joiner::of_ascii(last);
             (self.screen.cursor.col, self.screen.cursor.wrap) = (end.min(limit - 1), end >= limit);
             let here = (row, self.screen.cursor.col, self.screen.cursor.wrap);
             (self.last, self.cluster) =
@@ -2199,7 +2436,10 @@ impl Term {
             self.interrupt();
         }
         match byte {
-            b'[' => (self.csi, self.state) = (Csi::default(), State::Csi),
+            b'[' => {
+                self.csi.reset();
+                self.state = State::Csi;
+            }
             b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Str { bytes: vec![byte], holed: false, esc: false },
             0x20..=0x2f => self.state = State::EscapeInter(byte),
             b'6' | b'9' => self.index_column(byte == b'9'),
@@ -3032,72 +3272,88 @@ impl Term {
     }
 
     fn sgr(&mut self) {
-        let mut i = 0;
-        while let Some(&(code, _)) = self.csi.params().get(i) {
+        apply_sgr(&mut self.screen.cursor.style, self.csi.params());
+    }
+}
+
+/// Applies parsed SGR parameters (with `:` sub-parameter flags) to `style`.
+pub(crate) fn apply_sgr(style: &mut Style, params: &[(u16, bool)]) {
+    let mut i = 0;
+    while let Some(&(code, _)) = params.get(i) {
+        i += 1;
+        match code {
+            // (The protection is no look: DECSCA, SPA and EPA set it.)
+            0 => *style = Style { flags: style.flags & PROTECTED, ..Style::default() },
+            4 | 21 => {
+                // `4:0` is "no underline"; `4:2` to `4:5` (and 21) are double, curly, dotted, dashed; any
+                // other is one plain line.
+                use Underline::*;
+                let kind = params.get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
+                let kinds = [None, Some(Single), Some(Double), Some(Curly), Some(Dotted), Some(Dashed)];
+                style.underline = kinds.get(usize::from(kind)).copied().unwrap_or(Some(Single));
+            }
+            24 => style.underline = None,
+            5 => style.blink = Some(Blink::Slow),
+            6 => style.blink = Some(Blink::Rapid),
+            25 => style.blink = None,
+            1..=9 | 22..=29 => {
+                for (set, bit, reset) in LOOKS {
+                    let on = style.flags & bit != 0 || code == set;
+                    style.flags = if on && code != reset { style.flags | bit } else { style.flags & !bit };
+                }
+            }
+            30..=37 | 40..=47 | 90..=97 | 100..=107 => {
+                let target = if matches!(code, 30..=37 | 90..=97) { &mut style.fg } else { &mut style.bg };
+                *target = Color::Indexed(byte(code % 10 + 8 * u16::from(code >= 90)));
+            }
+            39 => style.fg = Color::Default,
+            49 => style.bg = Color::Default,
+            59 => style.ul = Color::Default,
+            38 | 48 | 58 => {
+                let (color, used) = long_color(params.get(i..).unwrap_or_default());
+                i += used;
+                if let Some(color) = color {
+                    *match code {
+                        38 => &mut style.fg,
+                        48 => &mut style.bg,
+                        _ => &mut style.ul,
+                    } = color;
+                }
+            }
+            _ => {}
+        }
+        // Skip what is left of this code's own `:` parameters.
+        while matches!(params.get(i), Some(&(_, true))) {
             i += 1;
-            let style = &mut self.screen.cursor.style;
-            match code {
-                // (The protection is no look: DECSCA, SPA and EPA set it.)
-                0 => *style = Style { flags: style.flags & PROTECTED, ..Style::default() },
-                4 | 21 => {
-                    // `4:0` is "no underline"; `4:2` to `4:5` (and 21) are double, curly, dotted, dashed; any
-                    // other is one plain line.
-                    use Underline::*;
-                    let kind = self.csi.params().get(i).filter(|p| p.1).map_or(if code == 21 { 2 } else { 1 }, |p| p.0);
-                    let kinds = [None, Some(Single), Some(Double), Some(Curly), Some(Dotted), Some(Dashed)];
-                    style.underline = kinds.get(usize::from(kind)).copied().unwrap_or(Some(Single));
-                }
-                24 => style.underline = None,
-                5 => style.blink = Some(Blink::Slow),
-                6 => style.blink = Some(Blink::Rapid),
-                25 => style.blink = None,
-                1..=9 | 22..=29 => {
-                    for (set, bit, reset) in LOOKS {
-                        let on = style.flags & bit != 0 || code == set;
-                        style.flags = if on && code != reset { style.flags | bit } else { style.flags & !bit };
-                    }
-                }
-                30..=37 | 40..=47 | 90..=97 | 100..=107 => {
-                    let target = if matches!(code, 30..=37 | 90..=97) { &mut style.fg } else { &mut style.bg };
-                    *target = Color::Indexed(byte(code % 10 + 8 * u16::from(code >= 90)));
-                }
-                39 => style.fg = Color::Default,
-                49 => style.bg = Color::Default,
-                59 => style.ul = Color::Default,
-                38 | 48 | 58 => {
-                    let (color, used) = long_color(self.csi.params().get(i..).unwrap_or_default());
-                    i += used;
-                    if let Some(color) = color {
-                        *match code {
-                            38 => &mut style.fg,
-                            48 => &mut style.bg,
-                            _ => &mut style.ul,
-                        } = color;
-                    }
-                }
-                _ => {}
-            }
-            // Skip what is left of this code's own `:` parameters.
-            while matches!(self.csi.params().get(i), Some(&(_, true))) {
-                i += 1;
-            }
         }
     }
 }
 
 /// The colour after a 38, 48 or 58 SGR parameter: `5;N`, `2;R;G;B`, or the `:` form (with optional colour space).
 fn long_color(parts: &[(u16, bool)]) -> (Option<Color>, usize) {
+    if parts.first().is_some_and(|p| !p.1) {
+        return match parts {
+            [(5, false), (n, false), ..] => (u8::try_from(*n).ok().map(Color::Indexed), 2),
+            [(2, false), (r, false), (g, false), (b, false), ..] => {
+                let rgb = u8::try_from(*r).ok().zip(u8::try_from(*g).ok()).zip(u8::try_from(*b).ok());
+                (rgb.map(|((r, g), b)| Color::Rgb(r, g, b)), 4)
+            }
+            [(5, false), ..] => (None, 2.min(parts.len())),
+            [(2, false), ..] => (None, 4.min(parts.len())),
+            _ => (None, 0),
+        };
+    }
     let subs = parts.iter().take_while(|p| p.1).count();
-    let parts = if subs == 0 { parts } else { parts.split_at(subs).0 };
+    let parts = parts.split_at(subs).0;
     let value = |k: usize| u8::try_from(parts.get(k)?.0).ok();
     let rgb = |k: usize| Some(Color::Rgb(value(k)?, value(k + 1)?, value(k + 2)?));
     // A colour with a part missing or over 255 sets nothing.
-    let (color, used) = match parts.first().map(|p| p.0) {
-        Some(5) => (value(1).map(Color::Indexed), 2usize),
-        Some(2) => (rgb(1 + usize::from(subs >= 5)), 4),
-        _ => (None, 0),
+    let color = match parts.first().map(|p| p.0) {
+        Some(5) => value(1).map(Color::Indexed),
+        Some(2) => rgb(1 + usize::from(subs >= 5)),
+        _ => None,
     };
-    (color, if subs == 0 { used.min(parts.len()) } else { subs })
+    (color, subs)
 }
 
 /// Appends `item` to `list`, dropping the oldest entry if already at `cap`; returns whether one was dropped.
@@ -3111,8 +3367,9 @@ fn push_cap<T>(list: &mut Vec<T>, cap: usize, item: T) -> bool {
 }
 
 /// Each row of a screen, with whether the next goes on from it.
-fn with_next(grid: &[Row]) -> impl Iterator<Item = (&Row, bool)> {
-    grid.iter().zip(grid.iter().skip(1).map(Row::continues).chain([false]))
+fn with_next<'a>(rows: impl Iterator<Item = &'a Row> + Clone) -> impl Iterator<Item = (&'a Row, bool)> {
+    let next = rows.clone().skip(1).map(Row::continues).chain([false]);
+    rows.zip(next)
 }
 
 /// The rows of a screen wrapped anew for `cols` columns: a row and those that
@@ -3232,7 +3489,13 @@ fn byte<N: TryInto<u8>>(n: N) -> u8 {
 }
 
 /// Length of the leading printable-ASCII prefix (`0x20..=0x7e`), scanning 8 bytes at a time.
-fn ascii_run(bytes: &[u8]) -> usize {
+pub(crate) fn ascii_run(bytes: &[u8]) -> usize {
+    if !matches!(bytes.first(), Some(b' '..=b'~')) {
+        return 0;
+    }
+    if !matches!(bytes.get(1), Some(b' '..=b'~')) {
+        return 1;
+    }
     const HI: u64 = 0x8080_8080_8080_8080;
     let mut n = 0;
     for &arr in bytes.as_chunks::<8>().0 {

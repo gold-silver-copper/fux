@@ -72,14 +72,41 @@ def table(folder):
     for c in SYLLABLES:
         if bits[c] != (KINDS.index("LVT" if (c - 0xAC00) % 28 else "LV") | 2 * COLUMN):
             raise SystemExit(f"U+{c:04X} is not the syllable fux-vt/src/width.rs computes")
-        bits[c] = COLUMN  # (what is around them: they start no run)
-    starts = [(c, bits[c]) for c in range(0x80, 0x110000) if c == 0x80 or bits[c] != bits[c - 1]]
-    print(f"// A table written by tools/unicode.py from Unicode {RELEASE}: where a run of characters of one kind starts, and the kind.")
-    print("#[rustfmt::skip]")
-    print(f"const RUNS: [(u32, u16); {len(starts)}] = [")
-    for i in range(0, len(starts), 8):
-        print("    " + " ".join(f"({c:#x}, {b})," for c, b in starts[i : i + 8]))
-    print("];")
+        bits[c] = COLUMN  # (shares the uniform COLUMN block)
+    # Planes 2-16 have only CJK Ext B-I (0x20000..0x2fffe, 0x30000..0x3fffe) and Tags/VS (0xe0000..0xe1000).
+    for c in range(0x20000, 0x110000):
+        expected = (
+            512 if (0x20000 <= c < 0x2FFFE or 0x30000 <= c < 0x3FFFE)
+            else 52 if (0xE0020 <= c < 0xE0080 or 0xE0100 <= c < 0xE01F0)
+            else 3 if 0xE0000 <= c < 0xE1000
+            else 256
+        )
+        if bits[c] != expected:
+            raise SystemExit(f"U+{c:04X}: unexpected plane >= 2 class {bits[c]} != {expected}")
+    raw = bits[:0x20000]
+    vals = sorted(set(raw))
+    v2i = {v: i for i, v in enumerate(vals)}
+    blocks, stage1, stage2 = {}, [], []
+    for base in range(0, 0x20000, 64):
+        blk = tuple(v2i[raw[base + j]] for j in range(64))
+        if blk not in blocks:
+            blocks[blk] = len(blocks)
+            stage2.extend(blk)
+        stage1.append(blocks[blk])
+    if len(vals) > 256 or len(blocks) > 256:
+        raise SystemExit(f"2-level table overflow: vals={len(vals)}, blocks={len(blocks)}")
+
+    def emit(name, ty, items, per_line, comment):
+        print(f"// A table written by tools/unicode.py from Unicode {RELEASE}: {comment}")
+        print("#[rustfmt::skip]")
+        print(f"const {name}: [{ty}; {len(items)}] = [")
+        for i in range(0, len(items), per_line):
+            print("    " + ", ".join(str(x) for x in items[i : i + per_line]) + ",")
+        print("];")
+
+    emit("VALS", "u16", vals, 16, "distinct character classes in planes 0 and 1.")
+    emit("STAGE1", "u8", stage1, 32, "64-codepoint block index for planes 0 and 1.")
+    emit("STAGE2", "u8", stage2, 32, "deduplicated 64-codepoint blocks of indices into VALS.")
 
 
 if __name__ == "__main__":
