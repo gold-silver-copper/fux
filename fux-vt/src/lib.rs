@@ -1476,7 +1476,9 @@ impl Term {
         if !up {
             (from..from + n).for_each(|row| self.grid().fill(row, 0..cols, blank));
         }
-        self.scroll_pictures(from, n, up);
+        if !self.screen.buffer().pictures.is_empty() {
+            self.scroll_pictures(from, n, up);
+        }
         // Rows have new neighbours at both ends of what moved.
         if !kept {
             self.parts(if up { from } else { from + n });
@@ -2056,20 +2058,11 @@ impl Term {
                     rest = body.get(used..).unwrap_or_default();
                     continue;
                 }
-                if matches!(byte, 0xc2..=0xf4) {
-                    if let Some(used) = self.print_utf8_run(rest) {
-                        rest = rest.get(used..).unwrap_or_default();
-                        continue;
-                    }
-                    let need = byte.leading_ones() as usize;
-                    if let Some((seq, after)) = rest.split_at_checked(need)
-                        && seq.get(1..).is_some_and(|cont| cont.iter().all(|b| b & 0xc0 == 0x80))
-                    {
-                        self.screen.links.wait = self.screen.links.wait.saturating_sub(need);
-                        self.print_utf8(seq);
-                        rest = after;
-                        continue;
-                    }
+                if matches!(byte, 0xc2..=0xf4)
+                    && let Some(used) = self.print_utf8_run(rest)
+                {
+                    rest = rest.get(used..).unwrap_or_default();
+                    continue;
                 }
             }
             // (Each byte pays for sweeps as it comes, wherever a feed ends: `Links`.)
@@ -2139,20 +2132,8 @@ impl Term {
         None
     }
 
-    /// Captures the overwritten cell at `take_col` (for cluster widening rollback) and repairs any wide
-    /// characters cut at `col..end`, skipping both when writing past the row's stored prefix `stored`.
-    fn prepare_overwrite(&mut self, row: usize, col: usize, end: usize, take_col: usize, stored: usize) -> Cell {
-        if col >= stored {
-            return Cell::DEFAULT;
-        }
-        let blank = self.blank();
-        let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(take_col, &mut self.under));
-        self.damage_wide(row, col, end, blank);
-        was.filter(|was| !was.is_tail()).unwrap_or(blank)
-    }
-
-    /// Prints a run of standalone valid UTF-8 and printable ASCII characters directly into the current row
-    /// without bouncing back through `feed`/`place` on spaces between non-ASCII words.
+    /// Prints a run of valid UTF-8 and printable ASCII characters directly into the current row,
+    /// handling grapheme cluster joins inline without bouncing back through `feed`.
     fn print_utf8_run(&mut self, bytes: &[u8]) -> Option<usize> {
         let cursor = self.screen.cursor;
         if cursor.wrap
@@ -2162,69 +2143,88 @@ impl Term {
         {
             return None;
         }
-        let (row, mut col, cols, pen) = (cursor.row, cursor.col, self.screen.cols(), self.pen());
+        let (row_idx, mut col, cols, pen, blank) =
+            (cursor.row, cursor.col, self.screen.cols(), self.pen(), self.blank());
         let mut joiner = self.going_on().map_or(Joiner::default(), |last| last.joiner);
-        let (mut used, mut last_c, mut last_col, mut last_under) = (0usize, '\0', 0usize, Cell::DEFAULT);
-        let start_col = col;
-        let stored = self.screen.buffer().grid.get(row).map_or(0, |r| r.cells().len());
+        let (start_col, mut used) = (col, 0usize);
+        let (mut last_c, mut last_col, mut last_wide, mut last_under) = ('\0', None::<usize>, false, Cell::DEFAULT);
+        let (under, screen) = (&mut self.under, &mut self.screen);
+        let row = screen.buffer_mut().grid.get_mut(row_idx)?;
+        let stored = row.cells().len();
         while let Some(&b0) = bytes.get(used) {
-            if matches!(b0, b' '..=b'~') {
-                if joiner.joins_ascii() || col >= cols {
+            if b0 < 0x80 {
+                if !matches!(b0, b' '..=b'~') || joiner.joins_ascii() || col >= cols {
                     break;
                 }
                 let run = ascii_run(bytes.get(used..).unwrap_or_default()).min(cols - col);
                 let chunk = bytes.get(used..used + run).unwrap_or_default();
                 let Some(&last_b) = chunk.last() else { break };
                 let end = col + run;
-                last_under = self.prepare_overwrite(row, col, end, end - 1, stored);
-                self.grid().put_ascii(row, col, chunk, pen);
-                (joiner, last_c, last_col, col, used) =
-                    (Joiner::of_ascii(last_b), char::from(last_b), end - 1, end, used + run);
-                if col >= cols {
-                    break;
-                }
+                last_under = overwrite_row(row, under, col..end, end - 1, stored, blank);
+                row.put_ascii(col, chunk, pen);
+                (joiner, last_c, last_col, last_wide, col, used) =
+                    (Joiner::of_ascii(last_b), char::from(last_b), Some(end - 1), false, end, used + run);
                 continue;
             }
-            if !matches!(b0, 0xc2..=0xf4) {
-                break;
-            }
-            let need = b0.leading_ones() as usize;
-            let Some(seq) = bytes.get(used..used + need) else { break };
-            let Ok(text) = core::str::from_utf8(seq) else { break };
-            let Some(c) = text.chars().next() else { break };
+            let Some((c, clen)) = decode_utf8(bytes.get(used..).unwrap_or_default()) else { break };
             if ('\u{80}'..'\u{a0}').contains(&c) {
-                used += need;
+                used += clen;
                 continue;
             }
             let mut next_joiner = joiner;
             let (joins, columns) = next_joiner.step(c);
-            if joins || columns == 0 || col + columns > cols {
+            if joins {
+                let Some(lc) = last_col else { break };
+                let Some(cell) = row.raw(lc) else { break };
+                let mut buf = [0u8; CLUSTER_MAX + 4];
+                let Some(grown) = append_char(&mut buf, row.str(&cell), c) else { break };
+                let wide = if last_wide {
+                    true
+                } else if c != '\u{fe0f}' && columns == 0 {
+                    false
+                } else {
+                    let w = width(grown) == 2;
+                    if w && (lc + 2 > cols || lc + 1 < stored) {
+                        break;
+                    }
+                    w
+                };
+                if !row.put(lc, grown, wide, (cell.drawn().style, cell.link)) {
+                    break;
+                }
+                if wide && !last_wide {
+                    (col, last_wide) = (lc + 2, true);
+                }
+                (joiner, used) = (next_joiner, used + clen);
+                continue;
+            }
+            if columns == 0 || col + columns > cols {
                 break;
             }
             let mut buf = [0u8; 4];
-            if let Some(dst) = buf.get_mut(..need) {
-                dst.copy_from_slice(seq);
+            if let Some(dst) = buf.get_mut(..clen) {
+                dst.copy_from_slice(bytes.get(used..used + clen).unwrap_or_default());
             }
             let end = col + columns;
-            last_under = self.prepare_overwrite(row, col, end, col, stored);
-            self.grid().put_char(row, col, buf, columns == 2, pen);
-            (joiner, last_c, last_col, col, used) = (next_joiner, c, col, end, used + need);
-            if col >= cols {
-                break;
-            }
+            last_under = overwrite_row(row, under, col..end, col, stored, blank);
+            row.put_char(col, buf, columns == 2, pen);
+            (joiner, last_c, last_col, last_wide, col, used) =
+                (next_joiner, c, Some(col), columns == 2, end, used + clen);
         }
         if used == 0 {
             return None;
         }
         self.screen.links.wait = self.screen.links.wait.saturating_sub(used);
-        if col > start_col {
+        if let Some(lc) = last_col
+            && col > start_col
+        {
             if !self.screen.buffer().pictures.is_empty() {
-                self.uncover(row..row + 1, start_col, col);
+                self.uncover(row_idx..row_idx + 1, start_col, col);
             }
             (self.screen.cursor.col, self.screen.cursor.wrap) = (col.min(cols - 1), col >= cols);
-            let here = (row, self.screen.cursor.col, self.screen.cursor.wrap);
+            let here = (row_idx, self.screen.cursor.col, self.screen.cursor.wrap);
             (self.last, self.cluster) =
-                (last_c, Some(Last { at: Some((row, last_col, last_under)), cursor: here, joiner }));
+                (last_c, Some(Last { at: Some((row_idx, lc, last_under)), cursor: here, joiner }));
         }
         Some(used)
     }
@@ -2259,10 +2259,16 @@ impl Term {
             let (now, later) = run.split_at_checked(limit.saturating_sub(col).min(run.len())).unwrap_or_default();
             let Some(&last) = now.last() else { return };
             let end = col + now.len();
-            let stored = self.screen.buffer().grid.get(row).map_or(0, |r| r.cells().len());
-            let under = self.prepare_overwrite(row, col, end, end - 1, stored);
-            let pen = self.pen();
-            self.grid().put_ascii(row, col, now, pen);
+            let (pen, blank) = (self.pen(), self.blank());
+            let (under, screen) = (&mut self.under, &mut self.screen);
+            let under = if let Some(r) = screen.buffer_mut().grid.get_mut(row) {
+                let stored = r.cells().len();
+                let was = overwrite_row(r, under, col..end, end - 1, stored, blank);
+                r.put_ascii(col, now, pen);
+                was
+            } else {
+                Cell::DEFAULT
+            };
             if !self.screen.buffer().pictures.is_empty() {
                 self.uncover(row..row + 1, col, end);
             }
@@ -3481,6 +3487,52 @@ fn reflow<'a>(
         *place = (row.unwrap_or(0), column, beside);
     }
     (rows, grew, cut)
+}
+
+/// Decodes one valid non-ASCII UTF-8 scalar value from the start of `bytes` (RFC 3629).
+fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
+    match bytes {
+        [b0 @ 0xc2..=0xdf, b1, ..] if b1 & 0xc0 == 0x80 => {
+            char::from_u32((u32::from(b0 & 0x1f) << 6) | u32::from(b1 & 0x3f)).map(|c| (c, 2))
+        }
+        [b0 @ 0xe0..=0xef, b1, b2, ..] if (b1 & 0xc0 == 0x80) && (b2 & 0xc0 == 0x80) => {
+            let cp = (u32::from(b0 & 0x0f) << 12) | (u32::from(b1 & 0x3f) << 6) | u32::from(b2 & 0x3f);
+            (cp >= 0x800).then(|| char::from_u32(cp)).flatten().map(|c| (c, 3))
+        }
+        [b0 @ 0xf0..=0xf4, b1, b2, b3, ..] if (b1 & 0xc0 == 0x80) && (b2 & 0xc0 == 0x80) && (b3 & 0xc0 == 0x80) => {
+            let cp = (u32::from(b0 & 0x07) << 18)
+                | (u32::from(b1 & 0x3f) << 12)
+                | (u32::from(b2 & 0x3f) << 6)
+                | u32::from(b3 & 0x3f);
+            (cp >= 0x10000).then(|| char::from_u32(cp)).flatten().map(|c| (c, 4))
+        }
+        _ => None,
+    }
+}
+
+/// Captures the overwritten cell at `take_col` and repairs any wide characters cut at `span`
+/// directly on `row`, skipping both when writing past the row's stored prefix `stored`.
+fn overwrite_row(
+    row: &mut Row,
+    under: &mut String,
+    span: core::ops::Range<usize>,
+    take_col: usize,
+    stored: usize,
+    blank: Cell,
+) -> Cell {
+    if span.start >= stored {
+        return Cell::DEFAULT;
+    }
+    let was = row.take(take_col, under);
+    let right = row.cells().get(span.end).is_some_and(Cell::is_tail);
+    let fill = if span.end + usize::from(right) < row.len() { blank.drawn() } else { blank };
+    if span.start > 0 && row.cells().get(span.start).is_some_and(Cell::is_tail) {
+        row.fill(span.start - 1..span.start, fill);
+    }
+    if right {
+        row.fill(span.end..span.end + 1, fill);
+    }
+    was.filter(|was| !was.is_tail()).unwrap_or(blank)
 }
 
 /// A number its caller has bounded to a byte, as one (one larger would be the largest byte: none is).

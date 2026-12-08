@@ -27,6 +27,10 @@ pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(25);
 pub(crate) const PUBLISH_QUIET: Duration = Duration::from_millis(8);
 /// A program has gone quiet when it wrote nothing for this long.
 const QUIET: Duration = Duration::from_millis(1);
+/// Small interactive input (typing, not a paste) arms immediate echo publishing for this window.
+const PROMPT_INPUT_MAX: usize = 64;
+const PROMPT_OUTPUT_MAX: usize = 256;
+const PROMPT_WINDOW: Duration = Duration::from_millis(50);
 /// The most output read from the program between two publishes; past it the
 /// program waits, as it would on any slow terminal.
 const READ_BUDGET: usize = 512 << 10;
@@ -122,37 +126,54 @@ fn winsize(cols: u16, rows: u16, cell: Option<CellPx>) -> Winsize {
     Winsize { cols, rows, xpixel: cols.saturating_mul(w), ypixel: rows.saturating_mul(h) }
 }
 
+/// Whether the pane has unpublished changes, and how urgently the next round should be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dirty {
+    Clean,
+    /// Small interactive output shortly after user input (outside mode 2026): publish immediately.
+    Prompt(Instant),
+    /// Active or burst output (first dirty at, last byte heard at): coalesce at 40–125 Hz.
+    Active {
+        first: Instant,
+        heard: Instant,
+    },
+}
+
 /// How long it is from `now` until the next round of writing, of what is not written since `dirty`.
 /// A program in the middle of drawing (mode 2026) is not shown until it says it is done, or the
 /// oldest of what is not written is half a second old: nothing it wrote waits longer, so one that
-/// never says so, or says it again at once, cannot freeze its pane. Any other is shown 25 ms after
-/// the last round, or sooner once it has gone quiet: nothing more from it for a millisecond
-/// (whatever else the holder was woken for meanwhile), and not because it is not being read.
+/// never says so, or says it again at once, cannot freeze its pane. Small interactive echoes right
+/// after typing publish immediately; other output is shown 25 ms after the last round, or sooner
+/// once it has gone quiet for a millisecond (and at least 8 ms after the last round).
 pub(crate) fn round_due(
     now: Instant,
-    dirty: Option<Instant>,
+    dirty: Dirty,
     published: Instant,
-    heard: Instant,
     budget: usize,
     drawing: bool,
 ) -> Option<Duration> {
     let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
-    dirty.map(|first| match budget {
-        _ if drawing => left(first, DRAWING_MAX),
-        0 => left(published, PUBLISH_EVERY),
-        _ => left(published, PUBLISH_EVERY).min(left(published, PUBLISH_QUIET).max(left(heard, QUIET))),
-    })
+    match dirty {
+        Dirty::Clean => None,
+        Dirty::Prompt(first) | Dirty::Active { first, .. } if drawing => Some(left(first, DRAWING_MAX)),
+        Dirty::Prompt(_) if budget > 0 => Some(Duration::ZERO),
+        Dirty::Prompt(_) => Some(left(published, PUBLISH_EVERY)),
+        Dirty::Active { .. } if budget == 0 => Some(left(published, PUBLISH_EVERY)),
+        Dirty::Active { heard, .. } => {
+            Some(left(published, PUBLISH_EVERY).min(left(published, PUBLISH_QUIET).max(left(heard, QUIET))))
+        }
+    }
 }
 
 /// The holder loop's timers and read budget: `next` says what is due at a moment.
 pub(crate) struct Pace {
-    /// Since when there has been something a round of writing has not written.
-    pub(crate) dirty: Option<Instant>,
-    /// The last round and look, when the program last wrote anything, and when it was last given its read budget.
+    /// Whether there are unpublished changes and their urgency.
+    pub(crate) dirty: Dirty,
+    /// The last round and look, when the budget was filled, and when small interactive input arrived.
     published: Instant,
     looked: Instant,
-    pub(crate) heard: Instant,
     filled: Instant,
+    typed: Option<Instant>,
     /// What may still be read from the program before the next round or refill.
     pub(crate) budget: usize,
 }
@@ -175,9 +196,35 @@ enum Step {
 }
 
 impl Pace {
-    /// The last round and look, the program heard and the budget filled: at the start.
-    pub(crate) fn new([published, looked, heard, filled]: [Instant; 4]) -> Self {
-        Pace { dirty: None, published, looked, heard, filled, budget: READ_BUDGET }
+    /// The last round, look, and budget refill: at the start.
+    pub(crate) fn new([published, looked, filled]: [Instant; 3]) -> Self {
+        Pace { dirty: Dirty::Clean, published, looked, filled, typed: None, budget: READ_BUDGET }
+    }
+
+    /// Notes `bytes` arriving on `in`: small interactive typing arms immediate echo publishing,
+    /// while a large paste disarms it so burst echoes coalesce normally.
+    pub(crate) fn on_input(&mut self, now: Instant, bytes: usize) {
+        self.typed = (bytes > 0 && bytes <= PROMPT_INPUT_MAX).then_some(now);
+    }
+
+    /// Notes `bytes` read from the program's pty at `now`.
+    pub(crate) fn on_output(&mut self, now: Instant, bytes: usize) {
+        let first = match self.dirty {
+            Dirty::Clean => now,
+            Dirty::Prompt(first) | Dirty::Active { first, .. } => first,
+        };
+        let prompt = bytes <= PROMPT_OUTPUT_MAX
+            && self.budget > 0
+            && !matches!(self.dirty, Dirty::Active { .. })
+            && self.typed.is_some_and(|at| now.saturating_duration_since(at) <= PROMPT_WINDOW);
+        self.dirty = if prompt { Dirty::Prompt(first) } else { Dirty::Active { first, heard: now } };
+    }
+
+    /// Marks the pane dirty from a control command or an unfinished (odd-generation) round.
+    pub(crate) fn mark_dirty(&mut self, now: Instant) {
+        if self.dirty == Dirty::Clean {
+            self.dirty = Dirty::Active { first: now, heard: self.published };
+        }
     }
 
     /// What is due at `now`, one thing at a time; the wait is for the first of them, and none after one was
@@ -185,7 +232,7 @@ impl Pace {
     pub(crate) fn next(&mut self, now: Instant, drawing: bool) -> Tick {
         // How long it still is until `long` after a moment: no time, once that has come.
         let left = |since: Instant, long: Duration| long.saturating_sub(now.duration_since(since));
-        let round = round_due(now, self.dirty, self.published, self.heard, self.budget, drawing);
+        let round = round_due(now, self.dirty, self.published, self.budget, drawing);
         // The budget is for what is read between two screens; while a program in the middle
         // of drawing is not shown, for what is read in the time of one.
         let refill = (self.budget == 0).then(|| left(self.filled, PUBLISH_EVERY));
@@ -205,7 +252,8 @@ impl Pace {
 
     /// A round was written (well or not) at `now`.
     pub(crate) fn published(&mut self, now: Instant) {
-        (self.dirty, self.published, self.filled, self.budget) = (None, now, now, READ_BUDGET);
+        (self.dirty, self.published, self.filled, self.typed, self.budget) =
+            (Dirty::Clean, now, now, None, READ_BUDGET);
     }
 }
 
@@ -292,8 +340,7 @@ impl Holder {
         let _ = crate::say(b"");
 
         let mut buffer = vec![0u8; 64 << 10];
-        // (The clock read once for each, in that order.)
-        let mut pace = Pace::new(std::array::from_fn(|_| Instant::now()));
+        let mut pace = Pace::new([Instant::now(); 3]);
         loop {
             let now = Instant::now();
             let wait = match pace.next(now, self.term.shown().sync() && self.pty.is_some()) {
@@ -311,7 +358,7 @@ impl Holder {
                 Tick::Look if fs::symlink_metadata("ctl").is_err() => return Ok(()),
                 Tick::Look => {
                     if !self.generation.is_multiple_of(2) {
-                        pace.dirty.get_or_insert(now);
+                        pace.mark_dirty(now);
                     }
                     0
                 }
@@ -363,17 +410,22 @@ impl Holder {
                         }),
                     };
                     if dirty {
-                        pace.dirty.get_or_insert_with(Instant::now);
+                        pace.mark_dirty(Instant::now());
                     }
                 }
             }
-            if program & !sys::POLLOUT != 0 && pace.budget > 0 && self.read_program(&mut buffer, &mut pace.budget) {
-                pace.heard = Instant::now();
-                pace.dirty.get_or_insert(pace.heard);
+            if program & !sys::POLLOUT != 0 && pace.budget > 0 {
+                let n = self.read_program(&mut buffer, &mut pace.budget);
+                if n > 0 {
+                    pace.on_output(Instant::now(), n);
+                }
             }
             if typed != 0 {
                 let room = INPUT_MAX.saturating_sub(self.pty.as_ref().map_or(0, |pty| pty.1.len())).min(buffer.len());
                 let n = buffer.get_mut(..room).and_then(|b| (&*input).read(b).ok()).unwrap_or(0);
+                if n > 0 {
+                    pace.on_input(Instant::now(), n);
+                }
                 self.pty.iter_mut().for_each(|(_, waiting)| waiting.extend_from_slice(buffer.get(..n).unwrap_or(&[])));
             }
             for (master, waiting) in self.pty.iter_mut().filter(|(_, waiting)| !waiting.is_empty()) {
@@ -417,21 +469,21 @@ impl Holder {
     }
 
     /// Feeds the emulator one read of what the program wrote, of no more bytes than are `left`, and takes
-    /// them from that; says whether there were any.
-    fn read_program(&mut self, buffer: &mut [u8], left: &mut usize) -> bool {
+    /// them from that; returns how many bytes were read.
+    fn read_program(&mut self, buffer: &mut [u8], left: &mut usize) -> usize {
         let buffer = buffer.get_mut(..(*left).min(buffer.len())).unwrap_or_default();
-        let Some(n @ 1..) = self.pty.as_ref().and_then(|(m, _)| (&*m).read(buffer).ok()) else { return false };
+        let Some(n @ 1..) = self.pty.as_ref().and_then(|(m, _)| (&*m).read(buffer).ok()) else { return 0 };
         self.term.feed(buffer.get(..n).unwrap_or(&[]));
         // (Past answers, refusals and history, an `Out` taken with `over` above 0 has nothing: so too below.)
         let _ = self.collect(READ_BUDGET);
         *left = left.saturating_sub(n);
-        true
+        n
     }
 
     /// Reads what the program has written and was not read yet, `most` bytes of it at most.
     fn drain(&mut self, mut most: usize) {
         let mut buffer = vec![0u8; 64 << 10];
-        while most > 0 && self.read_program(&mut buffer, &mut most) {}
+        while most > 0 && self.read_program(&mut buffer, &mut most) > 0 {}
     }
 
     /// Takes what the emulator produced: answers go to the program and refusals to the log now,

@@ -41,8 +41,6 @@ pub(crate) const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
 /// begun (or, in the kitty protocol, any escape sequence) waits for its end.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
-/// For how long after a key went to a pane its echo is looked for every millisecond.
-const ECHO_WAIT: Duration = Duration::from_millis(40);
 /// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The most bytes of pictures in one frame, and so in a viewer's memory.
@@ -225,8 +223,8 @@ pub(crate) struct View {
     copied: Option<(PathBuf, Stamp)>,
     pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
-    /// When a key last went to a pane: its echo is looked for often for a moment after.
-    keyed: Option<Instant>,
+    /// Kernel directory watch on the focused pane so `generation` commits wake `run` immediately.
+    watch: Option<(PathBuf, Option<Folder>, sys::Watch)>,
     /// While a paste comes in: whether its pane wants it marked (it ends as it began).
     pasting: Option<bool>,
     /// The key scripts that still run. And how many were given a folder: the next one's is that number.
@@ -355,7 +353,7 @@ impl View {
             copied: None,
             carry: Vec::new(),
             typed: Vec::new(),
-            keyed: None,
+            watch: None,
             pasting: None,
             scripts: Vec::new(),
             ran: 0,
@@ -399,14 +397,18 @@ impl View {
             if self.frame(Instant::now)? || n > 0 {
                 active = Instant::now();
             }
-            // Files are looked at often just after something happened and seldom at rest.
-            let timeout = match active.elapsed().as_millis() {
-                _ if self.waiting() => 2,
-                // (A key's echo is a millisecond or two away.)
-                _ if self.keyed.is_some_and(|at| at.elapsed() < ECHO_WAIT) => 1,
-                0..300 => 4,
-                300..3000 => 16,
-                _ => 50,
+            // When the focused pane is kernel-watched, `generation` renames wake `wait` directly;
+            // keep a 50 ms fallback for terminal resizes (no SIGWINCH) and unwatched filesystems.
+            let timeout = if self.waiting() {
+                2
+            } else if self.watch.is_some() {
+                50
+            } else {
+                match active.elapsed().as_millis() {
+                    0..300 => 4,
+                    300..3000 => 16,
+                    _ => 50,
+                }
             };
             // (The start of an escape sequence is looked at again when its wait is over.)
             let rest = ESCAPE_WAIT.saturating_sub(heard.elapsed());
@@ -417,14 +419,21 @@ impl View {
             };
             // Typed bytes are not read while 64 KiB of them wait for a script.
             let typing = if self.carry.len() < TYPED_MAX { sys::POLLIN } else { 0 };
-            let [typed, _, written] = sys::wait(
+            let watched = self.watch.as_ref().map(|(_, _, watch)| watch.as_fd());
+            let [typed, _, written, changed] = sys::wait(
                 [
                     (Some(self.tty.as_fd()), typing),
                     (Some(ctl.as_fd()), sys::POLLIN),
                     (Some(wrote.as_fd()), sys::POLLIN),
+                    (watched, sys::POLLIN),
                 ],
                 timeout,
             )?;
+            if changed != 0
+                && let Some((_, _, watch)) = &self.watch
+            {
+                watch.drain();
+            }
             if typed != 0 {
                 let n = (&self.tty).read(&mut buffer)?;
                 if n == 0 {
@@ -779,7 +788,6 @@ impl View {
             return self.script(&file);
         }
         self.typed.extend_from_slice(raw);
-        self.keyed = Some(Instant::now());
         // (Its release is the pane's only if the program there asks to be told of releases now:
         // a key typed to one that does not is typed, and no more.)
         let went = has.filter(|pane| releases(pane)).and_then(|pane| Some((pane.to_path_buf(), Folder::of(pane)?)));
@@ -950,6 +958,9 @@ impl View {
         if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
             self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
             self.render.from = None;
+        }
+        if self.watch.as_ref().map(|(p, f, _)| (p, *f)) != current.as_ref().map(|p| (p, folder)) {
+            self.watch = current.as_ref().and_then(|dir| Some((dir.clone(), folder, sys::Watch::dir(dir).ok()?)));
         }
         let directory = self.pane.path.clone();
         // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
@@ -1154,64 +1165,66 @@ impl View {
         }
         let mut style = None;
         let mut at = None;
-        // The cells from here to `again` are sent whether they changed or not: a character before
-        // them may have been drawn over them.
-        let mut again = 0;
-        // What a terminal would join to the character in the cell before it (half a flag to the
-        // other half, anything to U+0600) is kept apart from it by U+200B, as in `screen.styled`:
-        // a move of the cursor to where it is parts nothing. So every cell is its own character.
-        let mut joiner = Joiner::default();
         // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
         // ends before a cell of another link or none, at its row's end and at the frame's.
         let mut link: Option<(&str, usize)> = None;
-        for (i, (new, old)) in back.iter().zip(self.render.front.iter_mut()).enumerate() {
-            let (x, y) = (i % w.max(1), i / w.max(1));
-            (again, joiner) = if x == 0 { (0, Joiner::default()) } else { (again, joiner) };
-            let text = new.text.as_str();
-            let apart = joiner.apart(text);
-            let same = new == old;
-            if !same {
-                old.clone_from(new);
-            }
-            if (same && i >= again) || new.width == Width::Tail {
+        for (y, (new_row, old_row)) in
+            back.chunks_exact(w.max(1)).zip(self.render.front.chunks_exact_mut(w.max(1))).enumerate()
+        {
+            if new_row == old_row {
                 continue;
             }
-            redraw |= pictures.iter().any(|p| (p.1..p.1 + p.3).contains(&x) && (p.2..p.2 + p.4).contains(&y));
-            let want = new.link.as_deref();
-            if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
-                out.push_str("\x1b]8;;\x1b\\");
-                link = None;
+            // The cells from here to `again` are sent whether they changed or not: a character before
+            // them may have been drawn over them. What a terminal would join to the cell before it
+            // is kept apart by U+200B, as in `screen.styled`.
+            let (mut again, mut joiner) = (0usize, Joiner::default());
+            for (x, (new, old)) in new_row.iter().zip(old_row.iter_mut()).enumerate() {
+                let text = new.text.as_str();
+                let apart = joiner.apart(text);
+                let same = new == old;
+                if !same {
+                    old.clone_from(new);
+                }
+                if (same && x >= again) || new.width == Width::Tail {
+                    continue;
+                }
+                redraw |= pictures.iter().any(|p| (p.1..p.1 + p.3).contains(&x) && (p.2..p.2 + p.4).contains(&y));
+                let want = new.link.as_deref();
+                if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
+                    out.push_str("\x1b]8;;\x1b\\");
+                    link = None;
+                }
+                if let Some(uri) = want.filter(|_| link.is_none()) {
+                    let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
+                    link = Some((uri, y));
+                }
+                let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+                // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
+                // so is what follows it: your terminal's idea of a character's columns, or of what joins
+                // what, may not be fux's.
+                let ascii = text.len() == 1;
+                // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
+                // edge stays on its row: every row starts with its place.)
+                if at != Some((y, x)) || !ascii || x == 0 {
+                    place(&mut out);
+                }
+                if style != Some(new.style) {
+                    new.style.sgr(&mut out);
+                    style = Some(new.style);
+                }
+                if apart {
+                    out.push('\u{200b}');
+                }
+                // A wide character that may come out narrower (one of several parts, an emoji) is
+                // drawn over two blanks; the cells one may come out over are sent after it.
+                if new.width == Width::Two && !plain(text) {
+                    out.push_str("  ");
+                    place(&mut out);
+                }
+                out.push_str(text);
+                again = again.max(x + 1 + usize::from(new.width == Width::Two) + spill(text));
+                at = ascii.then_some((y, x + 1));
             }
-            if let Some(uri) = want.filter(|_| link.is_none()) {
-                let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
-                link = Some((uri, y));
-            }
-            let place = |out: &mut String| _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
-            // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
-            // so is what follows it: your terminal's idea of a character's columns, or of what joins
-            // what, may not be fux's.
-            let ascii = text.len() == 1;
-            // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
-            // edge stays on its row: every row starts with its place.)
-            if at != Some(i) || !ascii || x == 0 {
-                place(&mut out);
-            }
-            if style != Some(new.style) {
-                new.style.sgr(&mut out);
-                style = Some(new.style);
-            }
-            if apart {
-                out.push('\u{200b}');
-            }
-            // A wide character that may come out narrower (one of several parts, an emoji) is
-            // drawn over two blanks; the cells one may come out over are sent after it.
-            if new.width == Width::Two && !plain(text) {
-                out.push_str("  ");
-                place(&mut out);
-            }
-            out.push_str(text);
-            again = again.max(i + 1 + usize::from(new.width == Width::Two) + spill(text));
-            at = ascii.then_some(i + 1);
         }
         if link.is_some() {
             out.push_str("\x1b]8;;\x1b\\");
