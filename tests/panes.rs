@@ -3500,14 +3500,25 @@ fn tabs_are_the_panes_in_birth_order_and_the_one_with_the_focus_has_the_whole_te
     send(&ctl, "prev\nnext\nnext\n");
     until("next and prev go round", || screen().starts_with("i-am-b") && fact(&b, "size") == "60 15");
     send(&ctl, "pane c\n");
-    // A new pane is not focused until a script names it: what is typed once the viewer has it among
-    // its tabs (it forwards the bell it rang) goes to the tab that had the focus.
+    // A new pane is not focused until a script names it, and a background tab's bell is not
+    // forwarded to the viewer (nor replayed when switching to it); only the shown pane's new
+    // notices are forwarded.
     let d = inner.start("d", &["sh", "-c", "echo i-am-d; printf '\\a'; exec cat"]);
-    until_or("the viewer has the new pane among its tabs", screen, || !fact(&view, "notice").is_empty());
+    until("the background tab rang its bell", || fact(&d, "notice") == "1");
+    send(&b.join("ctl"), "notify focused\n");
+    until_or("the shown pane's notice was forwarded without the background bell", screen, || {
+        fact(&view, "notice") == "1 b: focused"
+    });
     send(&view.join("in"), "marker\r");
     let marked = |pane: &Path| read(&pane.join("shown/screen")).contains("\nmarker\n");
     until_or("what is typed reaches a tab", screen, || marked(&b) || marked(&d));
     assert!(marked(&b) && !marked(&d) && screen().starts_with("i-am-b"), "what is typed went to the new pane");
+    send(&ctl, "pane d\n");
+    until("the background tab is now shown", || screen().starts_with("i-am-d"));
+    send(&d.join("ctl"), "notify live\n");
+    until_or("only the new notice on d is forwarded (its earlier bell was not replayed)", screen, || {
+        fact(&view, "notice") == "2 d: live"
+    });
     send(&ctl, "pane a\nnot a viewer command\n");
     until("the tab named is shown", || screen().starts_with("i-am-a"));
     assert!(!screen().contains("not a viewer command"));

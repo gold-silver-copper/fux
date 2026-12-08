@@ -486,10 +486,10 @@ all (at the first look, or when the last goes) the viewer runs `keys/.empty`. It
 pane's `in` and asks on its `ctl` only where a FIFO has that name: a link there is not followed
 and a file there is not written.
 
-The viewer looks at the `notice` of every tab, four times a second. A new one is passed on to
-your terminal once (the bell as a bell; the pane's name and the first 200 characters of the
-words as OSC 9). What is there at the first look at a workspace is
-old. A program that asked to be told about focus (mode 1004) is told when its pane is shown
+A new `notice` from the pane shown is passed on to your terminal once (the bell as a bell; the
+pane's name and the first 200 characters of the words as OSC 9). Coming to a pane only notes what
+is already there, and hidden tabs stay quiet (their `notice` files still mark them with `●` in the
+picker). A program that asked to be told about focus (mode 1004) is told when its pane is shown
 and hidden, and when your terminal's window gains and loses the keys.
 
 Your terminal may not count a character's columns as fux does (it may draw three people where
@@ -712,9 +712,6 @@ fux adds nothing to stop these. What happens is what Unix does:
 - **Don't run the viewer in a pane of the workspace it shows.** It draws its
   own pane as one of its tabs. In a pane of
   another workspace or session it is fine.
-- **Don't move a pane into a workspace a viewer shows and expect silence.**
-  A notice that appears there is a new one, whoever brought it: the pane's
-  last notice is passed on once more (not one this viewer has already seen under that name: a pane moved away and back with the same notice is silent).
 - **Don't expect one shell from two viewers that find a workspace empty at
   once.** Each starts one, as each would on its own: close one.
 - **Don't put other folders in a workspace**: a folder there with a pane's kind of name and

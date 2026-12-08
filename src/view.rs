@@ -13,7 +13,7 @@ use crate::term::{
 };
 use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, stamp, text};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -41,7 +41,7 @@ pub(crate) const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
 /// begun (or, in the kitty protocol, any escape sequence) waits for its end.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
-/// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
+/// How often the tabs are looked at when the workspace's folder seems unchanged.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The most bytes of pictures in one frame, and so in a viewer's memory.
 const FRAME_PICTURES_MAX: usize = 4 * PICTURE_MAX;
@@ -102,6 +102,7 @@ struct From {
     seen: Stamp,
     held: bool,
     clipboard: Stamp,
+    notice: Stamp,
     /// The terminal's cell in pixels and colours (the pane is told them), and each picture's file stamp.
     cell: Option<CellPx>,
     colours: Option<Colours>,
@@ -177,7 +178,6 @@ struct Workspace {
     tabs: Vec<String>,
     listed: Option<(Stamp, bool, Instant)>,
     focus: Option<String>,
-    notices: HashMap<String, Stamp>,
 }
 
 pub(crate) struct View {
@@ -216,8 +216,9 @@ pub(crate) struct View {
     pub(crate) told_focus: Option<PathBuf>,
     /// Whether the terminal's window has the keys, as far as it told.
     window: bool,
-    /// The pane shown at the last look, and its `clipboard` file as it was then.
+    /// The pane shown at the last look, and its `clipboard` and `notice` files as they were then.
     copied: Option<(PathBuf, Stamp)>,
+    noticed: Option<(PathBuf, Stamp)>,
     pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
     /// Kernel directory watch on the focused pane so `generation` commits wake `run` immediately.
@@ -347,6 +348,7 @@ impl View {
             told_focus: None,
             window: true,
             copied: None,
+            noticed: None,
             carry: Vec::new(),
             typed: Vec::new(),
             watch: None,
@@ -517,7 +519,6 @@ impl View {
                 self.script(&empty);
             }
         }
-        self.notices(&directory, first);
     }
 
     /// A line a script printed: run it if it is a viewer command (returns `true` on `quit`).
@@ -718,35 +719,6 @@ impl View {
         }
     }
 
-    /// Looks at the `notice` of every tab: a new one is passed on to this terminal once (the bell
-    /// as a bell, words as a notice).
-    /// (At the `first` look at a workspace, what is there is old, and is not rung.)
-    fn notices(&mut self, directory: &Path, first: bool) {
-        if self.ws.notices.len() > 4000 {
-            self.ws.notices.clear();
-        }
-        for name in self.ws.tabs.clone() {
-            let file = directory.join(&name).join("notice");
-            let named: Stamp = fs::metadata(&file).ok().filter(|m| m.is_file()).map(stamp);
-            if self.ws.notices.get(&name) == Some(&named) {
-                continue;
-            }
-            // (Which notice it is is asked of the open file its words are read from; of its name where none opens.)
-            let file = sys::open(&file, false);
-            let stamp = file.as_ref().map_or(named, |f| f.metadata().ok().filter(|m| m.is_file()).map(stamp));
-            self.ws.notices.insert(name.clone(), stamp);
-            if file.is_ok() && stamp.is_some() && !first {
-                let text = String::from_utf8_lossy(&crate::read(file, 1200).0).into_owned();
-                let words = text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, words)| words);
-                let words = crate::clean(words, 200);
-                // (With the pane's name before them, the words cannot be taken for one of the
-                // numbered commands some terminals read after `9;`.)
-                let rung = if words.is_empty() { "\x07".to_string() } else { format!("\x1b]9;{name}: {words}\x1b\\") };
-                self.write(rung);
-            }
-        }
-    }
-
     /// One key: the script `keys/KEY` if that is a file and no pane a script showed is shown, and
     /// otherwise the key goes to the pane shown.
     fn key(&mut self, name: &str, raw: &[u8], event: Option<keys::Event>, has: Option<&Path>) {
@@ -922,12 +894,14 @@ impl View {
         self.list(false);
         self.end_show();
         let current = self.current();
-        // (With no pane to look at, none was looked at last: what it copies meanwhile is old when it is come back to.)
+        // (With no pane to look at, none was looked at last: what it copies or notices meanwhile is old on return.)
         self.copied = self.copied.take().filter(|_| current.is_some());
+        self.noticed = self.noticed.take().filter(|_| current.is_some());
         // Another folder under the path, or another path: another pane, of which nothing is known yet.
         let folder = current.as_deref().and_then(Folder::of);
         if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
             self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
+            self.noticed = None;
             self.render.from = None;
         }
         if self.watch.as_ref().map(|(p, f, _)| (p, *f)) != current.as_ref().map(|p| (p, folder)) {
@@ -944,6 +918,8 @@ impl View {
             _ => pane.looked.map(|(s, _)| s),
         };
         let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
+        let notice =
+            current.as_ref().and_then(|dir| fs::metadata(dir.join("notice")).ok().filter(|m| m.is_file())).map(stamp);
         let colours = self.asking.colours();
         let stamps = |pics: &[(String, [usize; 3])]| pics.iter().map(|(f, _)| written(&directory.join(f))).collect();
         let mut from = From {
@@ -954,6 +930,7 @@ impl View {
             seen,
             held,
             clipboard,
+            notice,
             cell,
             colours,
             pictures: stamps(&self.pane.pictures),
@@ -1033,18 +1010,20 @@ impl View {
                     });
                 }
             }
-            // What the pane's program copies goes to this terminal's clipboard, once: when its `clipboard`
-            // file is another than at the last look, the pane having been shown then too. Coming to a pane only
-            // notes what is there. (Which copy it is is asked of the open file its bytes are then read from.)
-            if self.copied.as_ref().is_none_or(|(at, old)| *at != directory || *old != clipboard) {
-                let file = sys::open(directory.join("clipboard"), false);
-                let stamp: Stamp = file.as_ref().ok().and_then(|file| file.metadata().ok()).map(stamp);
-                let seen = self.copied.replace((directory.clone(), stamp));
-                if seen.is_some_and(|(before, old)| before == directory && old != stamp)
-                    && let (bytes, Ok(_)) = crate::read(file, 1 << 20)
-                {
-                    let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
-                }
+            // What the shown pane copies (OSC 52) or asks to be noticed (BEL / OSC 9) goes to this
+            // terminal once when its file changes while shown; coming to a pane only notes what is there.
+            if let Some(bytes) = changed_file(&mut self.copied, &directory, "clipboard", clipboard, 1 << 20) {
+                let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
+            }
+            if let Some(bytes) = changed_file(&mut self.noticed, &directory, "notice", notice, 1200) {
+                let text = String::from_utf8_lossy(&bytes);
+                let words = text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, w)| w);
+                let words = crate::clean(words, 200);
+                let name = directory.file_name().unwrap_or_default().to_string_lossy();
+                // (With the pane's name before them, the words cannot be taken for one of the
+                // numbered commands some terminals read after `9;`.)
+                let _ =
+                    if words.is_empty() { out.write_str("\x07") } else { write!(out, "\x1b]9;{name}: {words}\x1b\\") };
             }
             let title = Some(pane.title.clone()).filter(|title| !title.is_empty());
             let mut cursor = String::new();
@@ -1283,6 +1262,30 @@ impl Drawn {
 /// How many columns more than fux gives it another terminal may give a character (none to one of ASCII).
 fn spill(text: &str) -> usize {
     if text.len() <= 1 { 0 } else { spread(text).saturating_sub(width(text)) }
+}
+
+/// Tracks a per-pane file (`clipboard`, `notice`): notes its stamp when arriving at a pane,
+/// and returns its bytes once when the file changes while that pane stays shown.
+fn changed_file(
+    seen: &mut Option<(PathBuf, Stamp)>,
+    dir: &Path,
+    name: &str,
+    stamp_now: Stamp,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    if seen.as_ref().is_some_and(|(at, old)| at == dir && *old == stamp_now) {
+        return None;
+    }
+    let file = sys::open(dir.join(name), false);
+    let stamp: Stamp = file.as_ref().ok().and_then(|f| f.metadata().ok().filter(|m| m.is_file())).map(stamp);
+    let was = seen.replace((dir.to_path_buf(), stamp));
+    if was.is_some_and(|(before, old)| before == dir && old != stamp)
+        && stamp.is_some()
+        && let (bytes, Ok(_)) = crate::read(file, limit)
+    {
+        return Some(bytes);
+    }
+    None
 }
 
 /// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
