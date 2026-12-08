@@ -1487,6 +1487,11 @@ fn a_workspace_with_no_pane_gets_a_shell_when_it_is_first_shown() {
     send(&ctl, "workspace other\n");
     until("`.empty` ran", || !read(&keys.join("ran")).is_empty());
     assert_eq!(read(&keys.join("ran")), "other\n");
+    // An invalid workspace name (`-`) is ignored and leaves focus on `other`.
+    fs::create_dir_all(inner.0.join("after")).unwrap();
+    send(&ctl, "workspace -\nworkspace after\n");
+    until("`.empty` ran for `after`", || read(&keys.join("ran")).lines().count() == 2);
+    assert_eq!(read(&keys.join("ran")), "other\nafter\n");
 }
 
 #[test]
@@ -1643,7 +1648,7 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     let (text, line) = key_on("[", &plain);
     assert_eq!((text.lines().count(), text.lines().last()), (line, Some("two")));
     assert_eq!(fs::read_dir(session.0.join(".view.tests0")).unwrap().count(), 1, "a key's folder was left");
-    // A command that prints nothing has no output to open, and the key says so; one whose
+    // A command that prints nothing has no output to open, so the key does nothing; one whose
     // output does not end its line has that output, every character of it whole, without the
     // prompt that follows on the line. (And the editor is run as `.editor` in the keys' directory says.)
     let quiet = "m() { printf '\\033]133;%s\\007' \"$1\"; }; \
@@ -1664,7 +1669,7 @@ fn the_marks_of_a_shell_reach_into_history_and_the_keys_open_an_output_and_a_pro
     assert_eq!(read(&session.0.join(".out.at")), "line-1\n");
     fs::write(pane.join(".go"), "").unwrap();
     until("the second command is done", || read(&pane.join("marks")).lines().count() == 10);
-    assert_eq!(run("o"), "nothing of the last command's output is here (it printed none, or the screen was cleared)\n");
+    assert_eq!(run("o"), "");
     // An editor still open when its pane is hung up: the file it was given is a
     // dot-named one of the session, not in its pane's folder, and is removed when the pane's end
     // hangs the editor up.

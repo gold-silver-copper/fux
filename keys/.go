@@ -7,6 +7,8 @@
 # Run by a key's script, in its folder. It notes in the cache ($XDG_CACHE_HOME, else ~/.cache, in
 # fux-keys/) the tab it leaves, for `last`, and the notices of the two tabs as seen: the picker
 # (.picker) marks a tab with a newer one.
+# .go --seen PANE-DIRECTORY: notes that pane's notices as seen, and nothing else.
+# .go --tabs WORKSPACE: prints the names of its tabs, in the viewer's order, a line each.
 c=${XDG_CACHE_HOME:-$HOME/.cache}/fux-keys
 seen() {
   r= seen=0
@@ -40,6 +42,8 @@ tabs() (
         printf "%s %s %s\n", $2, substr(f "000000000", 1, 9), n
       }' | LC_ALL=C sort -k1,1n -k2,2 -k3,3 | awk '{ print $3 }'
 )
+[ "$1" = --seen ] && { seen "$2"; exit 0; }
+[ "$1" = --tabs ] && { tabs "$2"; exit 0; }
 t=$1 w=${2:-$(readlink workspace)}
 [ -n "$w" ] || exit 0
 now= p=$(readlink pane 2>/dev/null) && [ "${p%/*}" = "$w" ] && now=${p##*/}
