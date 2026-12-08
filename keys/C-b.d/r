@@ -1,0 +1,8 @@
+#!/bin/sh
+# resize tab
+# group: Tabs
+if pane=$(readlink pane); then
+  printf 'resize %s\n' "$pane"
+else
+  echo 'no tab is chosen'
+fi

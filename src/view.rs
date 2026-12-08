@@ -557,6 +557,14 @@ impl View {
                 }
             }
             ("show", dir) => self.message = format!("no pane {dir}"),
+            ("resize", dir) => {
+                let pane = Path::new(dir);
+                let size = sys::winsize(&self.tty).unwrap_or(self.size);
+                let cell = (size == self.asking.size).then(|| self.asking.cell()).flatten();
+                if !pane.is_absolute() || !resize_to(size, cell).is_some_and(|resize| order(pane, &resize)) {
+                    self.message = format!("could not resize {dir}");
+                }
+            }
             _ => self.message = crate::clean(line, 200),
         }
         false
@@ -934,6 +942,7 @@ impl View {
             self.write(questions());
         }
         let cell = self.asking.cell();
+        let resize = resize_to(size, cell);
         let cell_px = cell.or_else(|| CellPx::new(size.xpixel / size.cols.max(1), size.ypixel / size.rows.max(1)));
         // A terminal larger than the largest pane is drawn in its top left corner.
         (size.cols, size.rows) = (size.cols.min(LARGEST), size.rows.min(LARGEST));
@@ -1021,8 +1030,6 @@ impl View {
             {
                 pane.colours = Some(colours);
             }
-            let side = std::num::NonZeroU16::new;
-            let resize = side(size.cols).zip(side(size.rows)).map(|(cols, rows)| Ctl::Resize { cols, rows, cell });
             if let Some(resize) = resize.filter(|r| pane.asked.as_ref() != Some(r))
                 && tell(&resize)
             {
@@ -1351,6 +1358,12 @@ fn note(back: &mut [Drawn], w: usize, text: &str, margin: usize) {
     for (i, slot) in row.iter_mut().skip(x).take(room).enumerate() {
         slot.set(fit_cell(cell(i), || cell(i + 1), i + 1 == room));
     }
+}
+
+/// The viewer's size, including the cell in pixels when the terminal answered for this size.
+fn resize_to(size: Winsize, cell: Option<CellPx>) -> Option<Ctl> {
+    let side = std::num::NonZeroU16::new;
+    Some(Ctl::Resize { cols: side(size.cols.min(LARGEST))?, rows: side(size.rows.min(LARGEST))?, cell })
 }
 
 /// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
