@@ -2692,6 +2692,11 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
     assert!(w.lines().2);
     assert_eq!(w.shown().cell_at(0, 1).unwrap().text, "\u{65e5}");
     assert_eq!(w.shown().cell_at(1, 8).unwrap().text, "a");
+    // Full-region SU/SD (>= region height) clears the margin rectangle without underflow or touching outside cells.
+    let mut full = term(8, 3, "12345678\r\nabcdefgh\r\nABCDEFGH\x1b[?69h\x1b[2;6s\x1b[99S");
+    assert_eq!(full.plain(), "1     78\na     gh\nA     GH\n");
+    full.feed(b"\x1b[1;2Hxyz\x1b[99T");
+    assert_eq!(full.plain(), "1     78\na     gh\nA     GH\n");
 }
 
 #[test]
@@ -2923,10 +2928,12 @@ fn utf8_fast_path_matches_bytewise_on_clusters_widening_overwrites_and_errors() 
         "界界界界\x1b[1;2H🇺🇸\x1b[1;1He\u{301}\x1b[1;4H👍🏽".as_bytes(),
         // Invalid UTF-8 bytes & truncated sequences interspersed with valid UTF-8
         b"\xe7\x95\x8c\xff\xc0\xaf\xe0\x80\x80\xf4\x90\x80\x80e\xcc\x81\xed\xa0\x80ok",
+        // Chunked CSI: embedded C0 controls, DEL, CAN abort, ESC restart, high-byte abort, >32 params, colons, kitty <u
+        b"A\x1b[31\x07;1mB\x1b[1\x7f;4:3mC\x1b[1\x18D\x1b[1\x1b[32mE\x1b[1\x80F\x1b[>3u\x1b[<u\x1b[?u\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0mG",
     ];
     for &(cols, rows) in &[(8, 4), (11, 4), (20, 4)] {
         for &stream in inputs {
-            for &chunk in &[stream.len(), 3, 7] {
+            for &chunk in &[stream.len(), 1, 2, 3, 7] {
                 let (mut fast, mut slow) = (Term::new(cols, rows), Term::new(cols, rows));
                 slow.bytewise = true;
                 for part in stream.chunks(chunk.max(1)) {
@@ -2936,7 +2943,8 @@ fn utf8_fast_path_matches_bytewise_on_clusters_widening_overwrites_and_errors() 
                 let a = files::render(&fast, Which::Main).unwrap();
                 let b = files::render(&slow, Which::Main).unwrap();
                 assert_eq!((a.screen, a.styled, a.cursor, a.lines), (b.screen, b.styled, b.cursor, b.lines));
-                assert_eq!(fast.take(0).history, slow.take(0).history);
+                let (oa, ob) = (fast.take(0), slow.take(0));
+                assert_eq!((oa.history, oa.reply, oa.bell, oa.refused), (ob.history, ob.reply, ob.bell, ob.refused));
             }
         }
     }

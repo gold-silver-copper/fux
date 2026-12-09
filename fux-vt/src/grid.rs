@@ -413,21 +413,37 @@ impl Row {
         self.text = text;
     }
 
-    /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
-    /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
-    /// says what has).
-    pub(crate) fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
+    /// Blanks a wide character's other half parted on either side of `span` (util.c:1571, 2255).
+    pub(crate) fn damage_wide(&mut self, span: Range<usize>, blank: Cell) {
+        let right = self.cells.get(span.end).is_some_and(Cell::is_tail);
+        let fill = if span.end + usize::from(right) < self.len() { blank.drawn() } else { blank };
+        if span.start > 0 && self.cells.get(span.start).is_some_and(Cell::is_tail) {
+            self.fill(span.start - 1..span.start, fill);
+        }
+        if right {
+            self.fill(span.end..span.end + 1, fill);
+        }
+    }
+
+    fn write_text(&mut self, col: usize, text: Text, wide: bool, (style, link): (Style, u16)) -> bool {
         let end = col + 1 + usize::from(wide);
         if end > self.len() {
             return false;
         }
-        let Some(text) = self.keep(col, text) else { return false };
         let Some(cells) = self.slice_mut(col..end) else { return false };
         cells.fill(Cell { glyph: Glyph::WideTail, style, link });
         if let Some(lead) = cells.first_mut() {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
         true
+    }
+
+    /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
+    /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
+    /// says what has).
+    pub(crate) fn put(&mut self, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
+        col + 1 + usize::from(wide) <= self.len()
+            && self.keep(col, text).is_some_and(|text| self.write_text(col, text, wide, pen))
     }
 
     /// Writes printable ASCII `bytes` in `style` and `link` starting at `col` if they fit within row width.
@@ -453,33 +469,9 @@ impl Row {
         self.cells.extend(tail.iter().map(make));
     }
 
-    /// Writes a single pre-encoded UTF-8 character (`bytes`) at `col` without re-decoding or cluster table work.
-    pub(crate) fn put_char(&mut self, col: usize, bytes: [u8; 4], wide: bool, (style, link): (Style, u16)) {
-        let end = col + 1 + usize::from(wide);
-        if end > self.len() {
-            return;
-        }
-        let lead = Cell {
-            glyph: if wide { Glyph::Wide(Text::Char(bytes)) } else { Glyph::Narrow(Text::Char(bytes)) },
-            style,
-            link,
-        };
-        if col >= self.cells.len() {
-            if col > self.cells.len() {
-                self.cells.resize(col, Cell::DEFAULT);
-            }
-            self.cells.push(lead);
-            if wide {
-                self.cells.push(Cell { glyph: Glyph::WideTail, style, link });
-            }
-        } else if let Some(cells) = self.slice_mut(col..end) {
-            if let Some(first) = cells.first_mut() {
-                *first = lead;
-            }
-            if wide && let Some(second) = cells.get_mut(1) {
-                *second = Cell { glyph: Glyph::WideTail, style, link };
-            }
-        }
+    /// Writes a single character `c` at `col` without cluster table work.
+    pub(crate) fn put_char(&mut self, col: usize, c: char, wide: bool, pen: (Style, u16)) {
+        self.write_text(col, Text::char(c), wide, pen);
     }
 
     /// Clears link ids on all stored cells in this row.
@@ -652,16 +644,18 @@ impl Grid {
         }
     }
 
-    /// Copies the cells of rows `rows` and columns `cols` to those from `to` on (DECCRA), as far as `end` (the last
-    /// row and column it may write), with their text, looks, protection and links, drawn (xterm's, screen.c:2872):
-    /// all those that fit taken first, so that a copy over itself copies what was there. Half of a wide character cut
-    /// at the copy's edge is a blank of its looks, as is the other half of one written over (`Grid::each`).
+    /// Copies the cells of rows `rows` and columns `cols` to those from `to` on (DECCRA with `drawn`, or
+    /// `scroll_cols` keeping `UNDRAWN`), as far as `end` (the last row and column it may write), with their text,
+    /// looks, protection and links: all those that fit taken first, so that a copy over itself copies what was
+    /// there. Half of a wide character cut at the copy's edge is a blank of its looks, as is the other half of one
+    /// written over (`Grid::each`).
     pub fn copy(
         &mut self,
         rows: RangeInclusive<usize>,
         cols: RangeInclusive<usize>,
         to: (usize, usize),
         end: (usize, usize),
+        drawn: bool,
     ) {
         let room = |range: RangeInclusive<usize>, to: usize, end: usize| {
             let n = (range.end() + 1).saturating_sub(*range.start()).min((end + 1).saturating_sub(to));
@@ -674,10 +668,19 @@ impl Grid {
             for x in cols.clone() {
                 let Some(cell) = row.raw(x) else { continue };
                 let cut = (x == cols.start && cell.is_tail()) || (x + 1 == cols.end && cell.is_wide());
-                let cell = if cut { Cell::space(cell.style) } else { cell }.drawn();
+                let cell = if cut { Cell::space(cell.style) } else { cell };
+                let cell = if drawn { cell.drawn() } else { cell };
                 let at = text.len();
                 text.push_str(row.str(&cell));
                 taken.push((cell, at..text.len()));
+            }
+        }
+        // Clear target clusters before rebasing so compaction frees all overwritten text in the destination rect.
+        for y in to.0..to.0 + rows.len() {
+            if let Some(row) = self.get_mut(y)
+                && let Some(cells) = row.slice_mut(to.1..to.1 + cols.len())
+            {
+                cells.fill(Cell::DEFAULT);
             }
         }
         for (i, (cell, at)) in taken.into_iter().enumerate() {
@@ -736,55 +739,22 @@ impl Grid {
             return;
         }
         let n = n.min(bottom - top + 1);
-        let clear = if up {
-            (top..bottom + 1 - n).for_each(|dst| self.copy_cols(dst + n, dst, cols.clone(), blank));
-            bottom + 1 - n..=bottom
-        } else {
-            (top + n..=bottom).rev().for_each(|dst| self.copy_cols(dst - n, dst, cols.clone(), blank));
-            top..=top + n - 1
-        };
-        clear.for_each(|dst| self.fill(dst, cols.clone(), blank));
-    }
-
-    /// Copies columns `cols` of row `from` onto row `to` (`from != to`), repairing any wide character
-    /// cut at either edge and rebasing cluster text into `to`'s own store before compaction can run.
-    fn copy_cols(&mut self, from: usize, to: usize, cols: Range<usize>, blank: Cell) {
-        let (Some(from), Some(to)) = (self.idx(from), self.idx(to)) else { return };
-        let (source, row) = match self.rows.split_at_mut(from.max(to)) {
-            (low, high) if from < to => (low.get(from), high.first_mut()),
-            (low, high) => (high.first(), low.get_mut(to)),
-        };
-        let (Some(source), Some(row)) = (source, row) else { return };
-        let Some(into) = row.slice_mut(cols.clone()) else { return };
-        for (i, dst) in into.iter_mut().enumerate() {
-            *dst = source.cells.get(cols.start + i).copied().unwrap_or(Cell::DEFAULT);
-            dst.un_gap();
+        let keep = bottom + 1 - top - n;
+        if keep > 0 {
+            let (src, dst) = if up { (top + n, top) } else { (top, top + n) };
+            self.copy(
+                src..=src + keep - 1,
+                cols.start..=cols.end - 1,
+                (dst, cols.start),
+                (bottom, cols.end - 1),
+                false,
+            );
         }
-        if let Some(first) = into.first_mut().filter(|cell| cell.is_tail()) {
-            *first = Cell::blank(blank.style);
+        if cols.start == 0 {
+            (top..=bottom).for_each(|y| self.set_continues(y, false));
         }
-        if let Some(last) = into.last_mut().filter(|cell| cell.is_wide()) {
-            *last = Cell::blank(blank.style);
-        }
-        if !source.text.is_empty() {
-            // Scrub foreign cluster offsets before `put` can compact `row.text`.
-            into.iter_mut().filter(|c| c.is_cluster()).for_each(|c| *c = Cell::blank(blank.style));
-            for x in cols.clone() {
-                let Some(&cell) = source.cells.get(x).filter(|cell| cell.is_cluster()) else { continue };
-                let wide = cell.is_wide();
-                if wide && x + 1 >= cols.end {
-                    continue;
-                }
-                let (kept, kept_wide) = row.kept(source.str(&cell), wide, |c| c == x || (wide && c == x + 1));
-                if !row.put(x, kept, kept_wide, (cell.style, cell.link)) {
-                    row.fill(x..x + 1 + usize::from(wide), blank);
-                } else if wide && !kept_wide {
-                    row.fill(x + 1..x + 2, blank);
-                }
-            }
-        }
-        row.continues &= cols.start > 0;
-        row.trim();
+        let clear = if up { bottom + 1 - n..=bottom } else { top..=top + n - 1 };
+        clear.for_each(|y| self.fill(y, cols.clone(), blank));
     }
 
     /// Moves the rows `rows` up by `n` (`up`), those at the top coming in at the bottom, or down.
