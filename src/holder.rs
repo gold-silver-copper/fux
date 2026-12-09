@@ -681,8 +681,9 @@ impl Holder {
             }
             Step::Clipboard(bytes) => self.put("clipboard", Some(&bytes)),
             Step::Notice(bytes) => {
+                self.put("notice", Some(&bytes))?;
                 self.noticed = self.noticed.wrapping_add(1);
-                self.put("notice", Some(&bytes))
+                Ok(())
             }
             // The directory the program says it is in: kept if it is one of this machine (no host named,
             // or this one's name or address, asked only now), and forgotten if it is another machine's (a

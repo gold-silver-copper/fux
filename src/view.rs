@@ -13,7 +13,7 @@ use crate::term::{
 };
 use crate::width::{Joiner, plain, spread, width};
 use crate::{Stamp, is_name, stamp, text};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -41,7 +41,7 @@ pub(crate) const ESCAPE_WAIT: Duration = Duration::from_millis(4);
 /// How long the viewer's questions about its terminal's colours wait for their answers, and an answer
 /// begun (or, in the kitty protocol, any escape sequence) waits for its end.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
-/// How often the tabs and their notices are looked at when the workspace's folder seems unchanged.
+/// How often the tabs are looked at when the workspace's folder seems unchanged.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The most bytes of pictures in one frame, and so in a viewer's memory.
 const FRAME_PICTURES_MAX: usize = 4 * PICTURE_MAX;
@@ -89,31 +89,36 @@ fn written(file: &Path) -> Stamp {
     fs::symlink_metadata(file).ok().filter(fs::Metadata::is_file).map(stamp)
 }
 
+/// What a frame is drawn from for the shown pane (`render.from` is cleared whenever `self.pane` changes).
+#[derive(PartialEq)]
+struct PaneFrom {
+    seen: Stamp,
+    held: bool,
+    clipboard: Stamp,
+    notice: Stamp,
+    pictures: Vec<Stamp>,
+}
+
 /// What a frame is drawn from, other than the terminal's size.
 #[derive(PartialEq)]
 struct From {
-    /// The pane shown.
-    pane: Option<PathBuf>,
+    pane: Option<PaneFrom>,
     /// Whether the terminal draws sixel, joins characters as fux does, and whether its window has the keys.
     sixel: bool,
     joins: bool,
     window: bool,
-    /// The pane's `generation` file (a holder writes it last in each round), and whether its holder lives.
-    seen: Stamp,
-    held: bool,
-    clipboard: Stamp,
-    /// The terminal's cell in pixels and colours (the pane is told them), and each picture's file stamp.
+    /// The terminal's cell in pixels and colours (the pane is told them).
     cell: Option<CellPx>,
     colours: Option<Colours>,
-    pictures: Vec<Stamp>,
 }
 
-/// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), and its last
-/// screen, read from the files.
+/// What the viewer knows of the pane it shows: its folder (the name it has and which folder that was), its
+/// directory watch, its last screen read from files, and its last seen `clipboard` and `notice` stamps.
 #[derive(Default)]
 struct Pane {
     path: PathBuf,
     folder: Option<Folder>,
+    watch: Option<sys::Watch>,
     /// The pane's `generation` file when its files were last read.
     seen: Seen,
     /// That file as the last look found it (absent, even, or odd): read again when it is another.
@@ -128,6 +133,9 @@ struct Pane {
     colours: Option<Colours>,
     /// The title its program set (the `title` file), without control characters.
     title: String,
+    /// Stamps of `clipboard` and `notice` on this pane (`Never` until first observed here).
+    copied: Seen,
+    noticed: Seen,
 }
 
 /// Which folder a pane is: its `run`, and its device and its number. The number alone is the next
@@ -160,7 +168,6 @@ impl Drop for Own {
 #[derive(Default)]
 struct Render {
     front: Vec<Drawn>,
-    back: Vec<Drawn>,
     links: HashSet<Rc<str>>,
     from: Option<From>,
     drawn: Vec<DrawnPic>,
@@ -177,7 +184,6 @@ struct Workspace {
     tabs: Vec<String>,
     listed: Option<(Stamp, bool, Instant)>,
     focus: Option<String>,
-    notices: HashMap<String, Stamp>,
 }
 
 pub(crate) struct View {
@@ -195,8 +201,8 @@ pub(crate) struct View {
     /// The panes scripts asked to be shown, each with which folder it was, the last on top: it is
     /// shown until it ends, and then the one beneath it if that still lives.
     shown: Vec<(PathBuf, Folder)>,
-    /// The pane drawn last, and what is known of it.
-    pane: Pane,
+    /// The pane currently shown, and everything known of it (`None` when no pane is shown).
+    pane: Option<Pane>,
     /// Whether the terminal said it draws sixel pictures (DA1 `4`).
     sixel: bool,
     /// The questions about the terminal's colours and cell, asked one set at a time, and what they last found.
@@ -216,12 +222,8 @@ pub(crate) struct View {
     pub(crate) told_focus: Option<PathBuf>,
     /// Whether the terminal's window has the keys, as far as it told.
     window: bool,
-    /// The pane shown at the last look, and its `clipboard` file as it was then.
-    copied: Option<(PathBuf, Stamp)>,
     pub(crate) carry: Vec<u8>,
     typed: Vec<u8>,
-    /// Kernel directory watch on the focused pane so `generation` commits wake `run` immediately.
-    watch: Option<(PathBuf, Option<Folder>, sys::Watch)>,
     /// While a paste comes in: whether its pane wants it marked (it ends as it began).
     pasting: Option<bool>,
     /// The key scripts that still run. And how many were given a folder: the next one's is that number.
@@ -341,15 +343,13 @@ impl View {
             size: Winsize { cols: size.cols.min(LARGEST), rows: size.rows.min(LARGEST), ..size },
             render: Render::default(),
             shown: Vec::new(),
-            pane: Pane::default(),
+            pane: None,
             down: Vec::new(),
             joins: Joins::default(),
             told_focus: None,
             window: true,
-            copied: None,
             carry: Vec::new(),
             typed: Vec::new(),
-            watch: None,
             pasting: None,
             scripts: Vec::new(),
             ran: 0,
@@ -392,9 +392,10 @@ impl View {
             }
             // When the focused pane is kernel-watched, `generation` renames wake `wait` directly;
             // keep a 50 ms fallback for terminal resizes (no SIGWINCH) and unwatched filesystems.
+            let watched = self.pane.as_ref().and_then(|p| p.watch.as_ref()).map(|w| w.as_fd());
             let timeout = if self.waiting() {
                 2
-            } else if self.watch.is_some() {
+            } else if watched.is_some() {
                 50
             } else {
                 match active.elapsed().as_millis() {
@@ -412,7 +413,6 @@ impl View {
             };
             // Typed bytes are not read while 64 KiB of them wait for a script.
             let typing = if self.carry.len() < TYPED_MAX { sys::POLLIN } else { 0 };
-            let watched = self.watch.as_ref().map(|(_, _, watch)| watch.as_fd());
             let [typed, _, written, changed] = sys::wait(
                 [
                     (Some(self.tty.as_fd()), typing),
@@ -423,7 +423,7 @@ impl View {
                 timeout,
             )?;
             if changed != 0
-                && let Some((_, _, watch)) = &self.watch
+                && let Some(watch) = self.pane.as_ref().and_then(|p| p.watch.as_ref())
             {
                 watch.drain();
             }
@@ -517,7 +517,6 @@ impl View {
                 self.script(&empty);
             }
         }
-        self.notices(&directory, first);
     }
 
     /// A line a script printed: run it if it is a viewer command (returns `true` on `quit`).
@@ -637,7 +636,9 @@ impl View {
                 }
                 Input::Key(name, event) => self.key(&name, raw, event, has.as_deref()),
                 Input::Report(Report::Mouse { button, x, y, release }) => {
-                    self.mouse((button, x, y, release), has.as_deref());
+                    if let Some(bytes) = has.as_deref().and_then(|p| mouse_escape(asks(p), button, x, y, release)) {
+                        self.typed.extend_from_slice(&bytes);
+                    }
                 }
                 // (It was asked last of a set of questions: its answer ends that set.)
                 Input::Report(Report::Attributes(sixel)) => {
@@ -668,8 +669,8 @@ impl View {
                 Input::Report(Report::Keys(kitty)) => self.kitty = kitty,
                 // The terminal's theme turned dark or light, mode 2031: its colours are asked again.
                 Input::Report(Report::Theme) => self.ask(now()),
-                // (Any other report, or one cut short that a key ended, is no key either.)
-                Input::Report(_) => {}
+                // (Any other mode report or unknown report is no key either.)
+                Input::Report(Report::Mode(..) | Report::Other) => {}
             }
             if self.waiting() {
                 break;
@@ -715,35 +716,6 @@ impl View {
                 pane.into_iter().for_each(|pane| put(&pane, report.as_bytes()));
             }
             self.told_focus = now;
-        }
-    }
-
-    /// Looks at the `notice` of every tab: a new one is passed on to this terminal once (the bell
-    /// as a bell, words as a notice).
-    /// (At the `first` look at a workspace, what is there is old, and is not rung.)
-    fn notices(&mut self, directory: &Path, first: bool) {
-        if self.ws.notices.len() > 4000 {
-            self.ws.notices.clear();
-        }
-        for name in self.ws.tabs.clone() {
-            let file = directory.join(&name).join("notice");
-            let named: Stamp = fs::metadata(&file).ok().filter(|m| m.is_file()).map(stamp);
-            if self.ws.notices.get(&name) == Some(&named) {
-                continue;
-            }
-            // (Which notice it is is asked of the open file its words are read from; of its name where none opens.)
-            let file = sys::open(&file, false);
-            let stamp = file.as_ref().map_or(named, |f| f.metadata().ok().filter(|m| m.is_file()).map(stamp));
-            self.ws.notices.insert(name.clone(), stamp);
-            if file.is_ok() && stamp.is_some() && !first {
-                let text = String::from_utf8_lossy(&crate::read(file, 1200).0).into_owned();
-                let words = text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, words)| words);
-                let words = crate::clean(words, 200);
-                // (With the pane's name before them, the words cannot be taken for one of the
-                // numbered commands some terminals read after `9;`.)
-                let rung = if words.is_empty() { "\x07".to_string() } else { format!("\x1b]9;{name}: {words}\x1b\\") };
-                self.write(rung);
-            }
         }
     }
 
@@ -804,28 +776,6 @@ impl View {
             } else {
                 self.pass(&directory, &folder, format!("\x1b[{code};1:3{}", char::from(last)).as_bytes());
             }
-        }
-    }
-
-    /// A mouse report from the terminal (its button, its column and row, whether a release): for the pane shown, in
-    /// the form it asked for, if it asked.
-    fn mouse(&mut self, (button, x, y, release): (usize, usize, usize, bool), has: Option<&Path>) {
-        let Some(pane) = has else { return };
-        // A press: not a move (32), not the wheel (64), a button down; Shift, Alt and Ctrl (4, 8, 16) aside.
-        let press = !release && button & 0x60 == 0 && button & 3 != 3;
-        let term = asks(pane);
-        // The oldest kind of report (9) knows only presses of the three buttons.
-        if term.mouse == MouseMode::Off || (term.mouse == MouseMode::X10 && !press) {
-            return;
-        }
-        if term.mouse_sgr {
-            let end = if release { 'm' } else { 'M' };
-            self.typed.extend_from_slice(format!("\x1b[<{button};{x};{y}{end}").as_bytes());
-        } else if let Ok(button) = u8::try_from(button) {
-            // The old form: a release is button 3 with the modifiers, and a place past 223 is sent as 0.
-            let old = |n: usize| u8::try_from(n).ok().and_then(|n| n.checked_add(32)).unwrap_or(0);
-            let button = if release { 3 | (button & 0x1c) } else { button };
-            self.typed.extend_from_slice(&[0x1b, b'[', b'M', button.saturating_add(32), old(x), old(y)]);
         }
     }
 
@@ -922,57 +872,52 @@ impl View {
         self.list(false);
         self.end_show();
         let current = self.current();
-        // (With no pane to look at, none was looked at last: what it copies meanwhile is old when it is come back to.)
-        self.copied = self.copied.take().filter(|_| current.is_some());
-        // Another folder under the path, or another path: another pane, of which nothing is known yet.
+        // Another folder under the path, another path, or no pane: replace `self.pane` whole so nothing stale survives.
         let folder = current.as_deref().and_then(Folder::of);
-        if current.as_ref() != Some(&self.pane.path) || folder != self.pane.folder {
-            self.pane = Pane { path: current.clone().unwrap_or_default(), folder, ..Pane::default() };
+        if self.pane.as_ref().map(|p| (&p.path, p.folder)) != current.as_ref().map(|p| (p, folder)) {
+            self.pane = current.map(|path| Pane::at(path, folder));
             self.render.from = None;
         }
-        if self.watch.as_ref().map(|(p, f, _)| (p, *f)) != current.as_ref().map(|p| (p, folder)) {
-            self.watch = current.as_ref().and_then(|dir| Some((dir.clone(), folder, sys::Watch::dir(dir).ok()?)));
-        }
-        let directory = self.pane.path.clone();
-        // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
-        // writing, a pane is as it was last read.)
-        let held = current.is_some() && sys::open_fifo(directory.join("in")).is_ok();
-        let pane = &mut self.pane;
-        pane.looked = generation(&directory, pane.looked);
-        let seen = match pane.seen {
-            Seen::Read(seen) if pane.looked.is_some_and(|(_, odd)| odd) && held => seen,
-            _ => pane.looked.map(|(s, _)| s),
-        };
-        let clipboard = current.as_ref().and_then(|dir| fs::metadata(dir.join("clipboard")).ok()).map(stamp);
         let colours = self.asking.colours();
-        let stamps = |pics: &[(String, [usize; 3])]| pics.iter().map(|(f, _)| written(&directory.join(f))).collect();
         let mut from = From {
-            pane: current.clone(),
+            pane: self.pane.as_mut().map(|pane| {
+                // (Whether its holder lives is whether anything reads its `in`. While it is in the middle of
+                // writing, a pane is as it was last read.)
+                let held = sys::open_fifo(pane.path.join("in")).is_ok();
+                pane.looked = generation(&pane.path, pane.looked);
+                let seen = match pane.seen {
+                    Seen::Read(seen) if pane.looked.is_some_and(|(_, odd)| odd) && held => seen,
+                    Seen::Never | Seen::Read(_) => pane.looked.map(|(s, _)| s),
+                };
+                PaneFrom {
+                    seen,
+                    held,
+                    clipboard: written(&pane.path.join("clipboard")),
+                    notice: written(&pane.path.join("notice")),
+                    pictures: pane.pic_stamps(),
+                }
+            }),
             sixel: self.sixel,
             joins: self.joins != Joins::No,
             window: self.window,
-            seen,
-            held,
-            clipboard,
             cell,
             colours,
-            pictures: stamps(&self.pane.pictures),
         };
         if !cleared && self.render.from.as_ref() == Some(&from) {
             return Ok(false);
         }
-        if current.is_some() {
-            self.pane.read(seen, held);
+        if let (Some(pane), Some(pf)) = (&mut self.pane, &mut from.pane) {
+            pane.read(pf.seen, pf.held);
             // A freshly shown pane whose holder was mid-round has no snapshot yet: keep the
             // previous frame on screen rather than flash a blank one, and try again on the next tick.
-            if self.pane.seen == Seen::Never {
+            if pane.seen == Seen::Never {
                 return Ok(true);
             }
-            from.pictures = stamps(&self.pane.pictures);
+            pf.pictures = pane.pic_stamps();
         }
         if cleared {
             self.size = size;
-            self.render.front = vec![Drawn::of(CellRef { text: "\u{1}", ..blank(Style::default()) }); w * h];
+            self.render.front = vec![Drawn::sentinel(); w * h];
             self.render.drawn.clear();
         }
         // (All of it in one synchronized update, the cursor hidden meanwhile.)
@@ -981,22 +926,21 @@ impl View {
         if cleared {
             out.push_str("\x1b[m\x1b[2J");
         }
-        let mut back = std::mem::take(&mut self.render.back);
-        back.resize_with(w * h, || Drawn::of(blank(Style::default())));
         let mut modes = String::from("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         let mut pictures: Vec<DrawnPic> = Vec::new();
         let (mut parts, mut pic_bytes) = (Vec::new(), 0usize);
-        let (mut cursor, title, wants_focus, keys, pending) = if current.is_some() {
-            let pane = &mut self.pane;
+        let (mut cursor, title, wants_focus, keys, pending) = if let (Some(pane), Some(pf)) =
+            (&mut self.pane, &from.pane)
+        {
             let mut pending = false;
-            // Send a control command to `directory` when its value changed; mark `pending` if delivery failed while held.
+            // Send a control command to `pane.path` when its value changed; mark `pending` if delivery failed while held.
             let mut tell = |ctl: &Ctl| {
-                order(&directory, ctl) || {
-                    pending |= held;
+                order(&pane.path, ctl) || {
+                    pending |= pf.held;
                     false
                 }
             };
-            if held
+            if pf.held
                 && let Some(colours) = colours.filter(|c| pane.colours != Some(*c))
                 && tell(&Ctl::Colours(colours))
             {
@@ -1009,42 +953,14 @@ impl View {
             {
                 pane.asked = Some(resize);
             }
-            for (y, row) in back.chunks_mut(w.max(1)).enumerate() {
-                for (x, slot) in row.iter_mut().enumerate() {
-                    let mut cell = fit_cell(pane.screen.cell_at(y, x), || pane.screen.cell_at(y, x + 1), x + 1 == w);
-                    // A character your terminal may draw wider than fux counts it (it may not join what
-                    // fux joins) would there reach past the edge: a `?` stands in each of its columns.
-                    // (A terminal that says it joins characters as fux does draws it as fux counts it.)
-                    let first = x - usize::from(cell.width == Width::Tail && x > 0);
-                    if self.joins == Joins::No
-                        && let Some(whole) = if first == x { Some(cell) } else { pane.screen.cell_at(y, first) }
-                        && let spill @ 1.. = spill(whole.text)
-                        && first + 1 + usize::from(whole.width == Width::Two) + spill > w
-                    {
-                        cell = CellRef { text: "?", width: Width::One, ..cell };
-                    }
-                    slot.set(cell);
-                    slot.link = cell.link.map(|uri| {
-                        self.render.links.get(uri).cloned().unwrap_or_else(|| {
-                            let target: Rc<str> = uri.into();
-                            self.render.links.insert(target.clone());
-                            target
-                        })
-                    });
-                }
+            // What the shown pane copies (OSC 52) or asks to be noticed (BEL / OSC 9) goes to this
+            // terminal once when its file changes while shown; coming to a pane only notes what is there.
+            if let Some(bytes) = changed_file(&mut pane.copied, &pane.path.join("clipboard"), pf.clipboard, 1 << 20) {
+                let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
             }
-            // What the pane's program copies goes to this terminal's clipboard, once: when its `clipboard`
-            // file is another than at the last look, the pane having been shown then too. Coming to a pane only
-            // notes what is there. (Which copy it is is asked of the open file its bytes are then read from.)
-            if self.copied.as_ref().is_none_or(|(at, old)| *at != directory || *old != clipboard) {
-                let file = sys::open(directory.join("clipboard"), false);
-                let stamp: Stamp = file.as_ref().ok().and_then(|file| file.metadata().ok()).map(stamp);
-                let seen = self.copied.replace((directory.clone(), stamp));
-                if seen.is_some_and(|(before, old)| before == directory && old != stamp)
-                    && let (bytes, Ok(_)) = crate::read(file, 1 << 20)
-                {
-                    let _ = write!(out, "\x1b]52;c;{}\x07", base64_encode(&bytes));
-                }
+            if let Some(bytes) = changed_file(&mut pane.noticed, &pane.path.join("notice"), pf.notice, 1200) {
+                let name = pane.path.file_name().unwrap_or_default().to_string_lossy();
+                out.push_str(&notice_escape(&name, &bytes));
             }
             let title = Some(pane.title.clone()).filter(|title| !title.is_empty());
             let mut cursor = String::new();
@@ -1057,23 +973,23 @@ impl View {
             // And reports the mouse when, and as far as, a living program asked (always in the SGR form),
             // tells it when this terminal's window gains and loses the keys, and tells keys as it asked
             // (the kitty protocol), if the terminal can.
-            let (wants_focus, keys) = if held {
+            let (wants_focus, keys) = if pf.held {
                 if let Some(mouse) = pane.screen.modes.mouse.number() {
                     let _ = write!(modes, "\x1b[?{}h\x1b[?1006h", mouse.max(1000));
                 }
-                (pane.screen.modes.focus.then(|| directory.clone()), pane.screen.modes.keys)
+                (pane.screen.modes.focus.then(|| pane.path.clone()), pane.screen.modes.keys)
             } else {
                 (None, 0)
             };
             let px = cell_px.map_or((0, 0), |c| (usize::from(c.w.get()), usize::from(c.h.get())));
-            for ((file, [row, col, above]), &pic_stamp) in pane.pictures.iter().zip(&from.pictures) {
+            for ((file, [row, col, above]), &pic_stamp) in pane.pictures.iter().zip(&pf.pictures) {
                 // None is drawn on the terminal's last row: a terminal may put the cursor under a
                 // picture, and scroll everything to do so.
                 let (below, beside) = (h.saturating_sub(1).saturating_sub(*row), w.saturating_sub(*col));
                 if !self.sixel || beside == 0 || below == 0 {
                     continue;
                 }
-                let key: PartKey = (directory.join(file), pic_stamp, [*above, beside * px.0, below * px.1]);
+                let key: PartKey = (pane.path.join(file), pic_stamp, [*above, beside * px.0, below * px.1]);
                 // A part of this file made before is drawn again as it was made then, and one
                 // refused is not looked at again.
                 let known = self.render.parts.iter().position(|(known, _)| *known == key);
@@ -1090,15 +1006,17 @@ impl View {
             }
             (cursor, title, wants_focus, keys, pending)
         } else {
-            // (With a pane, every cell is written above; with none, they are blanks.)
-            back.iter_mut().for_each(|cell| cell.set(blank(Style::default())));
             (String::new(), None, None, 0, false)
         };
         self.render.parts = parts;
-        self.render.from = (!pending && (current.is_none() || self.pane.seen == Seen::Read(seen))).then_some(from);
+        if !self.down.is_empty() {
+            let at = self.pane.as_ref().map(|p| p.path.clone());
+            self.leave(at.as_deref());
+        }
+        let synced = self.pane.as_ref().zip(from.pane.as_ref()).is_none_or(|(p, pf)| p.seen == Seen::Read(pf.seen));
+        self.render.from = (!pending && synced).then_some(from);
         modes.push_str(if wants_focus.is_some() { "\x1b[?1004h" } else { "\x1b[?1004l" });
         self.tell(wants_focus);
-        self.leave(current.as_deref());
         let _ = write!(cursor, "\x1b[={keys}u");
         // Pictures are pixels over cells: when one comes, goes or is written over, the cells under
         // the old ones are sent again and all are redrawn.
@@ -1107,7 +1025,7 @@ impl View {
             for (_, x, y, cols, rows) in &self.render.drawn {
                 for cell in (0..*rows).flat_map(|r| (0..*cols).map(move |c| (y + r) * w + x + c)) {
                     if let Some(slot) = self.render.front.get_mut(cell) {
-                        slot.set(CellRef { text: "\u{1}", ..blank(Style::default()) });
+                        *slot = Drawn::sentinel();
                     }
                 }
             }
@@ -1117,33 +1035,28 @@ impl View {
         // The link open on the terminal (OSC 8, its target checked as the pane's file was read) and its row: it
         // ends before a cell of another link or none, at its row's end and at the frame's.
         let mut link: Option<(&str, usize)> = None;
-        for (y, (new_row, old_row)) in
-            back.chunks_exact(w.max(1)).zip(self.render.front.chunks_exact_mut(w.max(1))).enumerate()
-        {
-            if new_row == old_row {
-                continue;
-            }
+        let joins = self.joins != Joins::No;
+        for (y, old_row) in self.render.front.chunks_exact_mut(w.max(1)).enumerate() {
             // The cells from here to `again` are sent whether they changed or not: a character before
             // them may have been drawn over them. What a terminal would join to the cell before it
             // is kept apart by U+200B, as in `screen.styled`.
             let (mut again, mut joiner) = (0usize, Joiner::default());
-            for (x, (new, old)) in new_row.iter().zip(old_row.iter_mut()).enumerate() {
-                let text = new.text.as_str();
-                let apart = joiner.apart(text);
-                let same = new == old;
+            for (x, old) in old_row.iter_mut().enumerate() {
+                let cell = view_cell(self.pane.as_ref(), joins, w, y, x);
+                let apart = joiner.apart(cell.text);
+                let same = old.matches(cell);
                 if !same {
-                    old.clone_from(new);
+                    old.update(cell, &mut self.render.links);
                 }
-                if (same && x >= again) || new.width == Width::Tail {
+                if (same && x >= again) || cell.width == Width::Tail {
                     continue;
                 }
                 redraw |= pictures.iter().any(|p| (p.1..p.1 + p.3).contains(&x) && (p.2..p.2 + p.4).contains(&y));
-                let want = new.link.as_deref();
-                if link.is_some_and(|(uri, row)| row != y || Some(uri) != want) {
+                if link.is_some_and(|(uri, row)| row != y || Some(uri) != cell.link) {
                     out.push_str("\x1b]8;;\x1b\\");
                     link = None;
                 }
-                if let Some(uri) = want.filter(|_| link.is_none()) {
+                if let Some(uri) = cell.link.filter(|_| link.is_none()) {
                     let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
                     link = Some((uri, y));
                 }
@@ -1151,27 +1064,27 @@ impl View {
                 // Anything but one ASCII character (one byte of UTF-8) is placed by its row and column, and
                 // so is what follows it: your terminal's idea of a character's columns, or of what joins
                 // what, may not be fux's.
-                let ascii = text.len() == 1;
+                let ascii = cell.text.len() == 1;
                 // (The terminal is asked not to wrap, so that what it draws too wide at the screen's
                 // edge stays on its row: every row starts with its place.)
                 if at != Some((y, x)) || !ascii || x == 0 {
                     place(&mut out);
                 }
-                if style != Some(new.style) {
-                    new.style.sgr(&mut out);
-                    style = Some(new.style);
+                if style != Some(cell.style) {
+                    cell.style.sgr(&mut out);
+                    style = Some(cell.style);
                 }
                 if apart {
                     out.push('\u{200b}');
                 }
                 // A wide character that may come out narrower (one of several parts, an emoji) is
                 // drawn over two blanks; the cells one may come out over are sent after it.
-                if new.width == Width::Two && !plain(text) {
+                if cell.width == Width::Two && !plain(cell.text) {
                     out.push_str("  ");
                     place(&mut out);
                 }
-                out.push_str(text);
-                again = again.max(x + 1 + usize::from(new.width == Width::Two) + spill(text));
+                out.push_str(cell.text);
+                again = again.max(x + 1 + usize::from(cell.width == Width::Two) + spill(cell.text));
                 at = ascii.then_some((y, x + 1));
             }
         }
@@ -1186,7 +1099,6 @@ impl View {
             }
             self.render.drawn = pictures;
         }
-        self.render.back = back;
         self.render.links.retain(|uri| Rc::strong_count(uri) > 1);
         // This terminal's title is the shown pane's; with none, it is what it was before the viewer.
         if title != self.render.title {
@@ -1215,10 +1127,23 @@ impl View {
     }
 }
 
-/// A cell fitted to a row edge: a missing cell or half of a wide character cut at the last column becomes a blank.
-fn fit_cell<'a>(here: Option<CellRef<'a>>, next: impl FnOnce() -> Option<CellRef<'a>>, last: bool) -> CellRef<'a> {
-    let here = here.unwrap_or_else(|| blank(Style::default()));
-    if last && next().is_some_and(|next| next.width == Width::Tail) { blank(here.style) } else { here }
+/// The cell to draw at `(y, x)` for `pane` (or blank when none): clips half of a wide character cut at the
+/// right edge, and replaces clusters that may spill past the right edge on non-joining terminals with `?`.
+fn view_cell(pane: Option<&Pane>, joins: bool, w: usize, y: usize, x: usize) -> CellRef<'_> {
+    let Some(pane) = pane else { return blank(Style::default()) };
+    let here = pane.screen.cell_at(y, x).unwrap_or_else(|| blank(Style::default()));
+    if x + 1 == w && pane.screen.cell_at(y, x + 1).is_some_and(|next| next.width == Width::Tail) {
+        return blank(here.style);
+    }
+    let first = x - usize::from(here.width == Width::Tail && x > 0);
+    if !joins
+        && let Some(whole) = if first == x { Some(here) } else { pane.screen.cell_at(y, first) }
+        && let s @ 1.. = spill(whole.text)
+        && first + 1 + usize::from(whole.width == Width::Two) + s > w
+    {
+        return CellRef { text: "?", width: Width::One, ..here };
+    }
+    here
 }
 
 /// A blank cell of `style`'s background.
@@ -1227,7 +1152,7 @@ fn blank(style: Style) -> CellRef<'static> {
 }
 
 /// Inline-first cell text: stores any single UTF-8 character (<= 4 bytes) inline with zero heap allocation.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum CellText {
     Inline([u8; 4], u8),
     Cluster(Box<str>),
@@ -1236,30 +1161,27 @@ enum CellText {
 impl CellText {
     fn from_str(text: &str) -> Self {
         let bytes = text.as_bytes();
-        if bytes.len() <= 4 {
+        if let Some(len) = u8::try_from(bytes.len()).ok().filter(|&n| n <= 4) {
             let mut buf = [0u8; 4];
             if let Some(dst) = buf.get_mut(..bytes.len()) {
                 dst.copy_from_slice(bytes);
             }
-            Self::Inline(buf, u8::try_from(bytes.len()).unwrap_or(4))
+            Self::Inline(buf, len)
         } else {
             Self::Cluster(text.into())
         }
     }
 
-    fn as_str(&self) -> &str {
+    fn eq_str(&self, text: &str) -> bool {
         match self {
-            Self::Inline(buf, len) => {
-                buf.get(..usize::from(*len)).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default()
-            }
-            Self::Cluster(text) => text,
+            Self::Inline(buf, len) => buf.get(..usize::from(*len)) == Some(text.as_bytes()),
+            Self::Cluster(s) => &**s == text,
         }
     }
 }
 
-/// A cell as drawn: its own copy of its text, the columns it takes, its looks and its link's target (one
-/// copy, `View::links`, for every cell that has it; equal by the text).
-#[derive(Clone, PartialEq)]
+/// A cell as drawn on the outer terminal: compared directly against `CellRef` without an intermediate grid.
+#[derive(Clone)]
 struct Drawn {
     text: CellText,
     width: Width,
@@ -1268,21 +1190,79 @@ struct Drawn {
 }
 
 impl Drawn {
-    /// A cell of no link.
-    fn of(cell: CellRef<'_>) -> Drawn {
-        Drawn { text: CellText::from_str(cell.text), width: cell.width, style: cell.style, link: None }
+    /// A sentinel cell that never matches any real cell, forcing the next frame to redraw this position.
+    fn sentinel() -> Drawn {
+        Drawn { text: CellText::Inline([1, 0, 0, 0], 1), width: Width::One, style: Style::default(), link: None }
     }
 
-    /// It is `cell` with no link (its text written over its own).
-    fn set(&mut self, cell: CellRef<'_>) {
+    fn matches(&self, cell: CellRef<'_>) -> bool {
+        self.text.eq_str(cell.text)
+            && self.width == cell.width
+            && self.style == cell.style
+            && self.link.as_deref() == cell.link
+    }
+
+    fn update(&mut self, cell: CellRef<'_>, links: &mut HashSet<Rc<str>>) {
         self.text = CellText::from_str(cell.text);
-        (self.width, self.style, self.link) = (cell.width, cell.style, None);
+        (self.width, self.style) = (cell.width, cell.style);
+        self.link = cell.link.map(|uri| {
+            links.get(uri).cloned().unwrap_or_else(|| {
+                let target: Rc<str> = uri.into();
+                links.insert(target.clone());
+                target
+            })
+        });
     }
 }
 
 /// How many columns more than fux gives it another terminal may give a character (none to one of ASCII).
 fn spill(text: &str) -> usize {
     if text.len() <= 1 { 0 } else { spread(text).saturating_sub(width(text)) }
+}
+
+/// Formats a pane's `notice` bytes as BEL (`\x07`) or OSC 9 prefixed by the pane's name (so words cannot be
+/// misread as numbered OSC 9 subcommands).
+pub(crate) fn notice_escape(name: &str, bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let words = crate::clean(text.lines().next().unwrap_or_default().split_once(' ').map_or("", |(_, w)| w), 200);
+    if words.is_empty() { "\x07".into() } else { format!("\x1b]9;{name}: {words}\x1b\\") }
+}
+
+/// Encodes a terminal mouse event for a pane according to its `Modes`, or `None` if it did not ask for it.
+pub(crate) fn mouse_escape(term: Modes, button: usize, x: usize, y: usize, release: bool) -> Option<Vec<u8>> {
+    // A press: not a move (32), not the wheel (64), a button down; Shift, Alt and Ctrl (4, 8, 16) aside.
+    let press = !release && button & 0x60 == 0 && button & 3 != 3;
+    // The oldest kind of report (9) knows only presses of the three buttons.
+    if term.mouse == MouseMode::Off || (term.mouse == MouseMode::X10 && !press) {
+        return None;
+    }
+    if term.mouse_sgr {
+        let end = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{button};{x};{y}{end}").into_bytes());
+    }
+    let button = u8::try_from(button).ok()?;
+    // The old form: a release is button 3 with the modifiers, and a place past 223 is sent as 0.
+    let old = |n: usize| u8::try_from(n).ok().and_then(|n| n.checked_add(32)).unwrap_or(0);
+    let button = if release { 3 | (button & 0x1c) } else { button };
+    Some(vec![0x1b, b'[', b'M', button.saturating_add(32), old(x), old(y)])
+}
+
+/// Tracks a per-pane regular file (`clipboard`, `notice`): notes its stamp on first look at this pane,
+/// and returns its bytes once when the file changes while this pane stays shown.
+pub(crate) fn changed_file(seen: &mut Seen, path: &Path, stamp_now: Stamp, limit: u64) -> Option<Vec<u8>> {
+    if *seen == Seen::Read(stamp_now) {
+        return None;
+    }
+    let file = sys::open_regular(path);
+    let stamp: Stamp = file.as_ref().ok().and_then(|f| f.metadata().ok()).map(stamp);
+    let was = std::mem::replace(seen, Seen::Read(stamp));
+    if matches!(was, Seen::Read(old) if old != stamp)
+        && stamp.is_some()
+        && let (bytes, Ok(_)) = crate::read(file, limit)
+    {
+        return Some(bytes);
+    }
+    None
 }
 
 /// Tells a pane's holder to do something (its `ctl`): whether it was written whole.
@@ -1420,15 +1400,24 @@ fn generation(directory: &Path, known: Gen) -> Gen {
     Some((meta, known.filter(|(was, _)| *was == meta).map_or_else(odd, |(_, odd)| odd)))
 }
 
-/// Whether a pane's files were read, and if so, its `generation` file (a stamp, or none) as it was then.
+/// Whether a pane file (`generation`, `clipboard`, `notice`) has been observed on this pane, and its stamp then.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Seen {
+pub(crate) enum Seen {
     #[default]
     Never,
     Read(Stamp),
 }
 
 impl Pane {
+    fn at(path: PathBuf, folder: Option<Folder>) -> Self {
+        let watch = sys::Watch::dir(&path).ok();
+        Pane { path, folder, watch, ..Pane::default() }
+    }
+
+    fn pic_stamps(&self) -> Vec<Stamp> {
+        self.pictures.iter().map(|(f, _)| written(&self.path.join(f))).collect()
+    }
+
     /// Reads the pane if its `generation` file changed (`seen`: the file as the frame found it; a holder
     /// writes it last). What was read is kept only if it is the same file afterwards: then every file is of
     /// one round. (In a folder made by hand they may disagree: the rows are the lines there are, the cursor inside.)

@@ -274,10 +274,9 @@ To see what a person would, run the viewer in a pane of ANOTHER workspace and re
     printf '\002' > "$V/in"; seen '/ filter' "$V/shown/screen"         # the picker
     printf '\033' > "$V/in"; unseen '/ filter' "$V/shown/screen"       # Escape closes it
     cat "$V/shown/screen"; printf '\002d' > "$V/in"; fux wait "$V"   # C-b d: the viewer leaves
-A notice (`notify`, a bell) of a tab of the workspace shown, made after it first looked, goes
-to the viewer's terminal as `PANE: WORDS`; a viewer in a pane has that in its own pane's
-`notice`, as above (`N broad: look here`; a bell is passed on as a bell, so there it is the
-number alone).
+A notice (`notify`, a bell) of the pane shown, made while it is shown, goes to the viewer's
+terminal as `PANE: WORDS`; a viewer in a pane has that in its own pane's `notice`, as above
+(`N broad: look here`; a bell is passed on as a bell, so there it is the number alone).
 From inside a pane, to the pane's own ctl: its directory is what whoever started the program
 told it, or what here prints: printf 'notify %s\n' done > "$("$(fux lib)"/here)/ctl".
 A viewer writes its key scripts in $XDG_CONFIG_HOME/fux/keys,
