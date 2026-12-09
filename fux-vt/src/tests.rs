@@ -2692,6 +2692,11 @@ fn scrolling_and_column_edits_within_margins_repair_wide_characters_and_clusters
     assert!(w.lines().2);
     assert_eq!(w.shown().cell_at(0, 1).unwrap().text, "\u{65e5}");
     assert_eq!(w.shown().cell_at(1, 8).unwrap().text, "a");
+    // Full-region SU/SD (>= region height) clears the margin rectangle without underflow or touching outside cells.
+    let mut full = term(8, 3, "12345678\r\nabcdefgh\r\nABCDEFGH\x1b[?69h\x1b[2;6s\x1b[99S");
+    assert_eq!(full.plain(), "1     78\na     gh\nA     GH\n");
+    full.feed(b"\x1b[1;2Hxyz\x1b[99T");
+    assert_eq!(full.plain(), "1     78\na     gh\nA     GH\n");
 }
 
 #[test]

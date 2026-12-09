@@ -653,7 +653,6 @@ impl Csi {
     }
 
     /// Consumes one CSI byte (`0x20..=0x7e`), returning the final byte once the sequence ends.
-    #[inline(always)]
     pub(crate) fn push(&mut self, byte: u8) -> Option<u8> {
         match byte {
             // After an intermediate byte only the last byte may come: anything else spoils the sequence.
@@ -2189,13 +2188,9 @@ impl Term {
             if columns == 0 || col + columns > cols {
                 break;
             }
-            let mut buf = [0u8; 4];
-            if let Some(dst) = buf.get_mut(..clen) {
-                dst.copy_from_slice(bytes.get(used..used + clen).unwrap_or_default());
-            }
             let end = col + columns;
             last_under = overwrite_row(row, under, col..end, col, stored, blank);
-            row.put_char(col, buf, columns == 2, pen);
+            row.put_char(col, c, columns == 2, pen);
             (joiner, last_c, last_col, last_wide, col, used) =
                 (next_joiner, c, Some(col), columns == 2, end, used + clen);
         }
@@ -2220,7 +2215,7 @@ impl Term {
     /// Prints `run` (printable ASCII that cannot join the previous cell) row-at-a-time.
     fn print_run(&mut self, mut run: &[u8]) {
         while !run.is_empty() {
-            let (cursor, cols) = (self.screen.cursor, self.screen.cols());
+            let cursor = self.screen.cursor;
             let graphics = cursor.graphics.get(usize::from(cursor.shift)) == Some(&true);
             if cursor.wrap && self.screen.autowrap && !self.insert && !graphics && self.h_margins.is_none() {
                 let row = cursor.row;
@@ -2232,7 +2227,7 @@ impl Term {
                 }
                 continue;
             }
-            let limit = self.h_margins.map_or(cols, |m| if cursor.col <= m.get().1 { m.get().1 + 1 } else { cols });
+            let limit = self.print_limit(cursor.col);
             if cursor.wrap || self.insert || graphics {
                 if cursor.wrap && !self.screen.autowrap && !self.insert && cursor.col + 1 == limit {
                     // Each but the last two would be written over in the row's last cell.
@@ -2982,7 +2977,7 @@ impl Term {
         // parameters are not read: there is one page, DEC's "last page" for any other).
         if last == b'v' {
             let to = (self.corner(5, (top, bottom), top), self.corner(6, (left, right), left));
-            self.grid().copy(t..=b, l..=r, to, (bottom, right));
+            self.grid().copy(t..=b, l..=r, to, (bottom, right), true);
             let (dy, dx) = ((b - t + 1).min(bottom + 1 - to.0), (r - l + 1).min(right + 1 - to.1));
             self.uncover(to.0..to.0 + dy, to.1, to.1 + dx);
             return;
@@ -3268,29 +3263,19 @@ pub(crate) fn apply_sgr(style: &mut Style, params: &[(u16, bool)]) {
 
 /// The colour after a 38, 48 or 58 SGR parameter: `5;N`, `2;R;G;B`, or the `:` form (with optional colour space).
 fn long_color(parts: &[(u16, bool)]) -> (Option<Color>, usize) {
-    if parts.first().is_some_and(|p| !p.1) {
-        return match parts {
-            [(5, false), (n, false), ..] => (u8::try_from(*n).ok().map(Color::Indexed), 2),
-            [(2, false), (r, false), (g, false), (b, false), ..] => {
-                let rgb = u8::try_from(*r).ok().zip(u8::try_from(*g).ok()).zip(u8::try_from(*b).ok());
-                (rgb.map(|((r, g), b)| Color::Rgb(r, g, b)), 4)
-            }
-            [(5, false), ..] => (None, 2.min(parts.len())),
-            [(2, false), ..] => (None, 4.min(parts.len())),
-            _ => (None, 0),
-        };
-    }
-    let subs = parts.iter().take_while(|p| p.1).count();
-    let parts = parts.split_at(subs).0;
-    let value = |k: usize| u8::try_from(parts.get(k)?.0).ok();
-    let rgb = |k: usize| Some(Color::Rgb(value(k)?, value(k + 1)?, value(k + 2)?));
-    // A colour with a part missing or over 255 sets nothing.
-    let color = match parts.first().map(|p| p.0) {
-        Some(5) => value(1).map(Color::Indexed),
-        Some(2) => rgb(1 + usize::from(subs >= 5)),
-        _ => None,
+    let Some(&(kind @ (2 | 5), colon)) = parts.first() else { return (None, 0) };
+    let used =
+        if colon { parts.iter().take_while(|p| p.1).count() } else { (if kind == 5 { 2 } else { 4 }).min(parts.len()) };
+    let slice = parts.get(..used).filter(|s| colon || s.iter().all(|p| !p.1)).unwrap_or_default();
+    let value = |k: usize| u8::try_from(slice.get(k)?.0).ok();
+    let color = match kind {
+        5 => value(1).map(Color::Indexed),
+        _ => {
+            let k = 1 + usize::from(colon && used >= 5);
+            value(k).zip(value(k + 1)).zip(value(k + 2)).map(|((r, g), b)| Color::Rgb(r, g, b))
+        }
     };
-    (color, subs)
+    (color, used)
 }
 
 /// Appends `item` to `list`, dropping the oldest entry if already at `cap`; returns whether one was dropped.

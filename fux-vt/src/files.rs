@@ -220,9 +220,7 @@ fn decode_row(mut rest: &str, cols: usize, zero_cols: bool, links: &mut Links) -
             row.fill(col..col + 1, Cell::blank(style));
             (col, last_col) = (cols, None);
         } else {
-            let mut buf = [0u8; 4];
-            c.encode_utf8(&mut buf);
-            row.put_char(col, buf, columns == 2, (style, link));
+            row.put_char(col, c, columns == 2, (style, link));
             (last_col, col) = (Some(col), col + columns);
         }
     }
