@@ -1,8 +1,7 @@
 # esctest: xterm's conformance suite against fux-vt
 
-Baseline (fux-vt 0.21 with DECRQCRA, esctest2 at 2798f121): of 567 tests, **279 pass, 245 fail, 26 are
-esctest's own known xterm bugs and 17 are skipped** (VT level 5). Every one that does not pass is in
-`expected.txt` with its reason. 70 of the failures are left and right margins, which fux-vt does not have.
+Baseline (esctest2 at 2798f121): of 567 tests, **418 pass, 104 fail, 28 are esctest's own known xterm
+bugs and 17 are skipped** (VT level 5). Every one that does not pass is in `expected.txt` with its reason.
 
 ## Running it
 
@@ -53,9 +52,6 @@ DEC STD 070 and ECMA-48 decide. xterm decides only where they say nothing.
 Departures that no esctest failure shows:
 - DECRQCRA's Pp is not read: the rectangle is always summed. DEC STD 070 5-179 says a Pp of 0 means all of
   page memory, the rectangle ignored; esctest, like xterm, sends Pp=0 with a rectangle and wants its sum.
-- DECSCL lowering below VT level 4 (`CSI 61..63 " p`) clears any pending wrap unless the cursor is at the
-  physical right edge (a departure from xterm's `ReallyReset`, which leaves `do_wrap` set at a former
-  interior right margin): below level 4 DECLRMM is unavailable, so an interior wrap cannot be formed.
 
 ## Updating it
 

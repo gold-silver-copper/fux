@@ -862,7 +862,7 @@ Of the mouse, the UTF-8 and urxvt report forms
 (1005, 1015: programs get the SGR form or the oldest one) and any use of the
 viewer's own;
 a link's own id (OSC 8's `id=`: a link on two rows is two links to your terminal), a link of another scheme (`mailto:`, `ssh:`: its text is printed with none) and links in `history`; reading the clipboard (setting it
-works); a colour by its name (`OSC 4;1;red`) and the colours xterm has past the cursor's (OSC 13 to 19); the visual bell, the printer codes and memory lock; left and right margins; line feed mode (`CSI 20 h`);
+works); a colour by its name (`OSC 4;1;red`) and the colours xterm has past the cursor's (OSC 13 to 19); the visual bell, the printer codes and memory lock; line feed mode (`CSI 20 h`);
 more than 128
 bytes in one character (a letter with seventy two-byte marks loses those past the 63rd),
 or more than 4 KiB of characters of more than one part in one row (past that a new one
