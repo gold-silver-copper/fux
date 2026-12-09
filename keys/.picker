@@ -16,13 +16,29 @@
 #   x close (tab or workspace) · C-d remove the ended workspaces · esc leave
 use strict;
 
-(my $K = $0) =~ s{/[^/]*\z}{};
-my $CACHE = ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . "/fux-keys";
+sub base_name  { (my $s = $_[0] // "") =~ s{\A.*/}{}; $s }
+sub parent_dir { (my $s = $_[0] // "") =~ s{/[^/]*\z}{}; $s }
+sub ok         { defined($_[0]) && length($_[0]) <= 64 && $_[0] =~ /\A[A-Za-z0-9_][A-Za-z0-9._-]*\z/ }
+sub clean      { (my $s = $_[0] // "") =~ tr/\x01-\x1f\x7f/ /; $s }
+sub runof      { defined($_[0]) && -f "$_[0]/run" ? read_line("$_[0]/run") : "" }
+sub still      { defined($_[1]) && $_[1] ne "" && -d $_[0] && !-l $_[0] && runof($_[0]) eq $_[1] }
+sub pid_alive  { defined($_[0]) && $_[0] =~ /\A\d+\z/ && kill(0, $_[0]) }
+sub clamp      { my ($v, $lo, $hi) = @_; $v < $lo ? $lo : defined($hi) && $v > $hi ? $hi : $v }
 
-sub ok    { defined($_[0]) && length($_[0]) <= 64 && $_[0] =~ /\A[A-Za-z0-9_][A-Za-z0-9._-]*\z/ }
-sub clean { my $s = $_[0] // ""; $s =~ tr/\x01-\x1f\x7f/ /; $s }
-sub runof { defined($_[0]) && -f "$_[0]/run" ? read_line("$_[0]/run") : "" }
-sub still { defined($_[1]) && $_[1] ne "" && -d $_[0] && !-l $_[0] && runof($_[0]) eq $_[1] }
+sub entries {
+    opendir(my $dh, $_[0]) or return ();
+    my @e = grep { $_ ne "." && $_ ne ".." } readdir($dh);
+    closedir($dh);
+    @e;
+}
+
+sub read_lines {
+    open(my $fh, "<", $_[0]) or return ();
+    my @l = <$fh>;
+    close($fh);
+    s/\r?\n\z// for @l;
+    @l;
+}
 
 sub read_line {
     open(my $fh, "<", $_[0]) or return "";
@@ -30,20 +46,20 @@ sub read_line {
     close($fh);
     return "" unless defined $l;
     $l =~ s/\r?\n\z//;
-    return $l;
+    $l;
 }
 
 sub write_file {
     open(my $fh, ">", $_[0]) or return 0;
     print $fh $_[1];
     close($fh);
-    return 1;
+    1;
 }
 
 sub mkpath_p {
     my ($d) = @_;
     return 1 if -d $d;
-    (my $p = $d) =~ s{/[^/]+\z}{};
+    my $p = parent_dir($d);
     mkpath_p($p) if $p ne "" && $p ne $d && !-d $p;
     mkdir($d) || -d $d;
 }
@@ -51,11 +67,8 @@ sub mkpath_p {
 sub rm_rf {
     my ($p) = @_;
     return unless defined($p) && length($p) && lstat($p);
-    if (-l $p || !-d _) { unlink($p); return; }
-    if (opendir(my $dh, $p)) {
-        rm_rf("$p/$_") for grep { $_ ne "." && $_ ne ".." } readdir($dh);
-        closedir($dh);
-    }
+    return unlink($p) if -l $p || !-d _;
+    rm_rf("$p/$_") for entries($p);
     rmdir($p);
 }
 
@@ -65,8 +78,11 @@ sub mktemp_d {
         my $d = $_[0] . join("", map { $ch[int(rand(@ch))] } 1..6);
         return $d if mkdir($d, 0700);
     }
-    return undef;
+    undef;
 }
+
+my $K     = parent_dir($0);
+my $CACHE = ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . "/fux-keys";
 
 sub mark_seen {
     my $r = runof($_[0]);
@@ -86,8 +102,7 @@ sub wide_at {
     my ($s, $i) = @_;
     my $b0 = ord(substr($s, $i, 1));
     return 1 if $b0 < 224;
-    my $b1 = ord(substr($s, $i + 1, 1) || "\0") & 63;
-    my $b2 = ord(substr($s, $i + 2, 1) || "\0") & 63;
+    my ($b1, $b2) = (ord(substr($s, $i + 1, 1) || "\0") & 63, ord(substr($s, $i + 2, 1) || "\0") & 63);
     if ($b0 < 240) {
         my $cp = (($b0 & 15) << 12) | ($b1 << 6) | $b2;
         return (($cp >= 4352 && $cp <= 4447) || ($cp >= 11904 && $cp <= 42191 && $cp != 12351)
@@ -96,7 +111,7 @@ sub wide_at {
             || ($cp >= 65280 && $cp <= 65376) || ($cp >= 65504 && $cp <= 65510)) ? 2 : 1;
     }
     my $cp = (($b0 & 7) << 18) | ($b1 << 12) | ($b2 << 6) | (ord(substr($s, $i + 3, 1) || "\0") & 63);
-    return (($cp >= 127744 && $cp <= 129791) || ($cp >= 131072 && $cp <= 262141)) ? 2 : 1;
+    (($cp >= 127744 && $cp <= 129791) || ($cp >= 131072 && $cp <= 262141)) ? 2 : 1;
 }
 
 sub ulen {
@@ -107,7 +122,7 @@ sub ulen {
         my $b = ord(substr($s, $i, 1));
         $c += $b < 128 ? 1 : $b >= 192 ? wide_at($s, $i) : 0;
     }
-    return $c;
+    $c;
 }
 
 sub ucut {
@@ -123,7 +138,7 @@ sub ucut {
         return substr($s, 0, $i) if $c + $cw > $w;
         $c += $cw;
     }
-    return $s;
+    $s;
 }
 
 sub pad { my ($s, $w) = @_; my $l = ulen($s); $s . substr($SP, 0, $w > $l ? $w - $l : 0) }
@@ -141,7 +156,7 @@ sub score_match {
     my ($name, $rest, $f) = @_;
     return 0 if $f eq "";
     my $at = index($name, $f);
-    return $at == 0 ? 0 : $at > 0 ? 1 : index($rest, $f) >= 0 ? 2 : subseq($name, $f) ? 3 : subseq("$name $rest", $f) ? 4 : -1;
+    $at == 0 ? 0 : $at > 0 ? 1 : index($rest, $f) >= 0 ? 2 : subseq($name, $f) ? 3 : subseq("$name $rest", $f) ? 4 : -1;
 }
 
 sub ttl_of {
@@ -154,11 +169,7 @@ sub ttl_of {
 sub load_preview {
     my ($dir, $k) = @_;
     return () if $k <= 0;
-    my $fh;
-    open($fh, "<", "$dir/shown/screen") || open($fh, "<", "$dir/main/screen") or return ();
-    my @sc = <$fh>;
-    close($fh);
-    s/\r?\n\z// for @sc;
+    my @sc = -e "$dir/shown/screen" ? read_lines("$dir/shown/screen") : read_lines("$dir/main/screen");
     pop @sc while @sc && $sc[-1] =~ /\A[ \t]*\z/;
     my $first = @sc > $k ? @sc - $k : 0;
     map { my $l = clean($_); $l =~ s/ +\z//; $l } @sc[$first..$#sc];
@@ -166,8 +177,7 @@ sub load_preview {
 
 sub build_footer {
     my ($keys_ref, $hid, $W) = @_;
-    my @it;
-    my ($dg, $dc, $dm, $ld) = ("", "", -1, "");
+    my ($dg, $dc, $dm, $ld, @it) = ("", "", -1, "");
     for my $kv (@$keys_ref) {
         my ($k, $v) = @$kv;
         if ($k =~ /\A[0-9]\z/) {
@@ -177,8 +187,7 @@ sub build_footer {
     }
     push @it, ["W", "new workspace"], ["↑↓", "move"], ["←→", "fold"], ["enter", "go"],
         [",", "rename"], ["space", "next ●"], ["C-d", "clean ended" . ($hid ? " ($hid)" : "")], ["esc", "leave"];
-    my @ft = ("");
-    my $used = 0;
+    my ($used, @ft) = (0, "");
     for my $item (@it) {
         my ($k, $s) = @$item;
         my $l = ulen($k) + 1 + ulen($s) + ($used ? 3 : 1);
@@ -194,11 +203,10 @@ sub build_footer {
 sub resolve_view {
     my ($st) = @_;
     my ($rows, $typed, $open, $wsname) = @{$st}{qw(rows filter open wname)};
-    my $F = lc($typed);
+    my ($F, $hid, $taken_tab, $taken_ws) = (lc($typed), 0, 0, 0);
     my (@O, @SC, @w_idx, @w_tabs);
-    my ($hid, $taken_tab, $taken_ws) = (0, 0, 0);
 
-    for (my $i = 0; $i < @$rows; $i++) {
+    for my $i (0..$#$rows) {
         my $r = $rows->[$i];
         if ($r->{kind} eq "w") {
             push @w_idx, $i; push @w_tabs, [];
@@ -209,14 +217,13 @@ sub resolve_view {
         }
     }
 
+    my $add = sub { push @O, $_[0]; push @SC, $_[1]; };
     if ($F eq "") {
         for my $wi (0..$#w_idx) {
             my $wr = $rows->[$w_idx[$wi]];
             if ($wr->{pr} == 3 && !$wr->{now}) { $hid++; next; }
-            push @O, $wr; push @SC, 0;
-            if ($open->{$wr->{ws}}) {
-                for my $ti (@{$w_tabs[$wi]}) { push @O, $rows->[$ti]; push @SC, 0; }
-            }
+            $add->($wr, 0);
+            $add->($rows->[$_], 0) for $open->{$wr->{ws}} ? @{$w_tabs[$wi]} : ();
         }
     } else {
         my @groups;
@@ -224,8 +231,7 @@ sub resolve_view {
             my $wr = $rows->[$w_idx[$wi]];
             my $ws_s = score_match(lc($wr->{name}), lc("$wr->{title} $wr->{where}"), $F);
             my ($best, @mt) = ($ws_s >= 0 ? $ws_s : 999);
-            for my $ti (@{$w_tabs[$wi]}) {
-                my $tr = $rows->[$ti];
+            for my $tr (map { $rows->[$_] } @{$w_tabs[$wi]}) {
                 my $ts = score_match(lc($tr->{name}), lc("$tr->{title} $tr->{where} $tr->{ws}"), $F);
                 if ($ts >= 0) { push @mt, [$tr, $ts]; $best = $ts if $ts < $best; }
             }
@@ -235,51 +241,44 @@ sub resolve_view {
         }
         for my $g (sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @groups) {
             my (undef, undef, $wr, $ws_s, $mt) = @$g;
-            push @O, $wr; push @SC, ($ws_s >= 0 ? $ws_s : 50);
-            for my $mi (sort { $mt->[$a][1] <=> $mt->[$b][1] || $a <=> $b } 0..$#$mt) {
-                push @O, $mt->[$mi][0]; push @SC, $mt->[$mi][1];
-            }
+            $add->($wr, $ws_s >= 0 ? $ws_s : 50);
+            $add->($mt->[$_][0], $mt->[$_][1]) for sort { $mt->[$a][1] <=> $mt->[$b][1] || $a <=> $b } 0..$#$mt;
         }
         if (ok($typed)) {
             my $mk = sub { +{ key => $typed, kind => $_[0], name => $typed, ws => $_[1], title => "", dir => "", now => 0, mark => 0, pr => $_[2], state => "", where => "" } };
-            if (!$taken_tab) { push @O, $mk->("newtab", $wsname, 98); push @SC, 98; }
-            if (!$taken_ws)  { push @O, $mk->("newws",  $typed,  99); push @SC, 99; }
+            $add->($mk->("newtab", $wsname, 98), 98) if !$taken_tab;
+            $add->($mk->("newws",  $typed,  99), 99) if !$taken_ws;
         }
     }
 
-    my $n = scalar @O;
-    my $W = $st->{cols}  < 24 ? 24 : $st->{cols}  > 400 ? 400 : $st->{cols};
-    my $H = $st->{lines} < 8  ? 8  : $st->{lines};
+    my ($n, $W, $H) = (scalar(@O), clamp($st->{cols}, 24, 400), clamp($st->{lines}, 8));
     my @ft = build_footer($st->{keys}, $hid, $W);
-    my $BH = $H - 3 - @ft; $BH = 1 if $BH < 1;
+    my $BH = clamp($H - 3 - @ft, 1);
 
-    my ($want, $def, $sel) = ($st->{selkey}, ($F eq "" && $st->{focus} ne "") ? "$wsname/$st->{focus}" : "", -1);
-    if ($want ne "") { for my $i (0..$n-1) { if ($O[$i]{key} eq $want) { $sel = $i; last; } } }
-    if ($sel < 0 && $want eq "" && $def ne "") { for my $i (0..$n-1) { if ($O[$i]{key} eq $def) { $sel = $i; last; } } }
+    my ($want, $def) = ($st->{selkey}, ($F eq "" && $st->{focus} ne "") ? "$wsname/$st->{focus}" : "");
+    my $find = sub { my ($k) = @_; my ($i) = grep { $O[$_]{key} eq $k } 0..$n-1; defined($i) ? $i : -1 };
+    my $sel  = $want ne "" ? $find->($want) : $def ne "" ? $find->($def) : -1;
     if ($sel < 0 && $n > 0) {
         if ($F ne "") {
             my $best = 999; $sel = 0;
             for my $i (0..$n-1) {
                 my $eff = $SC[$i] * 2 + ($O[$i]{kind} eq "w" ? 1 : 0);
-                if ($eff < $best) { $best = $eff; $sel = $i; }
+                ($best, $sel) = ($eff, $i) if $eff < $best;
             }
         } else {
-            $sel = 0;
-            for my $i (0..$n-1) { if ($O[$i]{kind} eq "t") { $sel = $i; last; } }
+            my ($first_t) = grep { $O[$_]{kind} eq "t" } 0..$n-1;
+            $sel = defined($first_t) ? $first_t : 0;
         }
     }
 
     my $op = $st->{op}; $st->{op} = "";
     if ($n > 0) {
-        if    ($op eq "up")   { $sel--; }
-        elsif ($op eq "down") { $sel++; }
-        elsif ($op eq "pgup") { $sel -= $BH; }
-        elsif ($op eq "pgdn") { $sel += $BH; }
-        elsif ($op eq "home") { $sel = 0; }
-        elsif ($op eq "end")  { $sel = $n - 1; }
+        my %delta = (up => -1, down => 1, pgup => -$BH, pgdn => $BH);
+        if    (exists $delta{$op}) { $sel += $delta{$op}; }
+        elsif ($op eq "home")      { $sel = 0; }
+        elsif ($op eq "end")       { $sel = $n - 1; }
         elsif ($op eq "right" && $sel + 1 < $n && $O[$sel]{kind} eq "w" && $O[$sel + 1]{kind} eq "t" && $O[$sel + 1]{ws} eq $O[$sel]{ws}) { $sel++; }
-        $sel = $n - 1 if $sel >= $n;
-        $sel = 0 if $sel < 0;
+        $sel = clamp($sel, 0, $n - 1);
     }
 
     my $nx = "";
@@ -294,48 +293,40 @@ sub resolve_view {
         }
     }
 
-    if ($n > 0) {
-        my $r = $O[$sel];
-        @{$st}{qw(selkey seldir count seltitle selnow wants selkind selws)} =
-            ($r->{key}, $r->{dir}, $n, clean($r->{title}), $r->{now} ? 1 : 0, $nx, $r->{kind}, $r->{ws});
-    } else {
-        @{$st}{qw(selkey seldir count seltitle selnow wants selkind selws)} = ("", "", 0, "", 0, "", "", $wsname);
-    }
-    @{$st}{qw(O sel hid ft BH)} = (\@O, $sel, $hid, \@ft, $BH);
+    my $r = $n > 0 ? $O[$sel] : undef;
+    @{$st}{qw(selkey seldir count seltitle selnow wants selkind selws O sel hid ft BH)} = $r
+        ? ($r->{key}, $r->{dir}, $n, clean($r->{title}), $r->{now} ? 1 : 0, $nx, $r->{kind}, $r->{ws}, \@O, $sel, $hid, \@ft, $BH)
+        : ("", "", 0, "", 0, "", "", $wsname, \@O, $sel, $hid, \@ft, $BH);
 }
 
 sub render_frame {
     my ($st) = @_;
     my ($RW, $RH) = ($st->{cols}, $st->{lines});
-    my $W = $RW < 24 ? 24 : $RW > 400 ? 400 : $RW;
-    my $H = $RH < 8  ? 8  : $RH;
+    my ($W, $H)   = (clamp($RW, 24, 400), clamp($RH, 8));
     my ($O, $sel, $hid, $ft, $BH) = @{$st}{qw(O sel hid ft BH)};
-    my ($n, $nf, $typed, $open) = (scalar(@$O), scalar(@$ft), $st->{filter}, $st->{open});
-    my $F = lc($typed);
+    my ($n, $nf, $typed, $open, $F) = (scalar(@$O), scalar(@$ft), $st->{filter}, $st->{open}, lc($st->{filter}));
     my @LN;
 
     my $ws_info = $st->{nwa} ne "" ? "   $st->{nwl}" . ($st->{nwl} ne $st->{nwa} ? "/$st->{nwa}" : "") . " workspaces" : "";
     my ($wn, $pos_s) = (clean($st->{wname}), $st->{pos} ne "" ? " · $st->{pos}" : "");
-    my $hp = " ${wn}${pos_s}${ws_info}";
-    my $hs = "${BOLD} ${wn}${pos_s}${Z}" . ($ws_info ne "" ? "${GREY}${ws_info}${Z}" : "");
+    my $hp    = " ${wn}${pos_s}${ws_info}";
+    my $hs    = "${BOLD} ${wn}${pos_s}${Z}" . ($ws_info ne "" ? "${GREY}${ws_info}${Z}" : "");
     my $right = $st->{filtering} ? "filter: " . clean($typed) . "▏" : "/ filter" . ($hid ? " (+$hid ended)" : "");
-    my $gap = $W - ulen($hp) - ulen($right) - 1;
-    $LN[0] = $gap >= 1 ? $hs . substr($SP, 0, $gap) . ($st->{filtering} ? $BOLD : $GREY) . $right . $Z : cut($hp, $W);
+    my $gap   = $W - ulen($hp) - ulen($right) - 1;
+    $LN[0]    = $gap >= 1 ? $hs . substr($SP, 0, $gap) . ($st->{filtering} ? $BOLD : $GREY) . $right . $Z : cut($hp, $W);
 
-    my ($LW, $PW) = $W >= 72 ? do { my $l = int($W * 0.45); $l = 36 if $l < 36; ($l, $W - $l - 1) } : ($W, 0);
+    my ($LW, $PW) = $W >= 72 ? do { my $l = clamp(int($W * 0.45), 36); ($l, $W - $l - 1) } : ($W, 0);
     my $top = $n > 0 ? int($sel / $BH) * $BH : 0;
     my ($nw_col, $tw_col) = (4, 0);
-    for my $r (@$O) {
-        next unless $r->{kind} eq "t";
+    for my $r (grep { $_->{kind} eq "t" } @$O) {
         my ($l1, $l2) = (ulen(clean($r->{name})), ulen(ttl_of($r)));
         $nw_col = $l1 if $l1 > $nw_col;
         $tw_col = $l2 if $l2 > $tw_col;
     }
-    $nw_col = 18 if $nw_col > 18;
-    $nw_col = int($LW / 3) if $nw_col > int($LW / 3);
+    $nw_col = clamp($nw_col, 4, clamp(int($LW / 3), 4, 18));
     my $room = $LW - 10 - $nw_col;
     $tw_col = int($room * 0.6) if $tw_col > int($room * 0.6);
-    my $ww_col = $room - $tw_col - 2; $ww_col = 0 if $ww_col < 0;
+    my $ww_col = clamp($room - $tw_col - 2, 0);
 
     my @BL;
     for my $y (0..$BH-1) {
@@ -355,7 +346,7 @@ sub render_frame {
             my $ic = $r->{title} eq "empty" ? "·" : ($F ne "" || $open->{$r->{ws}}) ? "▼" : "▶";
             my ($wsum, $wrem, $wns) = (clean($r->{title}), $LW - 6, clean($r->{name}));
             $wns = fit($wns, $wrem - ulen($wsum) - 2) if ulen($wns) + 2 + ulen($wsum) > $wrem;
-            my $wpad = $wrem - ulen($wns) - ulen($wsum); $wpad = 0 if $wpad < 0;
+            my $wpad = clamp($wrem - ulen($wns) - ulen($wsum), 0);
             $BL[$y] = $i == $sel
                 ? "${REV}▌${ic} ${m1}${m2} ${wns}" . substr($SP, 0, $wpad) . "${wsum}${Z}"
                 : " ${GREY}${ic}${Z} ${YEL}${m1}${Z}${CYAN}${m2}${Z} ${d}${BOLD}${wns}${Z}" . substr($SP, 0, $wpad) . "${GREY}${wsum}${Z}";
@@ -367,8 +358,7 @@ sub render_frame {
         }
     }
 
-    my @PL = ("") x $BH;
-    my $preview_dir = "";
+    my ($preview_dir, @PL) = ("", ("") x $BH);
     if ($PW > 0 && $n > 0) {
         my ($r, $k) = ($O->[$sel], $O->[$sel]{kind});
         if ($k eq "newtab" || $k eq "newws") {
@@ -399,15 +389,9 @@ sub render_frame {
     }
     $st->{preview_dir} = $preview_dir;
 
-    if ($PW > 0) {
-        $LN[1] = $GREY . ("─" x $LW) . "┬" . ("─" x $PW) . $Z;
-        $LN[$_ + 2] = $BL[$_] . "${GREY}│${Z}" . $PL[$_] for 0..$BH-1;
-        $LN[$H - $nf - 1] = $GREY . ("─" x $LW) . "┴" . ("─" x $PW) . $Z;
-    } else {
-        $LN[1] = $GREY . ("─" x $W) . $Z;
-        $LN[$_ + 2] = $BL[$_] for 0..$BH-1;
-        $LN[$H - $nf - 1] = $GREY . ("─" x $W) . $Z;
-    }
+    $LN[1]           = $GREY . ($PW > 0 ? ("─" x $LW) . "┬" . ("─" x $PW) : "─" x $W) . $Z;
+    $LN[$_ + 2]      = $PW > 0 ? $BL[$_] . "${GREY}│${Z}" . $PL[$_] : $BL[$_] for 0..$BH-1;
+    $LN[$H - $nf - 1] = $GREY . ($PW > 0 ? ("─" x $LW) . "┴" . ("─" x $PW) : "─" x $W) . $Z;
     $LN[$H - $nf + $_] = $ft->[$_] for 0..$nf-1;
     if ($st->{prompt} ne "") {
         $LN[$H - $nf] = $YEL . $BOLD . fit(" " . ($st->{msg} ne "" ? clean($st->{msg}) . " · " : "") . clean($st->{prompt}), $W) . $Z;
@@ -416,7 +400,7 @@ sub render_frame {
     }
 
     if ($RW < 24 || $RH < 8) {
-        $RW = 1 if $RW < 1; $RH = 1 if $RH < 1;
+        ($RW, $RH) = (clamp($RW, 1), clamp($RH, 1));
         @LN = ("") x $RH; $H = $RH;
         my $r0 = $n > 0 ? $O->[$sel] : undef;
         my $t0 = $r0 ? ttl_of($r0) : "";
@@ -428,28 +412,24 @@ sub render_frame {
         }
     }
 
-    return "\e[?2026h${E}H" . join("\r\n", map { "${E}2K" . ($_ // "") } @LN[0..$H-1]) . "\e[?2026l";
+    "\e[?2026h${E}H" . join("\r\n", map { "${E}2K" . ($_ // "") } @LN[0..$H-1]) . "\e[?2026l";
 }
 
 # ---- Standalone --frame mode (for 20x6 unit test in tools/picker/harness.py) ----
 
 if (@ARGV && $ARGV[0] eq "--frame") {
     my ($in, @rows) = ($ENV{IN} // "");
-    if (open(my $fh, "<", $ENV{ROWS} // "")) {
-        while (my $line = <$fh>) {
-            $line =~ s/\r?\n\z//;
-            my @x = split(/\t/, $line, -1);
-            next unless @x == 13 && ok($x[10]) && ok($x[6]) && ($x[1] eq "w" || $x[1] eq "t");
-            my $dir = $x[1] eq "w" ? "$in/$x[10]" : "$in/$x[10]/$x[6]";
-            push @rows, {
-                ridx => scalar(@rows), key => $x[0], kind => $x[1], order => $x[2], pr => $x[3] + 0,
-                mark => $x[4] + 0, now => $x[5] + 0, name => $x[6], title => $x[7], where => $x[8],
-                state => $x[9], ws => $x[10], recent => $x[12], dir => $dir,
-                recent_dir => ($x[1] eq "w" && ok($x[12])) ? "$dir/$x[12]" : "",
-                extra => [map { [split(/\x1d/, $_, -1)] } grep { $_ ne "" } split(/\x1c/, $x[11])],
-            };
-        }
-        close($fh);
+    for my $line (read_lines($ENV{ROWS} // "")) {
+        my @x = split(/\t/, $line, -1);
+        next unless @x == 13 && ok($x[10]) && ok($x[6]) && ($x[1] eq "w" || $x[1] eq "t");
+        my $dir = $x[1] eq "w" ? "$in/$x[10]" : "$in/$x[10]/$x[6]";
+        push @rows, {
+            ridx => scalar(@rows), key => $x[0], kind => $x[1], order => $x[2], pr => $x[3] + 0,
+            mark => $x[4] + 0, now => $x[5] + 0, name => $x[6], title => $x[7], where => $x[8],
+            state => $x[9], ws => $x[10], recent => $x[12], dir => $dir,
+            recent_dir => ($x[1] eq "w" && ok($x[12])) ? "$dir/$x[12]" : "",
+            extra => [map { [split(/\x1d/, $_, -1)] } grep { $_ ne "" } split(/\x1c/, $x[11])],
+        };
     }
     my %open = map { $_ => 1 } grep { $_ ne "" } split(/ +/, $ENV{OPEN} // "");
     my @keys = map { [split(/\x1d/, $_, 2)] } grep { $_ ne "" } split(/\x1c/, $ENV{KEYS} // "");
@@ -469,9 +449,9 @@ if (@ARGV && $ARGV[0] eq "--frame") {
 
 if (@ARGV && $ARGV[0] eq "--draw") {
     require Time::HiRes;
+    require Fcntl;
     my (undef, $S, $WDIR, $focus, $ans, $ui, $vctl) = @ARGV;
-    (my $wname = $WDIR) =~ s{\A.*/}{};
-    my $home = $ENV{HOME} // "";
+    my ($wname, $home) = (base_name($WDIR), $ENV{HOME} // "");
 
     mkpath_p($CACHE);
     my $log = "$CACHE/picker.log";
@@ -484,27 +464,23 @@ if (@ARGV && $ARGV[0] eq "--draw") {
         if (ioctl(STDIN, $TIOCGWINSZ, $ws)) { my ($r, $c) = unpack("S4", $ws); return ($c, $r) if $r > 0 && $c > 0; }
         my $sz = `stty size 2>/dev/null`;
         return ($2 + 0, $1 + 0) if defined($sz) && $sz =~ /(\d+)\s+(\d+)/ && $1 > 0 && $2 > 0;
-        return (($ENV{COLUMNS} || 80) + 0, ($ENV{LINES} || 24) + 0);
+        (($ENV{COLUMNS} || 80) + 0, ($ENV{LINES} || 24) + 0);
     };
 
     my $caption = sub {
         return read_line("$_[0]/.about") . "…" if -d $_[0];
-        open(my $fh, "<", $_[0]) or return "";
-        <$fh>; my $l = <$fh>; close($fh);
-        return "" unless defined $l;
-        $l =~ s/\r?\n\z//; $l =~ s/\A# //;
-        $l;
+        my @l = read_lines($_[0]);
+        return "" unless defined $l[1];
+        $l[1] =~ s/\A# //;
+        $l[1];
     };
 
-    my @keys;
-    my %skip_k = map { $_ => 1 } (",", qw(c n p l 1 2 3 4 5 6 7 8 9 x [ o d C-b S-w space slash enter esc));
-    for my $x (qw(c n p l 1 2 3 4 5 6 7 8 9 x [ o d C-b)) {
-        push @keys, [$x, $caption->("$K/C-b.d/$x")] if -e "$K/C-b.d/$x";
-    }
-    if (opendir(my $dh, "$K/C-b.d")) {
-        for my $x (sort readdir($dh)) { push @keys, [$x, $caption->("$K/C-b.d/$x")] if $x !~ /\A\./ && !$skip_k{$x} && -e "$K/C-b.d/$x"; }
-        closedir($dh);
-    }
+    my @std_keys = qw(c n p l 1 2 3 4 5 6 7 8 9 x [ o d C-b);
+    my %skip_k   = map { $_ => 1 } (",", @std_keys, qw(S-w space slash enter esc));
+    my @keys = map { [$_, $caption->("$K/C-b.d/$_")] } (
+        (grep { -e "$K/C-b.d/$_" } @std_keys),
+        (grep { $_ !~ /\A\./ && !$skip_k{$_} && -e "$K/C-b.d/$_" } sort entries("$K/C-b.d"))
+    );
 
     my %open = ($wname => 1);
     my $st = {
@@ -512,42 +488,25 @@ if (@ARGV && $ARGV[0] eq "--draw") {
         filtering => 0, filter => "", cols => 80, lines => 24, pos => "", nwl => "", nwa => "",
         keys => \@keys, prompt => "", msg => "", preview_dir => "",
     };
-    my ($refocus, $pact, $ptext, $pdir, $pkey, $pkind, $pws, $done) = ("", "", "", "", "", "", "", 0);
-    my ($sub, $sdir, $skey, $srun, $skind, $sws) = ("") x 6;
-    my (@pnames, %ws_tabs);
+    my ($refocus, $sub, $prompt, %ws_tabs) = ("", undef, undef);
 
     my $scan_all = sub {
-        my @wdirs;
-        if (opendir(my $sdh, $S)) {
-            for my $n (readdir($sdh)) {
-                push @wdirs, [$n, "$S/$n", 0] if ok($n) && $n ne $wname && -d "$S/$n" && !-l "$S/$n";
-            }
-            closedir($sdh);
-        }
-        my @blocks;
-        my ($nwa, $nwl) = (0, 0);
+        my @wdirs = map { [$_, "$S/$_", 0] } grep { ok($_) && $_ ne $wname && -d "$S/$_" && !-l "$S/$_" } entries($S);
+        my ($nwa, $nwl, @blocks) = (0, 0);
         %ws_tabs = ();
         for my $pair ([$wname, $WDIR, 1], @wdirs) {
             my ($en, $ed, $enow) = @$pair;
-            my @panes;
-            if (opendir(my $wdh, $ed)) {
-                for my $qn (readdir($wdh)) {
-                    next unless ok($qn);
-                    my @rs = Time::HiRes::stat("$ed/$qn/run");
-                    push @panes, [$qn, $rs[9]] if @rs && -f _;
-                }
-                closedir($wdh);
-            }
-            @panes = sort { $a->[1] <=> $b->[1] || $a->[0] cmp $b->[0] } @panes;
-            my ($tot, $run, $marks, $fpos, $rec_t, $rec_m) = (0, 0, 0, "", "", -1);
-            my (@trows, @names, @extra);
+            my @panes = sort { $a->[1] <=> $b->[1] || $a->[0] cmp $b->[0] }
+                map  { my @rs = Time::HiRes::stat("$ed/$_/run"); (@rs && -f _) ? [$_, $rs[9]] : () }
+                grep { ok($_) } entries($ed);
+            my ($tot, $run, $marks, $fpos, $rec_t, $rec_m, @trows, @names, @extra) = (0, 0, 0, "", "", -1);
             for my $pe (@panes) {
                 my ($qn, $q) = ($pe->[0], "$ed/$pe->[0]");
                 my ($t, $s0, $h, $p) = (clean(read_line("$q/title")), clean(read_line("$q/state")), read_line("$q/holder"), read_line("$q/pid"));
                 my $live = 0;
                 if ($s0 eq "" || $s0 eq "hungup") {
-                    if ($h =~ /\A\d+\z/ && kill(0, $h)) { $live = 1; $s0 = "runs" if $s0 eq ""; }
-                    else { $s0 = "lost"; }
+                    if (pid_alive($h)) { $live = 1; $s0 = "runs" if $s0 eq ""; }
+                    else               { $s0 = "lost"; }
                 }
                 my $nn = read_line("$q/notice") =~ /\A(\d+)/ ? $1 : 0;
                 my $r  = read_line("$q/run");
@@ -556,7 +515,7 @@ if (@ARGV && $ARGV[0] eq "--draw") {
                 my $mark = $nn > $sn ? 1 : 0;
                 my $pr = $mark ? 0 : !$live ? 3 : ($t =~ /[Ii]dle|[Ww]aiting|[Rr]eady|[Dd]one/) ? 1 : 2;
                 my @ss = Time::HiRes::stat("$q/shown/screen");
-                if (@ss && $ss[9] > $rec_m) { ($rec_m, $rec_t) = ($ss[9], $qn); }
+                ($rec_m, $rec_t) = ($ss[9], $qn) if @ss && $ss[9] > $rec_m;
 
                 $tot++; $run++ if $live; $marks++ if $mark;
                 push @names, $qn; push @extra, [$qn, $t, $s0, $mark];
@@ -616,28 +575,20 @@ if (@ARGV && $ARGV[0] eq "--draw") {
         if (($args[0] eq "ws" || $args[0] eq "tab") && defined($vctl) && -p $vctl) {
             my $lines = $args[0] eq "ws" ? "workspace $args[1]\n" : do {
                 my ($ws_dir, $tab) = ($args[1], $args[2]);
-                (my $ws_n = $ws_dir) =~ s{\A.*/}{};
-                my $list = $ws_tabs{$ws_n} || [];
-                my ($idx, $tot, $title) = (0, scalar(@$list), "");
-                for my $i (0..$tot-1) {
-                    if ($list->[$i]{name} eq $tab) { ($idx, $title) = ($i + 1, $list->[$i]{title}); last; }
-                }
-                if ($idx > 0) {
+                my $ws_n = base_name($ws_dir);
+                if (grep { $_->{name} eq $tab } @{$ws_tabs{$ws_n} || []}) {
                     if ($ws_dir eq $WDIR && $focus ne "" && $focus ne $tab) {
                         mkpath_p("$CACHE/last");
                         write_file("$CACHE/last/$wname", "$focus\n");
                         mark_seen("$WDIR/$focus");
                     }
                     mark_seen("$ws_dir/$tab");
-                    ($ws_dir ne $WDIR ? "workspace $ws_n\n" : "") . "pane $tab\n$idx/$tot $tab" . ($title ne "" ? " · $title" : "") . "\n";
+                    ($ws_dir ne $WDIR ? "workspace $ws_n\n" : "") . "pane $tab\n";
                 } else { "" }
             };
-            if ($lines ne "") {
-                require Fcntl;
-                if (sysopen(my $vf, $vctl, Fcntl::O_RDWR() | Fcntl::O_NONBLOCK())) {
-                    syswrite($vf, $lines); close($vf);
-                    write_file($ans, "told\n");
-                }
+            if ($lines ne "" && sysopen(my $vf, $vctl, Fcntl::O_RDWR() | Fcntl::O_NONBLOCK())) {
+                syswrite($vf, $lines); close($vf);
+                write_file($ans, "told\n");
             }
         }
         $restore_tty->(); exit 0;
@@ -646,83 +597,78 @@ if (@ARGV && $ARGV[0] eq "--draw") {
     my $leave = sub { $go->("tab", $WDIR, $refocus) if $refocus ne ""; $restore_tty->(); exit 0; };
 
     my $runs = sub {
-        require Fcntl;
-        opendir(my $dh, $_[0]) or return 1;
-        for my $e (readdir($dh)) {
-            next if $e eq "." || $e eq ".." || !-d "$_[0]/$e";
-            open(my $fh, "<", "$_[0]/$e") or do { closedir($dh); return 1; };
-            if (!flock($fh, Fcntl::LOCK_SH() | Fcntl::LOCK_NB())) { close($fh); closedir($dh); return 1; }
+        for my $e (entries($_[0])) {
+            next unless -d "$_[0]/$e";
+            open(my $fh, "<", "$_[0]/$e") or return 1;
+            my $free = flock($fh, Fcntl::LOCK_SH() | Fcntl::LOCK_NB());
             close($fh);
+            return 1 unless $free;
         }
-        closedir($dh); 0;
+        0;
     };
 
     my $run_script = sub {
-        my ($path, $tgt, $tkey, $trun, $tkind, $tws) = @_;
+        my ($path, $tgt, $tkey, $trun, $tws) = @_;
         if (@_ == 1) {
-            ($tkind, $tws) = @{$st}{qw(selkind selws)};
-            if ($tkind eq "w") { ($tgt, $tkey) = ($st->{seldir} eq $WDIR && $focus ne "") ? ("$WDIR/$focus", $focus) : ("", $st->{selws}); }
-            else { $tgt = $st->{seldir}; ($tkey = $st->{selkey}) =~ s{\A.*/}{}; }
+            $tws = $st->{selws};
+            ($tgt, $tkey) = $st->{selkind} eq "w"
+                ? (($st->{seldir} eq $WDIR && $focus ne "") ? ("$WDIR/$focus", $focus) : ("", $st->{selws}))
+                : ($st->{seldir}, base_name($st->{selkey}));
             $trun = runof($tgt);
         }
         if (-d $path) {
-            ($sub, $sdir, $skey, $srun, $skind, $sws) = ($path, $tgt, $tkey, $trun, $tkind, $tws);
-            my @parts;
-            if (opendir(my $dh, $path)) {
-                push @parts, "$_ " . $caption->("$path/$_") for grep { $_ !~ /\A\./ && -e "$path/$_" } sort readdir($dh);
-                closedir($dh);
-            }
+            $sub = { path => $path, dir => $tgt, key => $tkey, run => $trun, ws => $tws };
+            my @parts = map { "$_ " . $caption->("$path/$_") } grep { $_ !~ /\A\./ && -e "$path/$_" } sort entries($path);
             $st->{prompt} = $caption->($path) . " " . join(" · ", @parts) . " · any other key: nothing";
         } elsif (-f $path) {
             $go->("run", $path, $tgt, $refocus, $trun, "$S/$tws");
         } else {
-            (my $ns = $path) =~ s{\A.*/}{};
-            $st->{msg} = "C-b $ns: no key script ($path)";
+            $st->{msg} = "C-b " . base_name($path) . ": no key script ($path)";
         }
     };
 
     my $act = sub {
-        my ($what) = @_;
-        $done = 0;
+        my ($p) = @_;
+        my ($what, $done) = ($p->{act}, 0);
         if ($what eq "close") {
-            if    (!-d $pdir || -l $pdir) { $st->{msg} = "workspace $pkey is gone"; }
-            elsif ($pdir eq $WDIR)        { $st->{msg} = "that is the workspace shown: close its tabs instead"; }
+            if    (!-d $p->{dir} || -l $p->{dir}) { $st->{msg} = "workspace $p->{key} is gone"; }
+            elsif ($p->{dir} eq $WDIR)            { $st->{msg} = "that is the workspace shown: close its tabs instead"; }
             else {
                 chomp(my $lib = `fux lib 2>/dev/null` // "");
                 my $bad = $lib eq "" ? 1 : 0;
-                if (!$bad && opendir(my $dh, $pdir)) {
-                    for my $e (readdir($dh)) {
-                        next if $e eq "." || $e eq ".." || !-d "$pdir/$e";
-                        $bad = 1 if system("$lib/close", "$pdir/$e") != 0;
+                if (!$bad) {
+                    for my $e (grep { -d "$p->{dir}/$_" } entries($p->{dir})) {
+                        $bad = 1 if system("$lib/close", "$p->{dir}/$e") != 0;
                     }
-                    closedir($dh);
                 }
-                $st->{msg} = (!$bad && (rm_rf($pdir), !-e $pdir)) ? "closed workspace $pkey" : "could not close workspace $pkey";
+                $st->{msg} = (!$bad && (rm_rf($p->{dir}), !-e $p->{dir})) ? "closed workspace $p->{key}" : "could not close workspace $p->{key}";
             }
         } elsif ($what eq "clean") {
             my $gone = 0;
-            for my $n (@pnames) {
+            for my $n (@{$p->{names}}) {
                 my $d = "$S/$n";
                 if (-d $d && !-l $d && $d ne $WDIR && !$runs->($d)) { rm_rf($d); $gone++ if !-e $d; }
             }
             $st->{msg} = "removed $gone ended workspaces";
         } elsif ($what eq "rename") {
-            (my $parent = $pdir) =~ s{/[^/]*\z}{};
-            if    (!-e $pdir)            { $st->{msg} = "$pkey is gone"; $done = 1; }
-            elsif (!ok($ptext))          { $st->{msg} = "not a name: letters, digits, . _ - (not first: . -), 64 at most"; }
-            elsif (-e "$parent/$ptext")  { $st->{msg} = "$ptext is taken"; }
-            elsif (rename($pdir, "$parent/$ptext")) {
-                $st->{msg} = "renamed $pkey to $ptext"; $done = 1;
-                if ($pkind eq "w") { $st->{selkey} = $ptext; $open{$ptext} = 1 if delete $open{$pkey}; }
-                else { $st->{selkey} = "$pws/$ptext"; ($focus, $refocus) = ($ptext, $ptext) if $parent eq $WDIR && $focus eq $pkey; }
+            my ($parent, $text) = (parent_dir($p->{dir}), $p->{text});
+            if    (!-e $p->{dir})         { $st->{msg} = "$p->{key} is gone"; $done = 1; }
+            elsif (!ok($text))            { $st->{msg} = "not a name: letters, digits, . _ - (not first: . -), 64 at most"; }
+            elsif (-e "$parent/$text")    { $st->{msg} = "$text is taken"; }
+            elsif (rename($p->{dir}, "$parent/$text")) {
+                $st->{msg} = "renamed $p->{key} to $text"; $done = 1;
+                if ($p->{kind} eq "w") { $st->{selkey} = $text; $open{$text} = 1 if delete $open{$p->{key}}; }
+                else { $st->{selkey} = "$p->{ws}/$text"; ($focus, $refocus) = ($text, $text) if $parent eq $WDIR && $focus eq $p->{key}; }
             }
         } elsif ($what eq "newws") {
-            if    ($ptext eq "")     { my $i = 1; $i++ while -e "$S/$i"; $go->("newws", "$i"); }
-            elsif (!ok($ptext))      { $st->{msg} = "not a name: letters, digits, . _ - (not first: . -), 64 at most"; }
-            elsif (-e "$S/$ptext")   { $st->{msg} = "$ptext is taken"; }
-            else                     { $go->("newws", $ptext); }
+            my $text = $p->{text};
+            if    ($text eq "")      { my $i = 1; $i++ while -e "$S/$i"; $go->("newws", "$i"); }
+            elsif (!ok($text))       { $st->{msg} = "not a name: letters, digits, . _ - (not first: . -), 64 at most"; }
+            elsif (-e "$S/$text")    { $st->{msg} = "$text is taken"; }
+            else                     { $go->("newws", $text); }
         }
         $scan_all->();
+        $done;
     };
 
     my ($buf, $rin) = ("", "");
@@ -735,30 +681,30 @@ if (@ARGV && $ARGV[0] eq "--draw") {
         $buf .= $chunk; $n;
     };
 
-    my $plain_key = sub {
-        my ($b) = @_;
-        return ("enter", "enter", "", "enter")      if $b == 13 || $b == 10;
-        return ("tab", "tab", "", "tab")            if $b == 9;
-        return ("bs", "backspace", "", "backspace") if $b == 127 || $b == 8;
-        return ("esc", "esc", "", "esc")            if $b == 27;
-        return ("ctrl", "C-space", "", "C-space")   if $b == 0;
-        if ($b >= 1 && $b <= 26) { my $n = "C-" . chr($b + 96); return ("ctrl", $n, "", $n); }
-        return ("none", "", "", "")                 if $b <= 31 || $b > 255;
-        my $c = chr($b);
-        my $n = $b == 32 ? "space" : $b == 46 ? "dot" : $b == 47 ? "slash" : ($b >= 65 && $b <= 90) ? ("S-" . chr($b + 32)) : $c;
-        return ("char", $n, $c, $b > 127 ? sprintf("<0x%02x>", $b) : $n);
-    };
-
+    my %PLAIN   = (13 => ["enter", "enter"], 10 => ["enter", "enter"], 9 => ["tab", "tab"],
+                   127 => ["bs", "backspace"], 8 => ["bs", "backspace"], 27 => ["esc", "esc"], 0 => ["ctrl", "C-space"]);
+    my %SPECIAL = (32 => "space", 46 => "dot", 47 => "slash");
     my %CSI_FIN = (65 => "up", 66 => "down", 67 => "right", 68 => "left", 72 => "home", 70 => "end", 90 => "btab");
     my %TILDE   = (5 => "pgup", 6 => "pgdn", 1 => "home", 7 => "home", 4 => "end", 8 => "end");
+
+    my $plain_key = sub {
+        my ($b) = @_;
+        return (@{$PLAIN{$b}}, "")                       if $PLAIN{$b};
+        return ("ctrl", "C-" . chr($b + 96), "")         if $b >= 1 && $b <= 26;
+        return ("none", "", "")                          if $b <= 31 || $b > 255;
+        my $c = chr($b);
+        my $n = $SPECIAL{$b} // ($b >= 65 && $b <= 90 ? "S-" . chr($b + 32) : $c);
+        ("char", $n, $c);
+    };
+
     my $next_key = sub {
         return () unless length($buf);
         my $b = ord(substr($buf, 0, 1, ""));
         return $plain_key->($b) if $b != 27;
         $read_more->(0.02) if !length($buf);
-        return ("esc", "esc", "", "esc") if !length($buf);
+        return ("esc", "esc", "") if !length($buf);
         my $b2 = ord(substr($buf, 0, 1));
-        return ("esc", "esc", "", "esc") unless $b2 == 91 || $b2 == 79;
+        return ("esc", "esc", "") unless $b2 == 91 || $b2 == 79;
         substr($buf, 0, 1, "");
         my ($seq, $fin) = ("", 0);
         while (length($seq) <= 64) {
@@ -768,8 +714,8 @@ if (@ARGV && $ARGV[0] eq "--draw") {
             if ($bx >= 64 && $bx <= 126) { $fin = $bx; last; }
             $seq .= chr($bx);
         }
-        return ($CSI_FIN{$fin}, "", "", "") if $CSI_FIN{$fin};
-        return ($TILDE{$seq} // "none", "", "", "") if $fin == 126;
+        return ($CSI_FIN{$fin}, "", "") if $CSI_FIN{$fin};
+        return ($TILDE{$seq} // "none", "", "") if $fin == 126;
         if ($fin == 117) {
             my ($code, $mods) = split(/;/, $seq, 2);
             my ($mval, $kind) = split(/:/, $mods // "1", 2);
@@ -781,7 +727,7 @@ if (@ARGV && $ARGV[0] eq "--draw") {
                 return $plain_key->($code);
             }
         }
-        return ("none", "", "", "");
+        ("none", "", "");
     };
 
     my ($last_frame, $last_prev_stamp) = ("", "");
@@ -819,29 +765,30 @@ if (@ARGV && $ARGV[0] eq "--draw") {
         }
 
         while (length($buf)) {
-            my ($K_k, $N, $C, $NS) = $next_key->();
+            my ($K_k, $N, $C) = $next_key->();
             last unless defined $K_k;
             $st->{msg} = "";
 
-            if ($sub ne "") {
-                my $f = "$sub/$N"; $sub = ""; $st->{prompt} = "";
+            if ($sub) {
+                my $s = $sub; $sub = undef; $st->{prompt} = "";
+                my $f = "$s->{path}/$N";
                 if ($N ne "" && -e $f) {
-                    if ($sdir ne "" && !still($sdir, $srun)) { $st->{msg} = "tab $skey is gone"; }
-                    else { $run_script->($f, $sdir, $skey, $srun, $skind, $sws); }
+                    if ($s->{dir} ne "" && !still($s->{dir}, $s->{run})) { $st->{msg} = "tab $s->{key} is gone"; }
+                    else { $run_script->($f, $s->{dir}, $s->{key}, $s->{run}, $s->{ws}); }
                 }
-            } elsif ($pact ne "") {
-                if ($pact eq "rename" || $pact eq "newws") {
-                    if    ($K_k eq "enter")               { $act->($pact); $pact = "" if $done; }
-                    elsif ($K_k eq "esc")                 { $pact = ""; }
-                    elsif ($K_k eq "bs")                  { $ptext =~ s/[\x00-\x7f]|[\xc0-\xff][\x80-\xbf]*\z//; }
-                    elsif ($K_k eq "ctrl" && $N eq "C-u") { $ptext = ""; }
-                    elsif ($K_k eq "char")                { $ptext .= $C; }
-                    $st->{prompt} = $pact eq "" ? ""
-                        : $pact eq "newws" ? "new workspace (blank: auto): ${ptext}▏ (enter, esc)"
-                        : "rename $pkey to: ${ptext}▏ (enter, esc)";
+            } elsif ($prompt) {
+                if ($prompt->{act} eq "rename" || $prompt->{act} eq "newws") {
+                    if    ($K_k eq "enter")               { $prompt = undef if $act->($prompt); }
+                    elsif ($K_k eq "esc")                 { $prompt = undef; }
+                    elsif ($K_k eq "bs")                  { $prompt->{text} =~ s/[\x00-\x7f]|[\xc0-\xff][\x80-\xbf]*\z//; }
+                    elsif ($K_k eq "ctrl" && $N eq "C-u") { $prompt->{text} = ""; }
+                    elsif ($K_k eq "char")                { $prompt->{text} .= $C; }
+                    $st->{prompt} = !$prompt ? ""
+                        : $prompt->{act} eq "newws" ? "new workspace (blank: auto): $prompt->{text}▏ (enter, esc)"
+                        : "rename $prompt->{key} to: $prompt->{text}▏ (enter, esc)";
                 } else {
-                    $act->($pact) if $K_k eq "char" && $C eq "y";
-                    $pact = ""; $st->{prompt} = "";
+                    $act->($prompt) if $K_k eq "char" && $C eq "y";
+                    $prompt = undef; $st->{prompt} = "";
                 }
             } elsif ($K_k =~ /\A(?:up|down|pgup|pgdn|home|end)\z/) {
                 $st->{op} = $K_k;
@@ -856,7 +803,7 @@ if (@ARGV && $ARGV[0] eq "--draw") {
                     if    ($sk eq "newtab") { $go->("newtab", "$S/$st->{selws}", $st->{selkey}); }
                     elsif ($sk eq "newws")  { $go->("newws", $st->{selkey}); }
                     elsif ($sk eq "w")      { $go->("ws", $st->{selws}); }
-                    elsif ($sk eq "t")      { (my $tn = $st->{selkey}) =~ s{\A.*/}{}; $go->("tab", "$S/$st->{selws}", $tn); }
+                    elsif ($sk eq "t")      { $go->("tab", "$S/$st->{selws}", base_name($st->{selkey})); }
                 }
             } elsif ($st->{filtering}) {
                 if    ($K_k eq "esc" || ($K_k eq "ctrl" && ($N eq "C-c" || $N eq "C-g"))) { @{$st}{qw(filtering filter selkey)} = (0, "", ""); }
@@ -872,29 +819,36 @@ if (@ARGV && $ARGV[0] eq "--draw") {
             elsif ($K_k eq "ctrl" && $N eq "C-n")  { $st->{op} = "down"; }
             elsif ($K_k eq "ctrl" && $N eq "C-p")  { $st->{op} = "up"; }
             elsif ($K_k eq "char" && $N eq "slash") { $st->{filtering} = 1; $st->{selkey} = ""; }
-            elsif ($K_k eq "char" && $N eq "S-w")   { ($pact, $ptext, $st->{prompt}) = ("newws", "", "new workspace (blank: auto): ▏ (enter, esc)"); }
-            elsif ($K_k eq "char" && $N eq "space") {
+            elsif ($K_k eq "char" && $N eq "S-w") {
+                $prompt = { act => "newws", text => "" };
+                $st->{prompt} = "new workspace (blank: auto): ▏ (enter, esc)";
+            } elsif ($K_k eq "char" && $N eq "space") {
                 if ($st->{wants} ne "") { my ($tw, $tn) = split(m{/}, $st->{wants}, 2); $go->("tab", "$S/$tw", $tn); }
                 else { $st->{msg} = "no tab wants you: none has a notice, none is idle"; }
             } elsif ($K_k eq "char" && $N eq ",") {
                 if ($st->{count} > 0 && ($st->{selkind} eq "w" || $st->{selkind} eq "t")) {
                     if ($st->{selkind} eq "w" && $st->{selnow}) { $st->{msg} = "that is the workspace shown: it keeps its name"; }
                     else {
-                        ($pkind, $pws, $pdir) = @{$st}{qw(selkind selws seldir)};
-                        $pkey = $pkind eq "w" ? $st->{selws} : do { (my $x = $st->{selkey}) =~ s{\A.*/}{}; $x };
-                        ($pact, $ptext, $st->{prompt}) = ("rename", $pkey, "rename $pkey to: ${pkey}▏ (enter, esc)");
+                        my $pkey = $st->{selkind} eq "w" ? $st->{selws} : base_name($st->{selkey});
+                        $prompt = { act => "rename", text => $pkey, dir => $st->{seldir}, key => $pkey, kind => $st->{selkind}, ws => $st->{selws} };
+                        $st->{prompt} = "rename $pkey to: ${pkey}▏ (enter, esc)";
                     }
                 }
             } elsif ($K_k eq "char" && $N eq "x") {
                 if    ($st->{selkind} eq "t") { $run_script->("$K/C-b.d/x"); }
                 elsif ($st->{selkind} eq "w") {
                     if ($st->{selnow}) { $st->{msg} = "that is the workspace shown: close its tabs instead"; }
-                    else { ($pact, $pdir, $pkey, $st->{prompt}) = ("close", $st->{seldir}, $st->{selws}, "y closes workspace $st->{selws} ($st->{seltitle}); any other key does not"); }
+                    else {
+                        $prompt = { act => "close", dir => $st->{seldir}, key => $st->{selws} };
+                        $st->{prompt} = "y closes workspace $st->{selws} ($st->{seltitle}); any other key does not";
+                    }
                 } else { $st->{msg} = "no tab or workspace is chosen"; }
             } elsif ($K_k eq "ctrl" && $N eq "C-d") {
-                @pnames = map { $_->{name} } grep { $_->{kind} eq "w" && !$_->{now} && $_->{dir} ne $WDIR && ok($_->{name}) && !$runs->($_->{dir}) } @{$st->{rows}};
-                if (@pnames) { $pact = "clean"; $st->{prompt} = "y removes the " . scalar(@pnames) . " ended workspaces and what their panes left; any other key does not"; }
-                else { $st->{msg} = "no workspace has ended"; }
+                my @pnames = map { $_->{name} } grep { $_->{kind} eq "w" && !$_->{now} && $_->{dir} ne $WDIR && ok($_->{name}) && !$runs->($_->{dir}) } @{$st->{rows}};
+                if (@pnames) {
+                    $prompt = { act => "clean", names => \@pnames };
+                    $st->{prompt} = "y removes the " . scalar(@pnames) . " ended workspaces and what their panes left; any other key does not";
+                } else { $st->{msg} = "no workspace has ended"; }
             } elsif ($N ne "") {
                 if ($st->{count} == 0) { $st->{msg} = "no tab is chosen"; }
                 else { $run_script->("$K/C-b.d/$N"); }
@@ -911,7 +865,7 @@ $| = 1;
 my ($S, $W) = (readlink("session"), readlink("workspace"));
 if (!defined($S) || !defined($W)) { print STDERR "picker: run it from a key's script\n"; exit 1; }
 my $focus = "";
-if (-l "pane" && defined(my $pt = readlink("pane"))) { mark_seen($pt); ($focus = $pt) =~ s{\A.*/}{}; }
+if (-l "pane" && defined(my $pt = readlink("pane"))) { mark_seen($pt); $focus = base_name($pt); }
 
 my ($ui, $run) = ("", "");
 END { rm_rf($ui) if $ui; rm_rf($run) if $run; }
@@ -919,26 +873,13 @@ $SIG{$_} = sub { exit 1; } for qw(HUP INT TERM);
 
 # Sweep stale .ui.* directories (>60 s old with dead holder and dead .by).
 my $now = time();
-if (opendir(my $sdh, $S)) {
-    for my $e (grep { /\A\.ui\./ } readdir($sdh)) {
-        my $d = "$S/$e";
-        my @ds = lstat($d);
-        next unless @ds && -d _ && !-l _ && ($now - $ds[9]) > 60;
-        my $alive = 0;
-        if (opendir(my $udh, $d)) {
-            for my $sub_e (readdir($udh)) {
-                next if $sub_e eq "." || $sub_e eq "..";
-                my $h = read_line("$d/$sub_e/holder");
-                if ($h =~ /\A\d+\z/ && kill(0, $h)) { $alive = 1; last; }
-            }
-            closedir($udh);
-        }
-        next if $alive;
-        my $by = read_line("$d/.by");
-        next if $by =~ /\A\d+\z/ && kill(0, $by);
-        rm_rf($d);
-    }
-    closedir($sdh);
+for my $e (grep { /\A\.ui\./ } entries($S)) {
+    my $d = "$S/$e";
+    my @ds = lstat($d);
+    next unless @ds && -d _ && !-l _ && ($now - $ds[9]) > 60;
+    next if grep { pid_alive(read_line("$d/$_/holder")) } entries($d);
+    next if pid_alive(read_line("$d/.by"));
+    rm_rf($d);
 }
 
 $ui = mktemp_d("$S/.ui.") // exit 1;
@@ -962,11 +903,8 @@ print "show $p\n";
 
 if (open(my $wfh, "-|", "fux", "wait", $p)) { 1 while <$wfh>; close($wfh); }
 
-my ($what, $a, $b, $rf, $rn, $rw) = ("") x 6;
-if (open(my $rfh, "<", $ans)) {
-    my @al = <$rfh>; close($rfh); s/\r?\n\z// for @al;
-    ($what, $a, $b, $rf, $rn, $rw) = map { $_ // "" } @al[0..5];
-}
+my @al = read_lines($ans);
+my ($what, $a, $b, $rf, $rn, $rw) = map { $_ // "" } @al[0..5];
 # Wait 0.1 s before removing $ui so an in-flight viewer frame does not read a half-gone pane.
 select(undef, undef, undef, 0.1);
 rm_rf($ui); $ui = "";
@@ -975,7 +913,7 @@ sub went_outer {
     my ($kind, $arg1, $arg2) = @_;
     if ($kind eq "ws") { print "workspace $arg1\n"; }
     elsif ($kind eq "tab") {
-        if ($arg1 ne $W) { (my $wn = $arg1) =~ s{\A.*/}{}; print "workspace $wn\n"; }
+        print "workspace " . base_name($arg1) . "\n" if $arg1 ne $W;
         system("$K/.go", "=$arg2", $arg1);
     }
 }
@@ -983,22 +921,14 @@ sub went_outer {
 if ($what eq "ws" || $what eq "tab") {
     went_outer($what, $a, $b);
 } elsif ($what eq "run") {
-    (my $parent = readlink("ctl") // "") =~ s{/[^/]*\z}{};
+    my $parent = parent_dir(readlink("ctl") // "");
     $run = mktemp_d("$parent/.pick.") // exit 1;
     if (ok($rf) && -d "$W/$rf") { $focus = $rf; print "pane $rf\n"; }
     for my $l (qw(session keys ctl)) { my $t = readlink($l); symlink($t, "$run/$l") if defined $t; }
     symlink("$W/$focus", "$run/shown") if $focus ne "";
-    if ($b ne "") {
-        exit 0 unless still($b, $rn);
-        symlink($b, "$run/pane");
-        (my $bw = $b) =~ s{/[^/]*\z}{};
-        symlink($bw, "$run/workspace");
-        if ($bw ne $W) { (my $wn = $bw) =~ s{\A.*/}{}; print "workspace $wn\n"; }
-    } else {
-        my $tw = $rw ne "" ? $rw : $W;
-        symlink($tw, "$run/workspace");
-        if ($tw ne $W) { (my $wn = $tw) =~ s{\A.*/}{}; print "workspace $wn\n"; }
-    }
+    my $tw = $b ne "" ? do { exit 0 unless still($b, $rn); symlink($b, "$run/pane"); parent_dir($b) } : ($rw ne "" ? $rw : $W);
+    symlink($tw, "$run/workspace");
+    print "workspace " . base_name($tw) . "\n" if $tw ne $W;
     chdir($run) or exit 1;
     system($a);
 } elsif ($what eq "newtab" || $what eq "newws") {
