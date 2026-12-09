@@ -487,20 +487,14 @@ fn queries_are_answered_with_nobody_watching() {
 }
 
 #[test]
-fn dec_status_reports_and_decid_answer_as_xterm_does_at_each_level() {
+fn dec_status_reports_and_decid_answer_as_xterm_does() {
     let said = |text: &str| String::from_utf8_lossy(&term(20, 5, text).peek().reply).into_owned();
     let asked = "\x1b[?15n\x1b[?25n\x1b[?26n\x1b[?55n\x1b[?56n\x1b[?62n\x1b[?63;7n\x1b[?75n\x1b[?85n\x1b[15n\x1bZ";
-    // At level 4: no printer, keys unlocked, the keyboard, no locator, no macros, no errors, no sessions; DECID is
-    // a DA; and DEC's own requests asked as ANSI ones are no requests.
-    let level4 = "\x1b[?13n\x1b[?20n\x1b[?27;1;0;0n\x1b[?53n\x1b[?57;0n\x1b[0000*{\x1bP7!~0000\x1b\\\x1b[?70n\x1b[?83n";
-    assert_eq!(said(asked), format!("{level4}\x1b[?62;4;22c"));
-    // Each from its level: at 3 the keyboard's type goes; at 2 its state and the locator's; at 1 all of them.
-    assert_eq!(
-        said(&format!("\x1b[63\"p{asked}")),
-        "\x1b[?13n\x1b[?20n\x1b[?27;1;0n\x1b[?53n\x1b[?57;0n\x1b[?62;4;22c"
-    );
-    assert_eq!(said(&format!("\x1b[62\"p{asked}")), "\x1b[?13n\x1b[?20n\x1b[?27;1n\x1b[?62;4;22c");
-    assert_eq!(said(&format!("\x1b[61\"p{asked}")), "\x1b[?62;4;22c");
+    // No printer, keys unlocked, the keyboard, no locator, no macros, no errors, no sessions; DECID is
+    // a DA; DEC's own requests asked as ANSI ones are no requests; and DECSCL is ignored.
+    let dsr = "\x1b[?13n\x1b[?20n\x1b[?27;1;0;0n\x1b[?53n\x1b[?57;0n\x1b[0000*{\x1bP7!~0000\x1b\\\x1b[?70n\x1b[?83n";
+    assert_eq!(said(asked), format!("{dsr}\x1b[?62;4;22c"));
+    assert_eq!(said(&format!("\x1b[61\"p{asked}")), format!("{dsr}\x1b[?62;4;22c"));
 }
 
 #[test]
@@ -509,10 +503,8 @@ fn xtsave_puts_dec_modes_aside_and_xtrestore_sets_them_back() {
     // Autowrap put aside on, turned off, set back: the third x wraps to the next row.
     let t = term(20, 5, "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[1;19Hxxx");
     assert!(t.shown().cell_at(1, 0).is_some_and(|cell| cell.text == "x"));
-    // DECSCNM is kept: told by DECRQM, through a soft reset (as xterm, which clears it on RIS alone), and put aside.
-    let reverse = "\x1b[?5h\x1b[!p\x1b[?5$p\x1b[?5s\x1b[?5l\x1b[?5$p\x1b[?5r\x1b[?5$p";
-    assert_eq!(said(reverse), "\x1b[?5;1$y\x1b[?5;2$y\x1b[?5;1$y");
-    assert_eq!(said("\x1b[?5h\x1bc\x1b[?5$p"), "\x1b[?5;2$y");
+    // DECSCNM (mode 5) is not implemented and honestly reports 0 (not recognized).
+    assert_eq!(said("\x1b[?5h\x1b[?5$p"), "\x1b[?5;0$y");
     // The mouse modes share a place that keeps which reports: 1000 put aside under 1002 brings back 1002.
     assert_eq!(said("\x1b[?1002h\x1b[?1000s\x1b[?1002l\x1b[?1003r\x1b[?1002$p"), "\x1b[?1002;1$y");
     // So do the screens' three: one comes back as it was left, not cleared.
@@ -2647,16 +2639,11 @@ fn left_and_right_margins_require_declrmm_and_reset_on_disable_soft_reset_and_re
     t.resize(8, 4, None);
     assert_eq!(t.h_margins(), (0, 7));
     assert!(t.lines().2, "every wide character has both halves after resize");
-    // Pending wrap at a former interior right margin is kept across ?69l and DECSTR (level 4),
-    // but dropped on DECSCL below level 4 (departure from xterm ReallyReset) and on resize.
+    // Pending wrap at a former interior right margin is kept across ?69l and DECSTR, and dropped on resize.
     let w = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[?69lX");
     assert_eq!((w.shown().cell_at(0, 6).unwrap().text, w.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
     let d = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[!pY");
     assert_eq!((d.shown().cell_at(0, 6).unwrap().text, d.shown().cell_at(1, 0).unwrap().text), ("A", "Y"));
-    let l3 = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;7HA\x1b[63\"pX");
-    assert_eq!((l3.shown().cell_at(0, 6).unwrap().text, l3.shown().cell_at(1, 0).unwrap().text), ("X", " "));
-    let l3e = term(10, 4, "\x1b[1;10HA\x1b[63\"pX");
-    assert_eq!((l3e.shown().cell_at(0, 9).unwrap().text, l3e.shown().cell_at(1, 0).unwrap().text), ("A", "X"));
     for (cols, rows) in [(10, 5), (12, 4)] {
         let mut r = term(10, 4, "\x1b[?69h\x1b[3;7s\x1b[1;3Habcde\x1b7");
         r.resize(cols, rows, None);
@@ -2788,10 +2775,9 @@ fn a_rectangle_cutting_a_wide_character_leaves_no_half_and_a_copy_carries_text_l
         |pen: &str| term(2, 1, &format!("\x1b[41mab\x1b[m{pen}\x1b[1;1;1;1$z")).shown().cell_at(0, 0).unwrap().style;
     assert_eq!(erased("\x1b[1m"), Style { bg: crate::Color::Indexed(1), flags: BOLD, ..Style::default() });
     assert_eq!(erased("\x1b[32m"), Style { fg: crate::Color::Indexed(2), ..Style::default() });
-    // A copied half joins no other glyph's; DECFRA draws lines through GL; below level 4 none is known.
+    // A copied half joins no other glyph's; DECFRA draws lines through GL.
     assert_eq!(term(4, 1, "界日\x1b[1;2;1;2;1;1;4;1$v").plain(), "界\n");
     assert_eq!(term(4, 1, "abcd\x1b(0\x1b[113;1;1;1;2$x").plain(), "──cd\n");
-    assert_eq!(term(4, 1, "abcd\x1b[63\"p\x1b[88;1;1;1;4$x\x1b[1;1;1;4$z").plain(), "abcd\n");
 }
 
 #[test]
