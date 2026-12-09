@@ -413,21 +413,37 @@ impl Row {
         self.text = text;
     }
 
-    /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
-    /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
-    /// says what has).
-    pub(crate) fn put(&mut self, col: usize, text: &str, wide: bool, (style, link): (Style, u16)) -> bool {
+    /// Blanks a wide character's other half parted on either side of `span` (util.c:1571, 2255).
+    pub(crate) fn damage_wide(&mut self, span: Range<usize>, blank: Cell) {
+        let right = self.cells.get(span.end).is_some_and(Cell::is_tail);
+        let fill = if span.end + usize::from(right) < self.len() { blank.drawn() } else { blank };
+        if span.start > 0 && self.cells.get(span.start).is_some_and(Cell::is_tail) {
+            self.fill(span.start - 1..span.start, fill);
+        }
+        if right {
+            self.fill(span.end..span.end + 1, fill);
+        }
+    }
+
+    fn write_text(&mut self, col: usize, text: Text, wide: bool, (style, link): (Style, u16)) -> bool {
         let end = col + 1 + usize::from(wide);
         if end > self.len() {
             return false;
         }
-        let Some(text) = self.keep(col, text) else { return false };
         let Some(cells) = self.slice_mut(col..end) else { return false };
         cells.fill(Cell { glyph: Glyph::WideTail, style, link });
         if let Some(lead) = cells.first_mut() {
             lead.glyph = if wide { Glyph::Wide(text) } else { Glyph::Narrow(text) };
         }
         true
+    }
+
+    /// Writes the character `text` in `style` and link `link` at `col`, and its second column after it if it is
+    /// `wide`: false, and nothing changed, if it has no room for that or for its text (`kept`
+    /// says what has).
+    pub(crate) fn put(&mut self, col: usize, text: &str, wide: bool, pen: (Style, u16)) -> bool {
+        col + 1 + usize::from(wide) <= self.len()
+            && self.keep(col, text).is_some_and(|text| self.write_text(col, text, wide, pen))
     }
 
     /// Writes printable ASCII `bytes` in `style` and `link` starting at `col` if they fit within row width.
@@ -454,32 +470,8 @@ impl Row {
     }
 
     /// Writes a single pre-encoded UTF-8 character (`bytes`) at `col` without re-decoding or cluster table work.
-    pub(crate) fn put_char(&mut self, col: usize, bytes: [u8; 4], wide: bool, (style, link): (Style, u16)) {
-        let end = col + 1 + usize::from(wide);
-        if end > self.len() {
-            return;
-        }
-        let lead = Cell {
-            glyph: if wide { Glyph::Wide(Text::Char(bytes)) } else { Glyph::Narrow(Text::Char(bytes)) },
-            style,
-            link,
-        };
-        if col >= self.cells.len() {
-            if col > self.cells.len() {
-                self.cells.resize(col, Cell::DEFAULT);
-            }
-            self.cells.push(lead);
-            if wide {
-                self.cells.push(Cell { glyph: Glyph::WideTail, style, link });
-            }
-        } else if let Some(cells) = self.slice_mut(col..end) {
-            if let Some(first) = cells.first_mut() {
-                *first = lead;
-            }
-            if wide && let Some(second) = cells.get_mut(1) {
-                *second = Cell { glyph: Glyph::WideTail, style, link };
-            }
-        }
+    pub(crate) fn put_char(&mut self, col: usize, bytes: [u8; 4], wide: bool, pen: (Style, u16)) {
+        self.write_text(col, Text::Char(bytes), wide, pen);
     }
 
     /// Clears link ids on all stored cells in this row.

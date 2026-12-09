@@ -625,7 +625,7 @@ impl Modes {
 
 /// A control sequence (CSI) as far as it has been read: each one starts as a new one of these.
 #[derive(Default)]
-struct Csi {
+pub(crate) struct Csi {
     /// Its numbers, each with whether a `:` came before it; the number being read, and whether a `:` came before that.
     params: [(u16, bool); 32],
     len: u8,
@@ -638,29 +638,76 @@ struct Csi {
     /// One of the sequence's numbers was too large to keep.
     huge: bool,
     /// It is malformed or has more parameters than are kept: it will be ignored.
-    too_long: bool,
+    pub(crate) too_long: bool,
 }
 
 impl Csi {
-    fn params(&self) -> &[(u16, bool)] {
+    pub(crate) fn params(&self) -> &[(u16, bool)] {
         self.params.get(..usize::from(self.len)).unwrap_or(&self.params)
     }
 
     /// Resets scalar fields without zeroing the 128-byte `params` array (only `0..len` is ever read).
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         (self.len, self.param, self.sub, self.private, self.inter, self.bare, self.huge, self.too_long) =
             Default::default();
     }
+
+    /// Consumes one CSI byte (`0x20..=0x7e`), returning the final byte once the sequence ends.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, byte: u8) -> Option<u8> {
+        match byte {
+            // After an intermediate byte only the last byte may come: anything else spoils the sequence.
+            b'0'..=b'?' if self.inter != 0 => self.too_long = true,
+            b'0'..=b'9' => {
+                // (A number past what is kept is the largest kept, and remembered as too large.)
+                let more = u32::from(self.param.unwrap_or(0)) * 10 + u32::from(byte - b'0');
+                self.huge |= more > u32::from(u16::MAX);
+                self.param = Some(u16::try_from(more).unwrap_or(u16::MAX));
+            }
+            b';' | b':' | 0x40..=0x7e => {
+                // More parameters than are kept: the whole sequence is ignored, and said so.
+                self.too_long |= self.len >= 32;
+                if !self.too_long {
+                    // (A first number that was not given is 0 here; one sequence tells them apart.)
+                    if self.len == 0 {
+                        self.bare = self.param.is_none();
+                    }
+                    if let Some(slot) = self.params.get_mut(usize::from(self.len)) {
+                        *slot = (self.param.unwrap_or(0), self.sub);
+                        self.len += 1;
+                    }
+                }
+                (self.param, self.sub) = (None, byte == b':');
+                if byte >= 0x40 {
+                    return Some(byte);
+                }
+            }
+            // `?` and its like count only before the parameters; elsewhere the sequence means nothing.
+            b'<'..=b'?' if self.len == 0 && self.param.is_none() && self.private == 0 => self.private = byte,
+            b'<'..=b'?' => self.too_long = true,
+            // (Two intermediate bytes are no sequence that is known: it is ignored, as in xterm.)
+            0x20..=0x2f => (self.inter, self.too_long) = (byte, self.too_long || self.inter != 0),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Escape and CSI parser states that share C0-control and CAN/SUB/ESC/DEL handling.
+enum Esc {
+    Escape,
+    /// With the byte that came after ESC.
+    Inter(u8),
+    Csi,
 }
 
 #[derive(Default)]
 enum State {
     #[default]
     Ground,
-    Escape,
-    /// With the byte that came after ESC.
-    EscapeInter(u8),
-    Csi,
+    /// The bytes read so far of a multi-byte UTF-8 character (`len` in `1..4`).
+    Utf8([u8; 4], u8),
+    Esc(Esc),
     /// A string (OSC, DCS, APC, SOS, PM), kept in `bytes` up to its ST (or, for OSC alone, a BEL):
     /// `holed` if a control byte was dropped inside it; `esc` after an ESC seen inside it.
     Str {
@@ -826,8 +873,6 @@ pub struct Term {
     tail: Tail,
     state: State,
     csi: Csi,
-    /// The bytes read so far of a character of more than one.
-    utf8: ([u8; 4], u8),
     out: Out,
     next_picture: u32,
     /// The title now, and the titles a program put aside to bring back (`CSI 22 t`, `CSI 23 t`), at most 8
@@ -978,7 +1023,6 @@ impl Term {
             tail: Tail::default(),
             state: State::Ground,
             csi: Csi::default(),
-            utf8: ([0; 4], 0),
             out: Out::default(),
             next_picture: 1,
             title: String::new(),
@@ -1704,7 +1748,9 @@ impl Term {
             let goes_on = wrapped || (col == 0 && self.screen.row_wraps(row));
             let was = self.screen.buffer().grid.get(row).and_then(|cells| cells.take(col, &mut self.under));
             under = was.filter(|was| !was.is_tail() && !self.insert).unwrap_or(under);
-            self.damage_wide(row, col, col + cells, blank);
+            if let Some(r) = self.grid().get_mut(row) {
+                r.damage_wide(col..col + cells, blank);
+            }
             self.grid().put(row, col, text, wide, pen);
             self.uncover(row..row + 1, col, col + cells);
             if col == 0 {
@@ -1719,20 +1765,6 @@ impl Term {
             self.screen.cursor.col = edge - 1;
             // The wrap waits even while wrapping is off, as in xterm: turned on again, it is done.
             self.screen.cursor.wrap = true;
-        }
-    }
-
-    /// Blanks a wide character's other half parted on either side of `col..end` (util.c:1571, 2255).
-    fn damage_wide(&mut self, row: usize, col: usize, end: usize, blank: Cell) {
-        let cols = self.screen.cols();
-        let half = |screen: &Screen, c: usize| screen.cell(row, c).is_some_and(Cell::is_tail);
-        let right = half(&self.screen, end);
-        let fill = if end + usize::from(right) < cols { blank.drawn() } else { blank };
-        if col > 0 && half(&self.screen, col) {
-            self.grid().fill(row, col - 1..col, fill);
-        }
-        if right {
-            self.grid().fill(row, end..end + 1, fill);
         }
     }
 
@@ -1999,8 +2031,29 @@ impl Term {
         let fast = !self.bytewise;
         #[cfg(not(test))]
         let fast = true;
-        while let Some((&byte, tail)) = rest.split_first() {
-            if fast && matches!(self.state, State::Ground) && self.utf8.1 == 0 {
+        while !rest.is_empty() {
+            if fast && matches!(self.state, State::Esc(Esc::Csi)) {
+                let (mut done, mut i) = (None, 0);
+                while let Some(&b) = rest.get(i).filter(|b| (0x20..=0x7e).contains(*b)) {
+                    i += 1;
+                    done = self.csi.push(b);
+                    if done.is_some() {
+                        break;
+                    }
+                }
+                self.screen.links.wait = self.screen.links.wait.saturating_sub(i);
+                rest = rest.get(i..).unwrap_or_default();
+                if let Some(last) = done {
+                    self.state = State::Ground;
+                    self.finish_csi(last);
+                    continue;
+                }
+                if rest.is_empty() {
+                    continue;
+                }
+            }
+            let Some((&byte, tail)) = rest.split_first() else { break };
+            if fast && matches!(self.state, State::Ground) {
                 if matches!(byte, b' '..=b'~')
                     && !self.cluster.as_ref().is_some_and(|last| {
                         last.joiner.joins_ascii()
@@ -2045,9 +2098,11 @@ impl Term {
                 }
                 if byte == 0x1b
                     && let Some((&b'[', body)) = tail.split_first()
-                    && let Some(used) = self.feed_csi(body)
                 {
-                    rest = body.get(used..).unwrap_or_default();
+                    self.csi.reset();
+                    self.state = State::Esc(Esc::Csi);
+                    self.screen.links.wait = self.screen.links.wait.saturating_sub(2);
+                    rest = body;
                     continue;
                 }
                 if matches!(byte, 0xc2..=0xf4)
@@ -2063,65 +2118,6 @@ impl Term {
             rest = tail;
         }
         self.settle();
-    }
-
-    /// Parses and dispatches a complete CSI sequence from `body` (bytes after `ESC [`), returning
-    /// bytes consumed from `body`, or `None` if incomplete or interrupted by a control byte.
-    fn feed_csi(&mut self, body: &[u8]) -> Option<usize> {
-        let (mut len, mut val, mut has, mut sub) = (0usize, 0u32, false, false);
-        let (mut private, mut inter, mut bare, mut huge, mut too_long) = (0u8, 0u8, false, false, false);
-        for (i, &b) in body.iter().enumerate() {
-            match b {
-                b'0'..=b'9' if inter == 0 => {
-                    val = val.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-                    huge |= val > u32::from(u16::MAX);
-                    val = val.min(u32::from(u16::MAX));
-                    has = true;
-                }
-                b';' | b':' => {
-                    too_long |= inter != 0 || len >= 32;
-                    if !too_long {
-                        if len == 0 {
-                            bare = !has;
-                        }
-                        if let Some(slot) = self.csi.params.get_mut(len) {
-                            *slot = (if has { u16::try_from(val).unwrap_or(u16::MAX) } else { 0 }, sub);
-                            len += 1;
-                        }
-                    }
-                    (val, has, sub) = (0, false, b == b':');
-                }
-                0x40..=0x7e => {
-                    self.screen.links.wait = self.screen.links.wait.saturating_sub(i + 3);
-                    too_long |= len >= 32;
-                    if !too_long {
-                        if len == 0 {
-                            bare = !has;
-                        }
-                        if let Some(slot) = self.csi.params.get_mut(len) {
-                            *slot = (if has { u16::try_from(val).unwrap_or(u16::MAX) } else { 0 }, sub);
-                            len += 1;
-                        }
-                    }
-                    if too_long {
-                        self.refuse("a control sequence that was malformed or had more than 32 parameters was ignored");
-                    } else if private == 0 && inter == 0 && b == b'm' {
-                        self.interrupt();
-                        apply_sgr(&mut self.screen.cursor.style, self.csi.params.get(..len).unwrap_or_default());
-                    } else {
-                        (self.csi.len, self.csi.private, self.csi.inter, self.csi.bare, self.csi.huge) =
-                            (byte(len), private, inter, bare, huge);
-                        self.dispatch(b);
-                    }
-                    return Some(i + 1);
-                }
-                b'<'..=b'?' if inter == 0 && len == 0 && !has && private == 0 => private = b,
-                b'<'..=b'?' | b'0'..=b'9' => too_long = true,
-                0x20..=0x2f => (inter, too_long) = (b, too_long || inter != 0),
-                _ => return None,
-            }
-        }
-        None
     }
 
     /// Prints a run of valid UTF-8 and printable ASCII characters directly into the current row,
@@ -2283,18 +2279,29 @@ impl Term {
     }
 
     fn byte(&mut self, byte: u8) {
-        if matches!(self.state, State::Ground) {
-            return self.ground(byte);
-        }
-        if matches!(self.state, State::Str { .. }) {
-            let State::Str { mut bytes, mut holed, esc } = core::mem::replace(&mut self.state, State::Ground) else {
-                return;
-            };
-            match (esc, byte) {
+        match core::mem::take(&mut self.state) {
+            State::Ground => self.ground(byte),
+            State::Utf8(mut buf, len) => {
+                if byte & 0xc0 == 0x80 {
+                    if let Some(slot) = buf.get_mut(usize::from(len)) {
+                        *slot = byte;
+                    }
+                    let len = len + 1;
+                    if usize::from(len) == buf[0].leading_ones() as usize {
+                        self.print_utf8(buf.get(..usize::from(len)).unwrap_or_default());
+                    } else {
+                        self.state = State::Utf8(buf, len);
+                    }
+                } else {
+                    self.print('\u{fffd}');
+                    self.ground(byte);
+                }
+            }
+            State::Str { mut bytes, mut holed, esc } => match (esc, byte) {
                 (true, b'\\') => self.end_string(&bytes, holed, Some("\x1b\\")),
                 (true, _) => {
                     self.end_string(&bytes, holed, None);
-                    self.state = State::Escape;
+                    self.state = State::Esc(Esc::Escape);
                     self.byte(byte);
                 }
                 (false, 0x1b) => self.state = State::Str { bytes, holed, esc: true },
@@ -2319,49 +2326,34 @@ impl Term {
                     }
                     self.state = State::Str { bytes, holed, esc: false };
                 }
-            }
-            return;
-        }
-        match byte {
-            0x1b => self.state = State::Escape,
-            0x18 | 0x1a => {
-                self.state = State::Ground;
-                self.interrupt();
-            }
-            0x00..=0x1f => self.control(byte),
-            0x7f => {}
-            _ => match self.state {
-                State::Escape => self.escape(byte),
-                State::EscapeInter(first) => self.escape_inter(first, byte),
-                State::Csi => self.csi(byte),
-                State::Ground | State::Str { .. } => {}
+            },
+            State::Esc(esc) => match byte {
+                0x1b => self.state = State::Esc(Esc::Escape),
+                0x18 | 0x1a => _ = self.interrupt(),
+                0x00..=0x1f => {
+                    self.state = State::Esc(esc);
+                    self.control(byte);
+                }
+                0x7f => self.state = State::Esc(esc),
+                _ => match esc {
+                    Esc::Escape => self.escape(byte),
+                    Esc::Inter(first) => self.escape_inter(first, byte),
+                    Esc::Csi if (0x20..=0x7e).contains(&byte) => match self.csi.push(byte) {
+                        Some(last) => self.finish_csi(last),
+                        None => self.state = State::Esc(Esc::Csi),
+                    },
+                    Esc::Csi => {}
+                },
             },
         }
     }
 
     fn ground(&mut self, byte: u8) {
-        if self.utf8.1 > 0 {
-            let first = self.utf8.0[0];
-            if byte & 0xc0 == 0x80 {
-                let len = usize::from(self.utf8.1);
-                if let Some(slot) = self.utf8.0.get_mut(len) {
-                    *slot = byte;
-                    self.utf8.1 += 1;
-                }
-                if usize::from(self.utf8.1) == first.leading_ones() as usize {
-                    let (buf, len) = core::mem::take(&mut self.utf8);
-                    self.print_utf8(buf.get(..usize::from(len)).unwrap_or_default());
-                }
-                return;
-            }
-            self.utf8.1 = 0;
-            self.print('\u{fffd}');
-        }
         match byte {
-            0x1b => self.state = State::Escape,
+            0x1b => self.state = State::Esc(Esc::Escape),
             0x00..=0x1f => self.control(byte),
             0x20..=0x7e => self.print(char::from(byte)),
-            0xc2..=0xf4 => self.utf8 = ([byte, 0, 0, 0], 1),
+            0xc2..=0xf4 => self.state = State::Utf8([byte, 0, 0, 0], 1),
             0x7f => {}
             _ => self.print('\u{fffd}'),
         }
@@ -2429,17 +2421,16 @@ impl Term {
     }
 
     fn escape(&mut self, byte: u8) {
-        self.state = State::Ground;
         if byte != b'[' {
             self.interrupt();
         }
         match byte {
             b'[' => {
                 self.csi.reset();
-                self.state = State::Csi;
+                self.state = State::Esc(Esc::Csi);
             }
             b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Str { bytes: vec![byte], holed: false, esc: false },
-            0x20..=0x2f => self.state = State::EscapeInter(byte),
+            0x20..=0x2f => self.state = State::Esc(Esc::Inter(byte)),
             b'6' | b'9' => self.index_column(byte == b'9'),
             b'7' => self.save_cursor(),
             b'8' => self.restore_cursor(),
@@ -2489,9 +2480,8 @@ impl Term {
     fn escape_inter(&mut self, first: u8, byte: u8) {
         if (0x20..=0x2f).contains(&byte) {
             // (A second one: of `ESC #` nothing is known with two, as in xterm. A set of characters may have two.)
-            return self.state = State::EscapeInter(if first == b'#' { 0 } else { first });
+            return self.state = State::Esc(Esc::Inter(if first == b'#' { 0 } else { first }));
         }
-        self.state = State::Ground;
         match (first, byte) {
             (b'(' | b')', _) => {
                 if let Some(set) = self.screen.cursor.graphics.get_mut(usize::from(first == b')')) {
@@ -2736,46 +2726,14 @@ impl Term {
         }
     }
 
-    fn csi(&mut self, byte: u8) {
-        match byte {
-            // After an intermediate byte only the last byte may come: anything else spoils the sequence.
-            b'0'..=b'?' if self.csi.inter != 0 => self.csi.too_long = true,
-            b'0'..=b'9' => {
-                // (A number past what is kept is the largest kept, and remembered as too large.)
-                let more = u32::from(self.csi.param.unwrap_or(0)) * 10 + u32::from(byte - b'0');
-                self.csi.huge |= more > u32::from(u16::MAX);
-                self.csi.param = Some(u16::try_from(more).unwrap_or(u16::MAX));
-            }
-            b';' | b':' | 0x40..=0x7e => {
-                // More parameters than are kept: the whole sequence is ignored, and said so.
-                self.csi.too_long |= self.csi.len >= 32;
-                if !self.csi.too_long {
-                    // (A first number that was not given is 0 here; one sequence tells them apart.)
-                    self.csi.bare = if self.csi.len == 0 { self.csi.param.is_none() } else { self.csi.bare };
-                    if let Some(slot) = self.csi.params.get_mut(usize::from(self.csi.len)) {
-                        *slot = (self.csi.param.unwrap_or(0), self.csi.sub);
-                        self.csi.len += 1;
-                    }
-                }
-                self.csi.param = None;
-                self.csi.sub = byte == b':';
-                if byte >= 0x40 {
-                    self.state = State::Ground;
-                    if self.csi.too_long {
-                        self.refuse("a control sequence that was malformed or had more than 32 parameters was ignored");
-                    } else {
-                        self.dispatch(byte);
-                    }
-                }
-            }
-            // `?` and its like count only before the parameters; elsewhere the sequence means nothing.
-            b'<'..=b'?' if self.csi.len == 0 && self.csi.param.is_none() && self.csi.private == 0 => {
-                self.csi.private = byte
-            }
-            b'<'..=b'?' => self.csi.too_long = true,
-            // (Two intermediate bytes are no sequence that is known: it is ignored, as in xterm.)
-            0x20..=0x2f => (self.csi.inter, self.csi.too_long) = (byte, self.csi.too_long || self.csi.inter != 0),
-            _ => self.state = State::Ground,
+    fn finish_csi(&mut self, last: u8) {
+        if self.csi.too_long {
+            self.refuse("a control sequence that was malformed or had more than 32 parameters was ignored");
+        } else if self.csi.private == 0 && self.csi.inter == 0 && last == b'm' {
+            self.interrupt();
+            apply_sgr(&mut self.screen.cursor.style, self.csi.params());
+        } else {
+            self.dispatch(last);
         }
     }
 
@@ -2910,7 +2868,6 @@ impl Term {
                     on.into_iter().for_each(|on| self.private_mode(mode, on));
                 }
             }
-            (0, 0, b'm') => self.sgr(),
             (0, 0, b'n') => match self.arg(0, 0) {
                 5 => self.respond("\x1b[0n"),
                 6 => self.report_cursor(false),
@@ -3254,10 +3211,6 @@ impl Term {
             _ => {}
         }
     }
-
-    fn sgr(&mut self) {
-        apply_sgr(&mut self.screen.cursor.style, self.csi.params());
-    }
 }
 
 /// Applies parsed SGR parameters (with `:` sub-parameter flags) to `style`.
@@ -3469,23 +3422,8 @@ fn reflow<'a>(
 
 /// Decodes one valid non-ASCII UTF-8 scalar value from the start of `bytes` (RFC 3629).
 fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
-    match bytes {
-        [b0 @ 0xc2..=0xdf, b1, ..] if b1 & 0xc0 == 0x80 => {
-            char::from_u32((u32::from(b0 & 0x1f) << 6) | u32::from(b1 & 0x3f)).map(|c| (c, 2))
-        }
-        [b0 @ 0xe0..=0xef, b1, b2, ..] if (b1 & 0xc0 == 0x80) && (b2 & 0xc0 == 0x80) => {
-            let cp = (u32::from(b0 & 0x0f) << 12) | (u32::from(b1 & 0x3f) << 6) | u32::from(b2 & 0x3f);
-            (cp >= 0x800).then(|| char::from_u32(cp)).flatten().map(|c| (c, 3))
-        }
-        [b0 @ 0xf0..=0xf4, b1, b2, b3, ..] if (b1 & 0xc0 == 0x80) && (b2 & 0xc0 == 0x80) && (b3 & 0xc0 == 0x80) => {
-            let cp = (u32::from(b0 & 0x07) << 18)
-                | (u32::from(b1 & 0x3f) << 12)
-                | (u32::from(b2 & 0x3f) << 6)
-                | u32::from(b3 & 0x3f);
-            (cp >= 0x10000).then(|| char::from_u32(cp)).flatten().map(|c| (c, 4))
-        }
-        _ => None,
-    }
+    let len = usize::try_from(bytes.first()?.leading_ones()).ok().filter(|n| (2..=4).contains(n))?;
+    Some((core::str::from_utf8(bytes.get(..len)?).ok()?.chars().next()?, len))
 }
 
 /// Captures the overwritten cell at `take_col` and repairs any wide characters cut at `span`
@@ -3502,14 +3440,7 @@ fn overwrite_row(
         return Cell::DEFAULT;
     }
     let was = row.take(take_col, under);
-    let right = row.cells().get(span.end).is_some_and(Cell::is_tail);
-    let fill = if span.end + usize::from(right) < row.len() { blank.drawn() } else { blank };
-    if span.start > 0 && row.cells().get(span.start).is_some_and(Cell::is_tail) {
-        row.fill(span.start - 1..span.start, fill);
-    }
-    if right {
-        row.fill(span.end..span.end + 1, fill);
-    }
+    row.damage_wide(span, blank);
     was.filter(|was| !was.is_tail()).unwrap_or(blank)
 }
 

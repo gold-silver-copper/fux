@@ -8,8 +8,8 @@ use crate::Screen;
 use crate::grid::{CLUSTER_MAX, Cell, Grid, Row, append_char};
 use crate::width::{Joiner, width};
 use crate::{
-    CellPx, CellRef, Color, Colours, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, Picture, SIZE_MAX,
-    Slot, Style, Term, URI_MAX, Which, apply_sgr, ascii_run, colour, with_next,
+    CellPx, CellRef, Color, Colours, Csi, CursorShape, Links, Mark, MarkKind, Modes, MouseMode, Palette, Picture,
+    SIZE_MAX, Slot, Style, Term, URI_MAX, Which, apply_sgr, ascii_run, colour, with_next,
 };
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::{self, Write as _};
@@ -118,36 +118,23 @@ fn read_rows(styled: &str, cols: usize) -> (Vec<Row>, Links) {
 }
 
 /// Parses an SGR sequence starting right after `\x1b[`, returning bytes consumed (including `m`) if valid.
-fn parse_sgr_from(sgr: &str, style: &mut Style, params: &mut [(u16, bool); 32]) -> Option<usize> {
-    let (mut len, mut val, mut sub) = (0usize, 0u16, false);
-    for (i, b) in sgr.bytes().enumerate() {
-        match b {
-            b'0'..=b'9' => val = val.saturating_mul(10).saturating_add(u16::from(b - b'0')),
-            b';' | b':' => {
-                if let Some(slot) = params.get_mut(len) {
-                    *slot = (val, sub);
-                }
-                (len, val, sub) = (len + 1, 0, b == b':');
-            }
-            b'm' => {
-                if len < 32
-                    && let Some(slot) = params.get_mut(len)
-                {
-                    *slot = (val, sub);
-                    apply_sgr(style, params.get(..len + 1).unwrap_or_default());
-                }
-                return Some(i + 1);
-            }
-            _ => return None,
-        }
+fn parse_sgr_from(sgr: &str, style: &mut Style, csi: &mut Csi) -> Option<usize> {
+    let body = sgr.bytes().take_while(|b| matches!(b, b'0'..=b'9' | b';' | b':')).count();
+    if sgr.as_bytes().get(body) != Some(&b'm') {
+        return None;
     }
-    None
+    csi.reset();
+    sgr.as_bytes().get(..=body)?.iter().for_each(|&b| _ = csi.push(b));
+    if !csi.too_long {
+        apply_sgr(style, csi.params());
+    }
+    Some(body + 1)
 }
 
 /// Decodes one line of `screen.styled` directly into a `Row`, validating canonical OSC 8 links in the same pass.
 fn decode_row(mut rest: &str, cols: usize, zero_cols: bool, links: &mut Links) -> Row {
     let mut row = Row::default().end(cols, Cell::DEFAULT, false, false);
-    let mut params = [(0u16, false); 32];
+    let mut csi = Csi::default();
     let (mut col, mut style, mut link, mut joiner, mut last_col) =
         (0usize, Style::DEFAULT, 0u16, Joiner::default(), None);
     let (mut open, mut canonical, mut markup, mut previous, mut has_text) = (false, true, 0usize, "", false);
@@ -168,7 +155,7 @@ fn decode_row(mut rest: &str, cols: usize, zero_cols: bool, links: &mut Links) -
         }
         if b0 == 0x1b {
             if let Some(sgr) = rest.strip_prefix("\x1b[")
-                && let Some(used) = parse_sgr_from(sgr, &mut style, &mut params)
+                && let Some(used) = parse_sgr_from(sgr, &mut style, &mut csi)
             {
                 rest = sgr.get(used..).unwrap_or_default();
                 continue;
