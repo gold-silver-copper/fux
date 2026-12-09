@@ -228,15 +228,15 @@ tmux 3.7c): the median of each (least to most).
 
 | | fux | tmux |
 |---|---|---|
-| `seq 1 2000000`, until its end is on the screen | 1.09 s (1.08 to 1.12) | 1.07 s (1.04 to 1.46) |
-| A key until its echo, typed slowly (50 to 90 ms apart) | 0.75 ms (0.64 to 0.85) | 0.27 ms (0.13 to 0.56) |
-| A key until its echo, typed fast (10 ms apart) | 0.73 ms (0.64 to 0.82) | 0.23 ms (0.07 to 1.70) |
-| At rest: the viewer (tmux: the client) | 0.06% of a core (0.06 to 0.07) | 0% |
-| At rest: the holder (tmux: the server) | 0.0007% of a core | 0% (0 to 0.02) |
-| All 200x60 cells repainted: frames the program wrote | 703 a second (702 to 705) | 674 a second (664 to 675) |
-| Meanwhile: the viewer (tmux: the client) | 3.5% of a core (3.5 to 3.5) | 0% |
-| Meanwhile: the holder (tmux: the server) | 12.5% of a core (12.5 to 12.6) | 98.3% (97.1 to 98.5) |
-| Read at 100 KiB a second: a key until the program reads it | 0.16 ms (0.11 to 0.21) | 0.15 ms (0.12 to 0.24) |
+| `seq 1 2000000`, until its end is on the screen | 0.84 s (0.84 to 0.84) | 1.03 s (1.02 to 1.09) |
+| A key until its echo, typed slowly (50 to 90 ms apart) | 0.78 ms (0.73 to 0.95) | 0.24 ms (0.17 to 0.44) |
+| A key until its echo, typed fast (10 ms apart) | 0.69 ms (0.65 to 0.87) | 0.22 ms (0.14 to 0.30) |
+| At rest: the viewer (tmux: the client) | 0.06% of a core (0.06 to 0.06) | 0% |
+| At rest: the holder (tmux: the server) | 0.0006% of a core | 0% (0 to 0.02) |
+| All 200x60 cells repainted: frames the program wrote | 716 a second (716 to 716) | 698 a second (689 to 700) |
+| Meanwhile: the viewer (tmux: the client) | 3.2% of a core (3.2 to 3.2) | 0% |
+| Meanwhile: the holder (tmux: the server) | 12.7% of a core (12.7 to 12.8) | 99.8% (98.5 to 99.8) |
+| Read at 100 KiB a second: a key until the program reads it | 0.18 ms (0.13 to 0.21) | 0.15 ms (0.13 to 0.20) |
 
 (CPU is the time the scheduler says all of a process's threads ran, from `/proc/PID/task/*/schedstat`,
 or `ps` where there is none. tmux's server writes to the terminal itself, so its client does nothing;
