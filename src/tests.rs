@@ -745,6 +745,110 @@ fn no_default_script_names_a_variable_right_before_a_character_that_is_not_ascii
     }
 }
 
+#[test]
+fn pure_notice_and_mouse_encoders_and_regular_file_edge_tracking() {
+    use crate::term::{Modes, MouseMode};
+    use crate::view::{Own, Seen, changed_file, mouse_escape, notice_escape};
+    // Notice encoding: bell alone, OSC 9 with control stripping, and 200-char cap.
+    assert_eq!(notice_escape("p", b"1\n"), "\x07");
+    assert_eq!(notice_escape("p", b"2 hi\x07!\nignored"), "\x1b]9;p: hi!\x1b\\");
+    let long = format!("3 {}\n", "a".repeat(250));
+    assert_eq!(notice_escape("p", long.as_bytes()), format!("\x1b]9;p: {}\x1b\\", "a".repeat(200)));
+
+    // Mouse encoding across Off, X10, SGR, and legacy X11 (release button 3 + coord > 223 => 0).
+    let off = Modes::default();
+    assert_eq!(mouse_escape(off, 0, 1, 1, false), None);
+    let x10 = Modes { mouse: MouseMode::X10, ..off };
+    assert_eq!(mouse_escape(x10, 0, 1, 1, false), Some(vec![0x1b, b'[', b'M', 32, 33, 33]));
+    assert_eq!(mouse_escape(x10, 0, 1, 1, true), None);
+    assert_eq!(mouse_escape(x10, 32, 1, 1, false), None);
+    let sgr = Modes { mouse: MouseMode::Button, mouse_sgr: true, ..off };
+    assert_eq!(mouse_escape(sgr, 0, 10, 20, true), Some(b"\x1b[<0;10;20m".to_vec()));
+    let legacy = Modes { mouse: MouseMode::Button, ..off };
+    assert_eq!(mouse_escape(legacy, 4, 224, 5, true), Some(vec![0x1b, b'[', b'M', (3 | 4) + 32, 0, 37]));
+
+    // Edge-triggered regular file tracking: primes on Never, fires once on change, refuses symlinks.
+    let base = crate::var("TMPDIR").or_else(|| Some(std::path::PathBuf::from(env!("OUT_DIR"))).filter(|p| p.is_dir()));
+    let dir = Own(crate::unique(&base.unwrap_or_else(std::env::temp_dir), "fux-edge-").unwrap());
+    let file = dir.0.join("clipboard");
+    let secret = dir.0.join("secret");
+    std::fs::write(&secret, "secret").unwrap();
+    crate::replace(&file, b"first").unwrap();
+    let stamp_of = |p: &std::path::Path| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).map(crate::stamp);
+    let mut seen = Seen::Never;
+    assert_eq!(changed_file(&mut seen, &file, stamp_of(&file), 64), None);
+    assert_eq!(changed_file(&mut seen, &file, stamp_of(&file), 64), None);
+    crate::replace(&file, b"second").unwrap();
+    assert_eq!(changed_file(&mut seen, &file, stamp_of(&file), 64), Some(b"second".to_vec()));
+    assert_eq!(changed_file(&mut seen, &file, stamp_of(&file), 64), None);
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&secret, &file).unwrap();
+    assert_eq!(changed_file(&mut seen, &file, stamp_of(&file), 64), None);
+}
+
+#[test]
+fn replacing_a_pane_at_the_same_path_resets_clipboard_and_notice_without_replay() {
+    use crate::sys::Winsize;
+    use crate::view::{Own, View};
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let base = crate::var("TMPDIR").or_else(|| Some(std::path::PathBuf::from(env!("OUT_DIR"))).filter(|p| p.is_dir()));
+    let root = Own(crate::unique(&base.unwrap_or_else(std::env::temp_dir), "fux-replace-").unwrap());
+    let session = root.0.join("session");
+    let pane = session.join("main/p");
+    let make_pane = |run: &str, styled: &str, clip: &str, notice: &str| {
+        let _ = fs::remove_dir_all(&pane);
+        fs::create_dir_all(pane.join("shown")).unwrap();
+        fs::write(pane.join("run"), format!("{run}\n")).unwrap();
+        fs::write(pane.join("size"), "8 4\n").unwrap();
+        fs::write(pane.join("shown/screen.styled"), styled).unwrap();
+        crate::replace(pane.join("clipboard"), clip.as_bytes()).unwrap();
+        crate::replace(pane.join("notice"), notice.as_bytes()).unwrap();
+        crate::replace(pane.join("generation"), b"2\n").unwrap();
+    };
+    make_pane(
+        "0123456789abcdef0123456789abcdef",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n",
+        "old-clip",
+        "1 old-note\n",
+    );
+    let size = Winsize { rows: 4, cols: 8, xpixel: 0, ypixel: 0 };
+    let (master, slave) = crate::sys::pty(size).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut view = View::new((session, "main".into(), root.0.join("keys"), Own(root.0.join("own"))), slave, tx, size);
+    let drain = |v: &mut View| {
+        v.unwritten = 0;
+        rx.try_iter().collect::<String>()
+    };
+    let now = Instant::now();
+    // Arrival on pane 1: primes clipboard & notice without forwarding them; draws the OSC 8 link.
+    assert!(view.frame(|| now).unwrap());
+    let f1 = drain(&mut view);
+    assert!(f1.contains("\x1b]8;;https://example.com\x1b\\"), "{f1:?}");
+    assert!(!f1.contains("\x1b]52;") && !f1.contains("\x1b]9;") && !f1.contains('\x07'), "{f1:?}");
+
+    // Replace pane at the exact same path with a new run and pre-existing clipboard & notice.
+    make_pane("fedcba9876543210fedcba9876543210", "fresh\n", "new-clip", "1 new-note\n");
+    assert!(view.frame(|| now).unwrap());
+    let f2 = drain(&mut view);
+    assert!(f2.contains("fresh"), "{f2:?}");
+    assert!(
+        !f2.contains("\x1b]52;") && !f2.contains("\x1b]9;") && !f2.contains('\x07'),
+        "replacement pane replayed pre-existing clipboard or notice: {f2:?}"
+    );
+
+    // Live updates on the replacement pane ARE forwarded once.
+    crate::replace(pane.join("clipboard"), b"live").unwrap();
+    crate::replace(pane.join("notice"), b"2 ping\n").unwrap();
+    assert!(view.frame(|| now).unwrap());
+    let f3 = drain(&mut view);
+    assert!(f3.contains("\x1b]52;c;bGl2ZQ==\x07"), "{f3:?}");
+    assert!(f3.contains("\x1b]9;p: ping\x1b\\"), "{f3:?}");
+    drop(master);
+}
+
 /// Seeded property & metamorphic harness driving `View::keys`, `View::probed`, `View::ask`, and `View::frame` (resize)
 /// without child shell processes or wall-clock sleeps.
 /// Env knobs: `FUX_PROP_CASES=<N>` (per property; CI default keeps total < 1 s), `FUX_PROP_SEED=<u64>`.

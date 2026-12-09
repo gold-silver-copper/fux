@@ -255,7 +255,12 @@ pub fn key(bytes: &[u8], whole: bool) -> Option<(usize, String, bool)> {
             (length, name, event.is_none_or(|event| event.phase != keys::Phase::Release && !event.alone))
         }
         (length, keys::Input::Report(report)) => {
-            (length, String::new(), !matches!(report, keys::Report::Mouse { .. } | keys::Report::Focus(_)))
+            use keys::Report::*;
+            let down = match report {
+                Mouse { .. } | Focus(_) => false,
+                Attributes(_) | Keys(_) | Theme | Mode(..) | Other => true,
+            };
+            (length, String::new(), down)
         }
     })
 }
