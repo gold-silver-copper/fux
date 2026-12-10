@@ -387,8 +387,15 @@ fn run(args: &[OsString]) -> Result<(), Failed> {
             // for a path the folder its workspace is in, made and resolved for that, but not without a terminal.)
             let workspace = workspace(named, wrong)?;
             std::io::stdin().is_terminal().then_some(()).ok_or(view::NO_TERMINAL)?;
+            fn valid(p: &Path) -> Option<&str> {
+                p.file_name().and_then(|n| n.to_str()).filter(|n| is_name(n))
+            }
+            if named.starts_with(['/', '.']) && fs::symlink_metadata(&workspace).is_err() && valid(&workspace).is_none()
+            {
+                return Err(format!("{}: {wrong}", workspace.display()).into());
+            }
             let workspace = if named.starts_with(['/', '.']) { made(&workspace)? } else { workspace };
-            let name = workspace.file_name().and_then(|name| name.to_str()).filter(|name| is_name(name));
+            let name = valid(&workspace);
             let keys = rest.get(1).map(PathBuf::from).or_else(|| config().map(|config| config.join("keys")));
             let keys = keys.map(|keys| std::path::absolute(&keys).unwrap_or(keys));
             let (Some(session), Some(name), Some(keys)) = (workspace.parent(), name, keys) else {

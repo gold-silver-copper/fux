@@ -1047,14 +1047,16 @@ fn a_pane_and_a_workspace_are_named_by_a_path_as_by_a_name() {
     assert!(view(&["./off/w"]).contains("needs a terminal") && view(&["new"]).contains("needs a terminal"));
     assert!(!session.root().join("off").exists() && !session.0.join("new").exists(), "a folder was made");
     assert!(view(&["main", "keys", "more"]).contains("view takes"));
-    // A folder that is no workspace's name cannot be shown (asked where there is a terminal: in a pane).
-    let asks = "cd \"$0\"; for odd in / './my keys'; do \"$1\" view \"$odd\"; done 2> said; echo done >> said";
+    // A folder that is no workspace's name cannot be shown (asked where there is a terminal: in a pane),
+    // and rejecting a mistyped path creates no directories on disk.
+    let asks = "cd \"$0\"; for odd in / './my keys' './missing/.bad'; do \"$1\" view \"$odd\"; done 2> said; echo done >> said";
     let mut start = session.fux();
     start.args(["start", "v/odd", "--", "sh", "-c", asks]).arg(session.root()).arg(env!("CARGO_BIN_EXE_fux"));
     session.started(&mut start);
     let said = || read(&session.root().join("said"));
-    until("the two have answered", || said().ends_with("done\n"));
-    assert_eq!(said().matches(": view takes a workspace").count(), 2, "{}", said());
+    until("the three have answered", || said().ends_with("done\n"));
+    assert_eq!(said().matches(": view takes a workspace").count(), 3, "{}", said());
+    assert!(!session.root().join("missing").exists());
 }
 
 #[test]

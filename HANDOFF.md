@@ -1,6 +1,6 @@
 # Handoff: continuing work on fux
 
-Updated 2026-12-08, at `fux` 0.49.0 / `fux-vt` 0.25.0 / `fuxix` 0.14.0 (tag `v0.49.0`, all three on
+Updated 2026-12-09, at `fux` 0.49.1 / `fux-vt` 0.25.1 / `fuxix` 0.14.0 (tag `v0.49.1`, all three on
 crates.io). Read this first, then `README.md` (the contract: commands, the pane folder's files, keys,
 bounds), `FORMAT.md` (the on-disk pane format), and `DESIGN.md` (one page: the model and the parts).
 The old design log, `DECISIONS.md`, is in git history.
@@ -37,7 +37,7 @@ Old tags (`v0.38.0` and earlier) and crates.io versions up to `fux` 0.38.0, `fux
 ## The code
 
 Three crates, zero external dependencies (CI checks that `Cargo.lock` names exactly these three).
-10,440 hand-written lines (`./sizes.sh`: `fux-vt` 5,645, `fuxix` 395, `fux` 4,400 including `keys/`;
+10,296 hand-written lines (`./sizes.sh`: `fux-vt` 5,494, `fuxix` 395, `fux` 4,407 including `keys/`;
 586 generated Unicode table lines apart).
 
 | Crate | What | Notes |
@@ -129,7 +129,7 @@ and takes ~2 minutes.
 
 ## State at handoff
 
-- CI green on `v0.49.0`; **203 tests** (21 `fux`, 1 `carrier`, 96 `panes`, 85 `fux-vt`), 0 clippy
+- CI green on `v0.49.1`; **203 tests** (21 `fux`, 1 `carrier`, 96 `panes`, 85 `fux-vt`), 0 clippy
   warnings, `esctest` and `referee` passing.
 - End-to-end speed on `desk` (2026-12-08, Linux x86_64, Intel Core i5-9600K, cores 4–5, `tmux 3.7c`):
   - `seq 1 2000000` flood: **0.84 s** (tmux 1.03 s)
@@ -174,7 +174,7 @@ and takes ~2 minutes.
 
 ## Open work, roughly in order
 
-1. **Daily use.** Use `v0.49.0` daily across real desktop terminals (Linux and macOS); let real
+1. **Daily use.** Use `v0.49.1` daily across real desktop terminals (Linux and macOS); let real
    friction decide the next changes.
 2. **Small known items:**
    - `keys/.edit` passes no line number to an `$EDITOR` wrapper script it does not recognize by name
@@ -183,9 +183,6 @@ and takes ~2 minutes.
      forms (`resize COLS ROWS CELLW CELLH`, `colours`).
    - A folder whose own name ends in a newline is not supported by the default sh scripts (sh strips
      trailing newlines from `$( )`).
-   - A mistyped path to `fux view` creates parent directories before rejecting an invalid workspace
-     name.
    - `Session::key` in `tests/panes.rs` does not set `COLUMNS`/`LINES` and reuses folder numbers,
      unlike the real viewer.
-3. **koh:** update `koh` to `fux` 0.49.0 / `fux-vt` 0.25.0 / `fuxix` 0.14.0 when ready, and evaluate
-   carrying pane folders between machines once the folder format stays settled.
+3. **koh:** evaluate carrying pane folders between machines once the folder format stays settled.
